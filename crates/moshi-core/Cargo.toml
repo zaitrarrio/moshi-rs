@@ -16,3 +16,8 @@ revoice = []
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# Native GGUF mmap loader (gguf::MmapGguf). Wasm uses the byte-slice
+# interface instead, so this never enters the browser build.
+memmap2 = "0.9"

@@ -7,11 +7,10 @@
 //! variant is only created when the adapter exposes `Features::SUBGROUP`
 //! (requested in `required_features` when present).
 //!
-//! v0.1 deliberately stops at init + pipelines + [`smoke`]: buffer
-//! management and per-frame encoding of the temporal transformer and the
-//! [`crate::depth::DepthPlan`] come with the forward pass. Nothing here
-//! has run on hardware yet (the dev VM has no GPU) — [`smoke`] returns
-//! [`WgpuError::NoAdapter`] gracefully there, which is the tested path.
+//! v0.2 adds the forward wiring in [`crate::gpu_forward`], built on
+//! this device/pipeline layer. The dev VM has no GPU adapter, so
+//! [`smoke`] returning [`WgpuError::NoAdapter`] gracefully is the path
+//! exercised there; the same code runs for real on GPU hardware.
 
 use crate::shaders::{KernelShader, ALL_KERNELS};
 use crate::{Result, WgpuError};
@@ -22,6 +21,9 @@ pub struct SmokeReport {
     pub adapter_name: String,
     pub backend: String,
     pub subgroups: bool,
+    /// True if `Features::TIMESTAMP_QUERY` was enabled (per-stage GPU
+    /// timing in the forward step).
+    pub timestamps: bool,
     /// Pipelines successfully created, by kernel name.
     pub pipelines: Vec<&'static str>,
 }
@@ -36,6 +38,11 @@ pub struct WgpuBackend {
     /// True if `Features::SUBGROUP` was enabled on the device; gates the
     /// subgroup Q4_K matvec variant.
     pub subgroups: bool,
+    /// True if `Features::TIMESTAMP_QUERY` was enabled on the device.
+    pub timestamps: bool,
+    /// Adapter limits, requested in full at device creation (the
+    /// forward pass checks buffer sizes against these).
+    pub limits: wgpu::Limits,
     pipelines: Vec<(&'static str, wgpu::ComputePipeline)>,
 }
 
@@ -61,16 +68,25 @@ impl WgpuBackend {
             .map_err(|e| WgpuError::NoAdapter(format!("{e:?}")))?;
         let info = adapter.get_info();
         let subgroups = adapter.features().contains(wgpu::Features::SUBGROUP);
-        let required_features = if subgroups {
-            wgpu::Features::SUBGROUP
-        } else {
-            wgpu::Features::empty()
-        };
+        let timestamps = adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY);
+        let mut required_features = wgpu::Features::empty();
+        if subgroups {
+            required_features |= wgpu::Features::SUBGROUP;
+        }
+        if timestamps {
+            required_features |= wgpu::Features::TIMESTAMP_QUERY;
+        }
+        // Request the adapter's full limits: default WebGPU limits cap
+        // storage bindings at 128 MiB, below real embedding tables and
+        // some weight buffers. The forward pass validates every buffer
+        // against these limits and errors clearly instead of relying on
+        // wgpu validation failures.
+        let limits = adapter.limits();
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("moshi-backend-wgpu"),
                 required_features,
-                required_limits: wgpu::Limits::default(),
+                required_limits: limits.clone(),
                 ..Default::default()
             })
             .await
@@ -90,6 +106,8 @@ impl WgpuBackend {
             adapter_name: info.name,
             backend: format!("{:?}", info.backend),
             subgroups,
+            timestamps,
+            limits,
             pipelines,
         })
     }
@@ -114,6 +132,7 @@ impl WgpuBackend {
             adapter_name: self.adapter_name.clone(),
             backend: self.backend.clone(),
             subgroups: self.subgroups,
+            timestamps: self.timestamps,
             pipelines: self.pipelines.iter().map(|(n, _)| *n).collect(),
         }
     }

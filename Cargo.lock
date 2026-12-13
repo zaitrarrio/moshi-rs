@@ -310,15 +310,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
+name = "memmap2"
+version = "0.9.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6b0ca1155a9ecc25aa12e8313a119f32edf0255fea2f44839c4ac0a12b2ac157"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "moshi-audio"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "thiserror",
 ]
 
 [[package]]
 name = "moshi-backend-cuda"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cudarc",
  "moshi-core",
@@ -327,7 +336,7 @@ dependencies = [
 
 [[package]]
 name = "moshi-backend-wgpu"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "moshi-core",
  "naga",
@@ -338,25 +347,36 @@ dependencies = [
 
 [[package]]
 name = "moshi-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "moshi-audio",
+ "moshi-backend-wgpu",
  "moshi-core",
  "serde_json",
 ]
 
 [[package]]
 name = "moshi-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
+ "memmap2",
  "serde",
  "serde_json",
  "thiserror",
 ]
 
 [[package]]
+name = "moshi-mimi"
+version = "0.2.0"
+dependencies = [
+ "moshi-audio",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "moshi-wasm"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "js-sys",
  "moshi-audio",

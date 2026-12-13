@@ -6,7 +6,13 @@ license.workspace = true
 description = "Desktop CLI for moshi-rs: info, benchmark, file in/out"
 repository.workspace = true
 
+[features]
+default = []
+# bench-gpu subcommand: wgpu temporal+depth forward on synthetic weights.
+wgpu = ["dep:moshi-backend-wgpu"]
+
 [dependencies]
 moshi-core = { path = "../moshi-core" }
 moshi-audio = { path = "../moshi-audio" }
+moshi-backend-wgpu = { path = "../moshi-backend-wgpu", features = ["wgpu"], optional = true }
 serde_json.workspace = true

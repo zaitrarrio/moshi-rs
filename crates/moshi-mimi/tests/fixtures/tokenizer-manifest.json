@@ -1,0 +1,2400 @@
+{
+ "source": "kyutai/moshika-candle-q8",
+ "file": "tokenizer-e351c8d8-checkpoint125.safetensors",
+ "size_bytes": 384644900,
+ "sha256": "09b782f0629851a271227fb9d36db65c041790365f11bbe5d3d59369cf863f50",
+ "header_bytes": 39320,
+ "tensor_count": 318,
+ "tensors": [
+  {
+   "name": "decoder.model.0.conv.conv.bias",
+   "dtype": "F32",
+   "shape": [
+    1024
+   ]
+  },
+  {
+   "name": "decoder.model.0.conv.conv.weight",
+   "dtype": "F32",
+   "shape": [
+    1024,
+    512,
+    7
+   ]
+  },
+  {
+   "name": "decoder.model.11.convtr.convtr.bias",
+   "dtype": "F32",
+   "shape": [
+    64
+   ]
+  },
+  {
+   "name": "decoder.model.11.convtr.convtr.weight",
+   "dtype": "F32",
+   "shape": [
+    128,
+    64,
+    8
+   ]
+  },
+  {
+   "name": "decoder.model.12.block.1.conv.conv.bias",
+   "dtype": "F32",
+   "shape": [
+    32
+   ]
+  },
+  {
+   "name": "decoder.model.12.block.1.conv.conv.weight",
+   "dtype": "F32",
+   "shape": [
+    32,
+    64,
+    3
+   ]
+  },
+  {
+   "name": "decoder.model.12.block.3.conv.conv.bias",
+   "dtype": "F32",
+   "shape": [
+    64
+   ]
+  },
+  {
+   "name": "decoder.model.12.block.3.conv.conv.weight",
+   "dtype": "F32",
+   "shape": [
+    64,
+    32,
+    1
+   ]
+  },
+  {
+   "name": "decoder.model.14.conv.conv.bias",
+   "dtype": "F32",
+   "shape": [
+    1
+   ]
+  },
+  {
+   "name": "decoder.model.14.conv.conv.weight",
+   "dtype": "F32",
+   "shape": [
+    1,
+    64,
+    3
+   ]
+  },
+  {
+   "name": "decoder.model.2.convtr.convtr.bias",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "decoder.model.2.convtr.convtr.weight",
+   "dtype": "F32",
+   "shape": [
+    1024,
+    512,
+    16
+   ]
+  },
+  {
+   "name": "decoder.model.3.block.1.conv.conv.bias",
+   "dtype": "F32",
+   "shape": [
+    256
+   ]
+  },
+  {
+   "name": "decoder.model.3.block.1.conv.conv.weight",
+   "dtype": "F32",
+   "shape": [
+    256,
+    512,
+    3
+   ]
+  },
+  {
+   "name": "decoder.model.3.block.3.conv.conv.bias",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "decoder.model.3.block.3.conv.conv.weight",
+   "dtype": "F32",
+   "shape": [
+    512,
+    256,
+    1
+   ]
+  },
+  {
+   "name": "decoder.model.5.convtr.convtr.bias",
+   "dtype": "F32",
+   "shape": [
+    256
+   ]
+  },
+  {
+   "name": "decoder.model.5.convtr.convtr.weight",
+   "dtype": "F32",
+   "shape": [
+    512,
+    256,
+    12
+   ]
+  },
+  {
+   "name": "decoder.model.6.block.1.conv.conv.bias",
+   "dtype": "F32",
+   "shape": [
+    128
+   ]
+  },
+  {
+   "name": "decoder.model.6.block.1.conv.conv.weight",
+   "dtype": "F32",
+   "shape": [
+    128,
+    256,
+    3
+   ]
+  },
+  {
+   "name": "decoder.model.6.block.3.conv.conv.bias",
+   "dtype": "F32",
+   "shape": [
+    256
+   ]
+  },
+  {
+   "name": "decoder.model.6.block.3.conv.conv.weight",
+   "dtype": "F32",
+   "shape": [
+    256,
+    128,
+    1
+   ]
+  },
+  {
+   "name": "decoder.model.8.convtr.convtr.bias",
+   "dtype": "F32",
+   "shape": [
+    128
+   ]
+  },
+  {
+   "name": "decoder.model.8.convtr.convtr.weight",
+   "dtype": "F32",
+   "shape": [
+    256,
+    128,
+    10
+   ]
+  },
+  {
+   "name": "decoder.model.9.block.1.conv.conv.bias",
+   "dtype": "F32",
+   "shape": [
+    64
+   ]
+  },
+  {
+   "name": "decoder.model.9.block.1.conv.conv.weight",
+   "dtype": "F32",
+   "shape": [
+    64,
+    128,
+    3
+   ]
+  },
+  {
+   "name": "decoder.model.9.block.3.conv.conv.bias",
+   "dtype": "F32",
+   "shape": [
+    128
+   ]
+  },
+  {
+   "name": "decoder.model.9.block.3.conv.conv.weight",
+   "dtype": "F32",
+   "shape": [
+    128,
+    64,
+    1
+   ]
+  },
+  {
+   "name": "decoder_transformer.transformer.layers.0.layer_scale_1.scale",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "decoder_transformer.transformer.layers.0.layer_scale_2.scale",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "decoder_transformer.transformer.layers.0.linear1.weight",
+   "dtype": "F32",
+   "shape": [
+    2048,
+    512
+   ]
+  },
+  {
+   "name": "decoder_transformer.transformer.layers.0.linear2.weight",
+   "dtype": "F32",
+   "shape": [
+    512,
+    2048
+   ]
+  },
+  {
+   "name": "decoder_transformer.transformer.layers.0.norm1.bias",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "decoder_transformer.transformer.layers.0.norm1.weight",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "decoder_transformer.transformer.layers.0.norm2.bias",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "decoder_transformer.transformer.layers.0.norm2.weight",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "decoder_transformer.transformer.layers.0.self_attn.in_proj_weight",
+   "dtype": "F32",
+   "shape": [
+    1536,
+    512
+   ]
+  },
+  {
+   "name": "decoder_transformer.transformer.layers.0.self_attn.out_proj.weight",
+   "dtype": "F32",
+   "shape": [
+    512,
+    512
+   ]
+  },
+  {
+   "name": "decoder_transformer.transformer.layers.1.layer_scale_1.scale",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "decoder_transformer.transformer.layers.1.layer_scale_2.scale",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "decoder_transformer.transformer.layers.1.linear1.weight",
+   "dtype": "F32",
+   "shape": [
+    2048,
+    512
+   ]
+  },
+  {
+   "name": "decoder_transformer.transformer.layers.1.linear2.weight",
+   "dtype": "F32",
+   "shape": [
+    512,
+    2048
+   ]
+  },
+  {
+   "name": "decoder_transformer.transformer.layers.1.norm1.bias",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "decoder_transformer.transformer.layers.1.norm1.weight",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "decoder_transformer.transformer.layers.1.norm2.bias",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "decoder_transformer.transformer.layers.1.norm2.weight",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "decoder_transformer.transformer.layers.1.self_attn.in_proj_weight",
+   "dtype": "F32",
+   "shape": [
+    1536,
+    512
+   ]
+  },
+  {
+   "name": "decoder_transformer.transformer.layers.1.self_attn.out_proj.weight",
+   "dtype": "F32",
+   "shape": [
+    512,
+    512
+   ]
+  },
+  {
+   "name": "decoder_transformer.transformer.layers.2.layer_scale_1.scale",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "decoder_transformer.transformer.layers.2.layer_scale_2.scale",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "decoder_transformer.transformer.layers.2.linear1.weight",
+   "dtype": "F32",
+   "shape": [
+    2048,
+    512
+   ]
+  },
+  {
+   "name": "decoder_transformer.transformer.layers.2.linear2.weight",
+   "dtype": "F32",
+   "shape": [
+    512,
+    2048
+   ]
+  },
+  {
+   "name": "decoder_transformer.transformer.layers.2.norm1.bias",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "decoder_transformer.transformer.layers.2.norm1.weight",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "decoder_transformer.transformer.layers.2.norm2.bias",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "decoder_transformer.transformer.layers.2.norm2.weight",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "decoder_transformer.transformer.layers.2.self_attn.in_proj_weight",
+   "dtype": "F32",
+   "shape": [
+    1536,
+    512
+   ]
+  },
+  {
+   "name": "decoder_transformer.transformer.layers.2.self_attn.out_proj.weight",
+   "dtype": "F32",
+   "shape": [
+    512,
+    512
+   ]
+  },
+  {
+   "name": "decoder_transformer.transformer.layers.3.layer_scale_1.scale",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "decoder_transformer.transformer.layers.3.layer_scale_2.scale",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "decoder_transformer.transformer.layers.3.linear1.weight",
+   "dtype": "F32",
+   "shape": [
+    2048,
+    512
+   ]
+  },
+  {
+   "name": "decoder_transformer.transformer.layers.3.linear2.weight",
+   "dtype": "F32",
+   "shape": [
+    512,
+    2048
+   ]
+  },
+  {
+   "name": "decoder_transformer.transformer.layers.3.norm1.bias",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "decoder_transformer.transformer.layers.3.norm1.weight",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "decoder_transformer.transformer.layers.3.norm2.bias",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "decoder_transformer.transformer.layers.3.norm2.weight",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "decoder_transformer.transformer.layers.3.self_attn.in_proj_weight",
+   "dtype": "F32",
+   "shape": [
+    1536,
+    512
+   ]
+  },
+  {
+   "name": "decoder_transformer.transformer.layers.3.self_attn.out_proj.weight",
+   "dtype": "F32",
+   "shape": [
+    512,
+    512
+   ]
+  },
+  {
+   "name": "decoder_transformer.transformer.layers.4.layer_scale_1.scale",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "decoder_transformer.transformer.layers.4.layer_scale_2.scale",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "decoder_transformer.transformer.layers.4.linear1.weight",
+   "dtype": "F32",
+   "shape": [
+    2048,
+    512
+   ]
+  },
+  {
+   "name": "decoder_transformer.transformer.layers.4.linear2.weight",
+   "dtype": "F32",
+   "shape": [
+    512,
+    2048
+   ]
+  },
+  {
+   "name": "decoder_transformer.transformer.layers.4.norm1.bias",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "decoder_transformer.transformer.layers.4.norm1.weight",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "decoder_transformer.transformer.layers.4.norm2.bias",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "decoder_transformer.transformer.layers.4.norm2.weight",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "decoder_transformer.transformer.layers.4.self_attn.in_proj_weight",
+   "dtype": "F32",
+   "shape": [
+    1536,
+    512
+   ]
+  },
+  {
+   "name": "decoder_transformer.transformer.layers.4.self_attn.out_proj.weight",
+   "dtype": "F32",
+   "shape": [
+    512,
+    512
+   ]
+  },
+  {
+   "name": "decoder_transformer.transformer.layers.5.layer_scale_1.scale",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "decoder_transformer.transformer.layers.5.layer_scale_2.scale",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "decoder_transformer.transformer.layers.5.linear1.weight",
+   "dtype": "F32",
+   "shape": [
+    2048,
+    512
+   ]
+  },
+  {
+   "name": "decoder_transformer.transformer.layers.5.linear2.weight",
+   "dtype": "F32",
+   "shape": [
+    512,
+    2048
+   ]
+  },
+  {
+   "name": "decoder_transformer.transformer.layers.5.norm1.bias",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "decoder_transformer.transformer.layers.5.norm1.weight",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "decoder_transformer.transformer.layers.5.norm2.bias",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "decoder_transformer.transformer.layers.5.norm2.weight",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "decoder_transformer.transformer.layers.5.self_attn.in_proj_weight",
+   "dtype": "F32",
+   "shape": [
+    1536,
+    512
+   ]
+  },
+  {
+   "name": "decoder_transformer.transformer.layers.5.self_attn.out_proj.weight",
+   "dtype": "F32",
+   "shape": [
+    512,
+    512
+   ]
+  },
+  {
+   "name": "decoder_transformer.transformer.layers.6.layer_scale_1.scale",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "decoder_transformer.transformer.layers.6.layer_scale_2.scale",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "decoder_transformer.transformer.layers.6.linear1.weight",
+   "dtype": "F32",
+   "shape": [
+    2048,
+    512
+   ]
+  },
+  {
+   "name": "decoder_transformer.transformer.layers.6.linear2.weight",
+   "dtype": "F32",
+   "shape": [
+    512,
+    2048
+   ]
+  },
+  {
+   "name": "decoder_transformer.transformer.layers.6.norm1.bias",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "decoder_transformer.transformer.layers.6.norm1.weight",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "decoder_transformer.transformer.layers.6.norm2.bias",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "decoder_transformer.transformer.layers.6.norm2.weight",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "decoder_transformer.transformer.layers.6.self_attn.in_proj_weight",
+   "dtype": "F32",
+   "shape": [
+    1536,
+    512
+   ]
+  },
+  {
+   "name": "decoder_transformer.transformer.layers.6.self_attn.out_proj.weight",
+   "dtype": "F32",
+   "shape": [
+    512,
+    512
+   ]
+  },
+  {
+   "name": "decoder_transformer.transformer.layers.7.layer_scale_1.scale",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "decoder_transformer.transformer.layers.7.layer_scale_2.scale",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "decoder_transformer.transformer.layers.7.linear1.weight",
+   "dtype": "F32",
+   "shape": [
+    2048,
+    512
+   ]
+  },
+  {
+   "name": "decoder_transformer.transformer.layers.7.linear2.weight",
+   "dtype": "F32",
+   "shape": [
+    512,
+    2048
+   ]
+  },
+  {
+   "name": "decoder_transformer.transformer.layers.7.norm1.bias",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "decoder_transformer.transformer.layers.7.norm1.weight",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "decoder_transformer.transformer.layers.7.norm2.bias",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "decoder_transformer.transformer.layers.7.norm2.weight",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "decoder_transformer.transformer.layers.7.self_attn.in_proj_weight",
+   "dtype": "F32",
+   "shape": [
+    1536,
+    512
+   ]
+  },
+  {
+   "name": "decoder_transformer.transformer.layers.7.self_attn.out_proj.weight",
+   "dtype": "F32",
+   "shape": [
+    512,
+    512
+   ]
+  },
+  {
+   "name": "downsample.conv.conv.conv.weight",
+   "dtype": "F32",
+   "shape": [
+    512,
+    512,
+    4
+   ]
+  },
+  {
+   "name": "encoder.model.0.conv.conv.bias",
+   "dtype": "F32",
+   "shape": [
+    64
+   ]
+  },
+  {
+   "name": "encoder.model.0.conv.conv.weight",
+   "dtype": "F32",
+   "shape": [
+    64,
+    1,
+    7
+   ]
+  },
+  {
+   "name": "encoder.model.1.block.1.conv.conv.bias",
+   "dtype": "F32",
+   "shape": [
+    32
+   ]
+  },
+  {
+   "name": "encoder.model.1.block.1.conv.conv.weight",
+   "dtype": "F32",
+   "shape": [
+    32,
+    64,
+    3
+   ]
+  },
+  {
+   "name": "encoder.model.1.block.3.conv.conv.bias",
+   "dtype": "F32",
+   "shape": [
+    64
+   ]
+  },
+  {
+   "name": "encoder.model.1.block.3.conv.conv.weight",
+   "dtype": "F32",
+   "shape": [
+    64,
+    32,
+    1
+   ]
+  },
+  {
+   "name": "encoder.model.10.block.1.conv.conv.bias",
+   "dtype": "F32",
+   "shape": [
+    256
+   ]
+  },
+  {
+   "name": "encoder.model.10.block.1.conv.conv.weight",
+   "dtype": "F32",
+   "shape": [
+    256,
+    512,
+    3
+   ]
+  },
+  {
+   "name": "encoder.model.10.block.3.conv.conv.bias",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "encoder.model.10.block.3.conv.conv.weight",
+   "dtype": "F32",
+   "shape": [
+    512,
+    256,
+    1
+   ]
+  },
+  {
+   "name": "encoder.model.12.conv.conv.bias",
+   "dtype": "F32",
+   "shape": [
+    1024
+   ]
+  },
+  {
+   "name": "encoder.model.12.conv.conv.weight",
+   "dtype": "F32",
+   "shape": [
+    1024,
+    512,
+    16
+   ]
+  },
+  {
+   "name": "encoder.model.14.conv.conv.bias",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "encoder.model.14.conv.conv.weight",
+   "dtype": "F32",
+   "shape": [
+    512,
+    1024,
+    3
+   ]
+  },
+  {
+   "name": "encoder.model.3.conv.conv.bias",
+   "dtype": "F32",
+   "shape": [
+    128
+   ]
+  },
+  {
+   "name": "encoder.model.3.conv.conv.weight",
+   "dtype": "F32",
+   "shape": [
+    128,
+    64,
+    8
+   ]
+  },
+  {
+   "name": "encoder.model.4.block.1.conv.conv.bias",
+   "dtype": "F32",
+   "shape": [
+    64
+   ]
+  },
+  {
+   "name": "encoder.model.4.block.1.conv.conv.weight",
+   "dtype": "F32",
+   "shape": [
+    64,
+    128,
+    3
+   ]
+  },
+  {
+   "name": "encoder.model.4.block.3.conv.conv.bias",
+   "dtype": "F32",
+   "shape": [
+    128
+   ]
+  },
+  {
+   "name": "encoder.model.4.block.3.conv.conv.weight",
+   "dtype": "F32",
+   "shape": [
+    128,
+    64,
+    1
+   ]
+  },
+  {
+   "name": "encoder.model.6.conv.conv.bias",
+   "dtype": "F32",
+   "shape": [
+    256
+   ]
+  },
+  {
+   "name": "encoder.model.6.conv.conv.weight",
+   "dtype": "F32",
+   "shape": [
+    256,
+    128,
+    10
+   ]
+  },
+  {
+   "name": "encoder.model.7.block.1.conv.conv.bias",
+   "dtype": "F32",
+   "shape": [
+    128
+   ]
+  },
+  {
+   "name": "encoder.model.7.block.1.conv.conv.weight",
+   "dtype": "F32",
+   "shape": [
+    128,
+    256,
+    3
+   ]
+  },
+  {
+   "name": "encoder.model.7.block.3.conv.conv.bias",
+   "dtype": "F32",
+   "shape": [
+    256
+   ]
+  },
+  {
+   "name": "encoder.model.7.block.3.conv.conv.weight",
+   "dtype": "F32",
+   "shape": [
+    256,
+    128,
+    1
+   ]
+  },
+  {
+   "name": "encoder.model.9.conv.conv.bias",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "encoder.model.9.conv.conv.weight",
+   "dtype": "F32",
+   "shape": [
+    512,
+    256,
+    12
+   ]
+  },
+  {
+   "name": "encoder_transformer.transformer.layers.0.layer_scale_1.scale",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "encoder_transformer.transformer.layers.0.layer_scale_2.scale",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "encoder_transformer.transformer.layers.0.linear1.weight",
+   "dtype": "F32",
+   "shape": [
+    2048,
+    512
+   ]
+  },
+  {
+   "name": "encoder_transformer.transformer.layers.0.linear2.weight",
+   "dtype": "F32",
+   "shape": [
+    512,
+    2048
+   ]
+  },
+  {
+   "name": "encoder_transformer.transformer.layers.0.norm1.bias",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "encoder_transformer.transformer.layers.0.norm1.weight",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "encoder_transformer.transformer.layers.0.norm2.bias",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "encoder_transformer.transformer.layers.0.norm2.weight",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "encoder_transformer.transformer.layers.0.self_attn.in_proj_weight",
+   "dtype": "F32",
+   "shape": [
+    1536,
+    512
+   ]
+  },
+  {
+   "name": "encoder_transformer.transformer.layers.0.self_attn.out_proj.weight",
+   "dtype": "F32",
+   "shape": [
+    512,
+    512
+   ]
+  },
+  {
+   "name": "encoder_transformer.transformer.layers.1.layer_scale_1.scale",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "encoder_transformer.transformer.layers.1.layer_scale_2.scale",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "encoder_transformer.transformer.layers.1.linear1.weight",
+   "dtype": "F32",
+   "shape": [
+    2048,
+    512
+   ]
+  },
+  {
+   "name": "encoder_transformer.transformer.layers.1.linear2.weight",
+   "dtype": "F32",
+   "shape": [
+    512,
+    2048
+   ]
+  },
+  {
+   "name": "encoder_transformer.transformer.layers.1.norm1.bias",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "encoder_transformer.transformer.layers.1.norm1.weight",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "encoder_transformer.transformer.layers.1.norm2.bias",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "encoder_transformer.transformer.layers.1.norm2.weight",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "encoder_transformer.transformer.layers.1.self_attn.in_proj_weight",
+   "dtype": "F32",
+   "shape": [
+    1536,
+    512
+   ]
+  },
+  {
+   "name": "encoder_transformer.transformer.layers.1.self_attn.out_proj.weight",
+   "dtype": "F32",
+   "shape": [
+    512,
+    512
+   ]
+  },
+  {
+   "name": "encoder_transformer.transformer.layers.2.layer_scale_1.scale",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "encoder_transformer.transformer.layers.2.layer_scale_2.scale",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "encoder_transformer.transformer.layers.2.linear1.weight",
+   "dtype": "F32",
+   "shape": [
+    2048,
+    512
+   ]
+  },
+  {
+   "name": "encoder_transformer.transformer.layers.2.linear2.weight",
+   "dtype": "F32",
+   "shape": [
+    512,
+    2048
+   ]
+  },
+  {
+   "name": "encoder_transformer.transformer.layers.2.norm1.bias",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "encoder_transformer.transformer.layers.2.norm1.weight",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "encoder_transformer.transformer.layers.2.norm2.bias",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "encoder_transformer.transformer.layers.2.norm2.weight",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "encoder_transformer.transformer.layers.2.self_attn.in_proj_weight",
+   "dtype": "F32",
+   "shape": [
+    1536,
+    512
+   ]
+  },
+  {
+   "name": "encoder_transformer.transformer.layers.2.self_attn.out_proj.weight",
+   "dtype": "F32",
+   "shape": [
+    512,
+    512
+   ]
+  },
+  {
+   "name": "encoder_transformer.transformer.layers.3.layer_scale_1.scale",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "encoder_transformer.transformer.layers.3.layer_scale_2.scale",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "encoder_transformer.transformer.layers.3.linear1.weight",
+   "dtype": "F32",
+   "shape": [
+    2048,
+    512
+   ]
+  },
+  {
+   "name": "encoder_transformer.transformer.layers.3.linear2.weight",
+   "dtype": "F32",
+   "shape": [
+    512,
+    2048
+   ]
+  },
+  {
+   "name": "encoder_transformer.transformer.layers.3.norm1.bias",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "encoder_transformer.transformer.layers.3.norm1.weight",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "encoder_transformer.transformer.layers.3.norm2.bias",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "encoder_transformer.transformer.layers.3.norm2.weight",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "encoder_transformer.transformer.layers.3.self_attn.in_proj_weight",
+   "dtype": "F32",
+   "shape": [
+    1536,
+    512
+   ]
+  },
+  {
+   "name": "encoder_transformer.transformer.layers.3.self_attn.out_proj.weight",
+   "dtype": "F32",
+   "shape": [
+    512,
+    512
+   ]
+  },
+  {
+   "name": "encoder_transformer.transformer.layers.4.layer_scale_1.scale",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "encoder_transformer.transformer.layers.4.layer_scale_2.scale",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "encoder_transformer.transformer.layers.4.linear1.weight",
+   "dtype": "F32",
+   "shape": [
+    2048,
+    512
+   ]
+  },
+  {
+   "name": "encoder_transformer.transformer.layers.4.linear2.weight",
+   "dtype": "F32",
+   "shape": [
+    512,
+    2048
+   ]
+  },
+  {
+   "name": "encoder_transformer.transformer.layers.4.norm1.bias",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "encoder_transformer.transformer.layers.4.norm1.weight",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "encoder_transformer.transformer.layers.4.norm2.bias",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "encoder_transformer.transformer.layers.4.norm2.weight",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "encoder_transformer.transformer.layers.4.self_attn.in_proj_weight",
+   "dtype": "F32",
+   "shape": [
+    1536,
+    512
+   ]
+  },
+  {
+   "name": "encoder_transformer.transformer.layers.4.self_attn.out_proj.weight",
+   "dtype": "F32",
+   "shape": [
+    512,
+    512
+   ]
+  },
+  {
+   "name": "encoder_transformer.transformer.layers.5.layer_scale_1.scale",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "encoder_transformer.transformer.layers.5.layer_scale_2.scale",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "encoder_transformer.transformer.layers.5.linear1.weight",
+   "dtype": "F32",
+   "shape": [
+    2048,
+    512
+   ]
+  },
+  {
+   "name": "encoder_transformer.transformer.layers.5.linear2.weight",
+   "dtype": "F32",
+   "shape": [
+    512,
+    2048
+   ]
+  },
+  {
+   "name": "encoder_transformer.transformer.layers.5.norm1.bias",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "encoder_transformer.transformer.layers.5.norm1.weight",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "encoder_transformer.transformer.layers.5.norm2.bias",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "encoder_transformer.transformer.layers.5.norm2.weight",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "encoder_transformer.transformer.layers.5.self_attn.in_proj_weight",
+   "dtype": "F32",
+   "shape": [
+    1536,
+    512
+   ]
+  },
+  {
+   "name": "encoder_transformer.transformer.layers.5.self_attn.out_proj.weight",
+   "dtype": "F32",
+   "shape": [
+    512,
+    512
+   ]
+  },
+  {
+   "name": "encoder_transformer.transformer.layers.6.layer_scale_1.scale",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "encoder_transformer.transformer.layers.6.layer_scale_2.scale",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "encoder_transformer.transformer.layers.6.linear1.weight",
+   "dtype": "F32",
+   "shape": [
+    2048,
+    512
+   ]
+  },
+  {
+   "name": "encoder_transformer.transformer.layers.6.linear2.weight",
+   "dtype": "F32",
+   "shape": [
+    512,
+    2048
+   ]
+  },
+  {
+   "name": "encoder_transformer.transformer.layers.6.norm1.bias",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "encoder_transformer.transformer.layers.6.norm1.weight",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "encoder_transformer.transformer.layers.6.norm2.bias",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "encoder_transformer.transformer.layers.6.norm2.weight",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "encoder_transformer.transformer.layers.6.self_attn.in_proj_weight",
+   "dtype": "F32",
+   "shape": [
+    1536,
+    512
+   ]
+  },
+  {
+   "name": "encoder_transformer.transformer.layers.6.self_attn.out_proj.weight",
+   "dtype": "F32",
+   "shape": [
+    512,
+    512
+   ]
+  },
+  {
+   "name": "encoder_transformer.transformer.layers.7.layer_scale_1.scale",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "encoder_transformer.transformer.layers.7.layer_scale_2.scale",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "encoder_transformer.transformer.layers.7.linear1.weight",
+   "dtype": "F32",
+   "shape": [
+    2048,
+    512
+   ]
+  },
+  {
+   "name": "encoder_transformer.transformer.layers.7.linear2.weight",
+   "dtype": "F32",
+   "shape": [
+    512,
+    2048
+   ]
+  },
+  {
+   "name": "encoder_transformer.transformer.layers.7.norm1.bias",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "encoder_transformer.transformer.layers.7.norm1.weight",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "encoder_transformer.transformer.layers.7.norm2.bias",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "encoder_transformer.transformer.layers.7.norm2.weight",
+   "dtype": "F32",
+   "shape": [
+    512
+   ]
+  },
+  {
+   "name": "encoder_transformer.transformer.layers.7.self_attn.in_proj_weight",
+   "dtype": "F32",
+   "shape": [
+    1536,
+    512
+   ]
+  },
+  {
+   "name": "encoder_transformer.transformer.layers.7.self_attn.out_proj.weight",
+   "dtype": "F32",
+   "shape": [
+    512,
+    512
+   ]
+  },
+  {
+   "name": "quantizer.rvq_first.input_proj.weight",
+   "dtype": "F32",
+   "shape": [
+    256,
+    512,
+    1
+   ]
+  },
+  {
+   "name": "quantizer.rvq_first.output_proj.weight",
+   "dtype": "F32",
+   "shape": [
+    512,
+    256,
+    1
+   ]
+  },
+  {
+   "name": "quantizer.rvq_first.vq.layers.0._codebook._initialized",
+   "dtype": "F32",
+   "shape": [
+    1
+   ]
+  },
+  {
+   "name": "quantizer.rvq_first.vq.layers.0._codebook.cluster_usage",
+   "dtype": "F32",
+   "shape": [
+    2048
+   ]
+  },
+  {
+   "name": "quantizer.rvq_first.vq.layers.0._codebook.embedding_sum",
+   "dtype": "F32",
+   "shape": [
+    2048,
+    256
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.input_proj.weight",
+   "dtype": "F32",
+   "shape": [
+    256,
+    512,
+    1
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.output_proj.weight",
+   "dtype": "F32",
+   "shape": [
+    512,
+    256,
+    1
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.0._codebook._initialized",
+   "dtype": "F32",
+   "shape": [
+    1
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.0._codebook.cluster_usage",
+   "dtype": "F32",
+   "shape": [
+    2048
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.0._codebook.embedding_sum",
+   "dtype": "F32",
+   "shape": [
+    2048,
+    256
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.1._codebook._initialized",
+   "dtype": "F32",
+   "shape": [
+    1
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.1._codebook.cluster_usage",
+   "dtype": "F32",
+   "shape": [
+    2048
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.1._codebook.embedding_sum",
+   "dtype": "F32",
+   "shape": [
+    2048,
+    256
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.10._codebook._initialized",
+   "dtype": "F32",
+   "shape": [
+    1
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.10._codebook.cluster_usage",
+   "dtype": "F32",
+   "shape": [
+    2048
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.10._codebook.embedding_sum",
+   "dtype": "F32",
+   "shape": [
+    2048,
+    256
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.11._codebook._initialized",
+   "dtype": "F32",
+   "shape": [
+    1
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.11._codebook.cluster_usage",
+   "dtype": "F32",
+   "shape": [
+    2048
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.11._codebook.embedding_sum",
+   "dtype": "F32",
+   "shape": [
+    2048,
+    256
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.12._codebook._initialized",
+   "dtype": "F32",
+   "shape": [
+    1
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.12._codebook.cluster_usage",
+   "dtype": "F32",
+   "shape": [
+    2048
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.12._codebook.embedding_sum",
+   "dtype": "F32",
+   "shape": [
+    2048,
+    256
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.13._codebook._initialized",
+   "dtype": "F32",
+   "shape": [
+    1
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.13._codebook.cluster_usage",
+   "dtype": "F32",
+   "shape": [
+    2048
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.13._codebook.embedding_sum",
+   "dtype": "F32",
+   "shape": [
+    2048,
+    256
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.14._codebook._initialized",
+   "dtype": "F32",
+   "shape": [
+    1
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.14._codebook.cluster_usage",
+   "dtype": "F32",
+   "shape": [
+    2048
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.14._codebook.embedding_sum",
+   "dtype": "F32",
+   "shape": [
+    2048,
+    256
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.15._codebook._initialized",
+   "dtype": "F32",
+   "shape": [
+    1
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.15._codebook.cluster_usage",
+   "dtype": "F32",
+   "shape": [
+    2048
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.15._codebook.embedding_sum",
+   "dtype": "F32",
+   "shape": [
+    2048,
+    256
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.16._codebook._initialized",
+   "dtype": "F32",
+   "shape": [
+    1
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.16._codebook.cluster_usage",
+   "dtype": "F32",
+   "shape": [
+    2048
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.16._codebook.embedding_sum",
+   "dtype": "F32",
+   "shape": [
+    2048,
+    256
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.17._codebook._initialized",
+   "dtype": "F32",
+   "shape": [
+    1
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.17._codebook.cluster_usage",
+   "dtype": "F32",
+   "shape": [
+    2048
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.17._codebook.embedding_sum",
+   "dtype": "F32",
+   "shape": [
+    2048,
+    256
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.18._codebook._initialized",
+   "dtype": "F32",
+   "shape": [
+    1
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.18._codebook.cluster_usage",
+   "dtype": "F32",
+   "shape": [
+    2048
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.18._codebook.embedding_sum",
+   "dtype": "F32",
+   "shape": [
+    2048,
+    256
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.19._codebook._initialized",
+   "dtype": "F32",
+   "shape": [
+    1
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.19._codebook.cluster_usage",
+   "dtype": "F32",
+   "shape": [
+    2048
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.19._codebook.embedding_sum",
+   "dtype": "F32",
+   "shape": [
+    2048,
+    256
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.2._codebook._initialized",
+   "dtype": "F32",
+   "shape": [
+    1
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.2._codebook.cluster_usage",
+   "dtype": "F32",
+   "shape": [
+    2048
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.2._codebook.embedding_sum",
+   "dtype": "F32",
+   "shape": [
+    2048,
+    256
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.20._codebook._initialized",
+   "dtype": "F32",
+   "shape": [
+    1
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.20._codebook.cluster_usage",
+   "dtype": "F32",
+   "shape": [
+    2048
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.20._codebook.embedding_sum",
+   "dtype": "F32",
+   "shape": [
+    2048,
+    256
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.21._codebook._initialized",
+   "dtype": "F32",
+   "shape": [
+    1
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.21._codebook.cluster_usage",
+   "dtype": "F32",
+   "shape": [
+    2048
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.21._codebook.embedding_sum",
+   "dtype": "F32",
+   "shape": [
+    2048,
+    256
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.22._codebook._initialized",
+   "dtype": "F32",
+   "shape": [
+    1
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.22._codebook.cluster_usage",
+   "dtype": "F32",
+   "shape": [
+    2048
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.22._codebook.embedding_sum",
+   "dtype": "F32",
+   "shape": [
+    2048,
+    256
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.23._codebook._initialized",
+   "dtype": "F32",
+   "shape": [
+    1
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.23._codebook.cluster_usage",
+   "dtype": "F32",
+   "shape": [
+    2048
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.23._codebook.embedding_sum",
+   "dtype": "F32",
+   "shape": [
+    2048,
+    256
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.24._codebook._initialized",
+   "dtype": "F32",
+   "shape": [
+    1
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.24._codebook.cluster_usage",
+   "dtype": "F32",
+   "shape": [
+    2048
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.24._codebook.embedding_sum",
+   "dtype": "F32",
+   "shape": [
+    2048,
+    256
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.25._codebook._initialized",
+   "dtype": "F32",
+   "shape": [
+    1
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.25._codebook.cluster_usage",
+   "dtype": "F32",
+   "shape": [
+    2048
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.25._codebook.embedding_sum",
+   "dtype": "F32",
+   "shape": [
+    2048,
+    256
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.26._codebook._initialized",
+   "dtype": "F32",
+   "shape": [
+    1
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.26._codebook.cluster_usage",
+   "dtype": "F32",
+   "shape": [
+    2048
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.26._codebook.embedding_sum",
+   "dtype": "F32",
+   "shape": [
+    2048,
+    256
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.27._codebook._initialized",
+   "dtype": "F32",
+   "shape": [
+    1
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.27._codebook.cluster_usage",
+   "dtype": "F32",
+   "shape": [
+    2048
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.27._codebook.embedding_sum",
+   "dtype": "F32",
+   "shape": [
+    2048,
+    256
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.28._codebook._initialized",
+   "dtype": "F32",
+   "shape": [
+    1
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.28._codebook.cluster_usage",
+   "dtype": "F32",
+   "shape": [
+    2048
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.28._codebook.embedding_sum",
+   "dtype": "F32",
+   "shape": [
+    2048,
+    256
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.29._codebook._initialized",
+   "dtype": "F32",
+   "shape": [
+    1
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.29._codebook.cluster_usage",
+   "dtype": "F32",
+   "shape": [
+    2048
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.29._codebook.embedding_sum",
+   "dtype": "F32",
+   "shape": [
+    2048,
+    256
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.3._codebook._initialized",
+   "dtype": "F32",
+   "shape": [
+    1
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.3._codebook.cluster_usage",
+   "dtype": "F32",
+   "shape": [
+    2048
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.3._codebook.embedding_sum",
+   "dtype": "F32",
+   "shape": [
+    2048,
+    256
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.30._codebook._initialized",
+   "dtype": "F32",
+   "shape": [
+    1
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.30._codebook.cluster_usage",
+   "dtype": "F32",
+   "shape": [
+    2048
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.30._codebook.embedding_sum",
+   "dtype": "F32",
+   "shape": [
+    2048,
+    256
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.4._codebook._initialized",
+   "dtype": "F32",
+   "shape": [
+    1
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.4._codebook.cluster_usage",
+   "dtype": "F32",
+   "shape": [
+    2048
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.4._codebook.embedding_sum",
+   "dtype": "F32",
+   "shape": [
+    2048,
+    256
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.5._codebook._initialized",
+   "dtype": "F32",
+   "shape": [
+    1
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.5._codebook.cluster_usage",
+   "dtype": "F32",
+   "shape": [
+    2048
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.5._codebook.embedding_sum",
+   "dtype": "F32",
+   "shape": [
+    2048,
+    256
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.6._codebook._initialized",
+   "dtype": "F32",
+   "shape": [
+    1
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.6._codebook.cluster_usage",
+   "dtype": "F32",
+   "shape": [
+    2048
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.6._codebook.embedding_sum",
+   "dtype": "F32",
+   "shape": [
+    2048,
+    256
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.7._codebook._initialized",
+   "dtype": "F32",
+   "shape": [
+    1
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.7._codebook.cluster_usage",
+   "dtype": "F32",
+   "shape": [
+    2048
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.7._codebook.embedding_sum",
+   "dtype": "F32",
+   "shape": [
+    2048,
+    256
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.8._codebook._initialized",
+   "dtype": "F32",
+   "shape": [
+    1
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.8._codebook.cluster_usage",
+   "dtype": "F32",
+   "shape": [
+    2048
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.8._codebook.embedding_sum",
+   "dtype": "F32",
+   "shape": [
+    2048,
+    256
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.9._codebook._initialized",
+   "dtype": "F32",
+   "shape": [
+    1
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.9._codebook.cluster_usage",
+   "dtype": "F32",
+   "shape": [
+    2048
+   ]
+  },
+  {
+   "name": "quantizer.rvq_rest.vq.layers.9._codebook.embedding_sum",
+   "dtype": "F32",
+   "shape": [
+    2048,
+    256
+   ]
+  },
+  {
+   "name": "upsample.convtr.convtr.convtr.weight",
+   "dtype": "F32",
+   "shape": [
+    512,
+    1,
+    4
+   ]
+  }
+ ]
+}

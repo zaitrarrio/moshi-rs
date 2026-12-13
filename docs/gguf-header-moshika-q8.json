@@ -1,0 +1,4888 @@
+{
+ "source_url": "https://huggingface.co/kyutai/moshika-candle-q8/resolve/main/model.q8.gguf",
+ "hf_repo": "kyutai/moshika-candle-q8",
+ "hf_repo_commit": "4b4a873fc1d3b92ce32b3ae91ff8e95bbb62193f",
+ "file_name": "model.q8.gguf",
+ "file_size": 8169420704,
+ "fetched": "2026-12-13 range request bytes 0-1048575 (header only; tensor data not included)",
+ "version": 2,
+ "tensor_count": 523,
+ "metadata_count": 0,
+ "metadata": [],
+ "alignment": 32,
+ "data_offset": 46240,
+ "type_histogram": {
+  "Q8_0": 362,
+  "F32": 161
+ },
+ "tensors": [
+  {
+   "name": "transformer.layers.27.gating.linear_in.weight",
+   "dims": [
+    4096,
+    22528
+   ],
+   "ty": "Q8_0",
+   "offset": 0
+  },
+  {
+   "name": "depformer.5.transformer.layers.3.gating.linear_out.weight",
+   "dims": [
+    2816,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 98041856
+  },
+  {
+   "name": "depformer.5.transformer.layers.2.norm1.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 101105664
+  },
+  {
+   "name": "depformer.4.transformer.layers.1.norm1.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 101109760
+  },
+  {
+   "name": "depformer.2.transformer.layers.1.norm2.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 101113856
+  },
+  {
+   "name": "depformer.4.transformer.layers.2.self_attn.in_proj_weight",
+   "dims": [
+    1024,
+    3072
+   ],
+   "ty": "Q8_0",
+   "offset": 101117952
+  },
+  {
+   "name": "transformer.layers.15.self_attn.out_proj.weight",
+   "dims": [
+    4096,
+    4096
+   ],
+   "ty": "Q8_0",
+   "offset": 104460288
+  },
+  {
+   "name": "depformer.5.transformer.layers.4.norm2.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 122286080
+  },
+  {
+   "name": "depformer.4.transformer.layers.4.gating.linear_out.weight",
+   "dims": [
+    2816,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 122290176
+  },
+  {
+   "name": "depformer.3.transformer.layers.1.self_attn.out_proj.weight",
+   "dims": [
+    1024,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 125353984
+  },
+  {
+   "name": "transformer.layers.5.norm1.alpha",
+   "dims": [
+    4096,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 126468096
+  },
+  {
+   "name": "emb.2.weight",
+   "dims": [
+    4096,
+    2049
+   ],
+   "ty": "Q8_0",
+   "offset": 126484480
+  },
+  {
+   "name": "depformer.2.transformer.layers.1.self_attn.out_proj.weight",
+   "dims": [
+    1024,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 135401728
+  },
+  {
+   "name": "transformer.layers.11.gating.linear_out.weight",
+   "dims": [
+    11264,
+    4096
+   ],
+   "ty": "Q8_0",
+   "offset": 136515840
+  },
+  {
+   "name": "depformer.3.transformer.layers.5.gating.linear_in.weight",
+   "dims": [
+    1024,
+    5632
+   ],
+   "ty": "Q8_0",
+   "offset": 185536768
+  },
+  {
+   "name": "transformer.layers.24.norm2.alpha",
+   "dims": [
+    4096,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 191664384
+  },
+  {
+   "name": "depformer.4.transformer.layers.2.gating.linear_in.weight",
+   "dims": [
+    1024,
+    5632
+   ],
+   "ty": "Q8_0",
+   "offset": 191680768
+  },
+  {
+   "name": "depformer.0.transformer.layers.3.gating.linear_in.weight",
+   "dims": [
+    1024,
+    5632
+   ],
+   "ty": "Q8_0",
+   "offset": 197808384
+  },
+  {
+   "name": "depformer.7.transformer.layers.1.norm2.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 203936000
+  },
+  {
+   "name": "depformer.2.transformer.layers.3.norm2.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 203940096
+  },
+  {
+   "name": "transformer.layers.16.norm1.alpha",
+   "dims": [
+    4096,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 203944192
+  },
+  {
+   "name": "depformer.4.transformer.layers.1.self_attn.out_proj.weight",
+   "dims": [
+    1024,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 203960576
+  },
+  {
+   "name": "transformer.layers.7.norm1.alpha",
+   "dims": [
+    4096,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 205074688
+  },
+  {
+   "name": "depformer.3.transformer.layers.2.self_attn.in_proj_weight",
+   "dims": [
+    1024,
+    3072
+   ],
+   "ty": "Q8_0",
+   "offset": 205091072
+  },
+  {
+   "name": "depformer.6.transformer.layers.5.norm1.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 208433408
+  },
+  {
+   "name": "depformer.1.transformer.layers.5.norm2.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 208437504
+  },
+  {
+   "name": "depformer.5.transformer.layers.0.self_attn.out_proj.weight",
+   "dims": [
+    1024,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 208441600
+  },
+  {
+   "name": "depformer.0.transformer.layers.3.norm1.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 209555712
+  },
+  {
+   "name": "depformer.1.transformer.layers.1.self_attn.out_proj.weight",
+   "dims": [
+    1024,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 209559808
+  },
+  {
+   "name": "transformer.layers.27.self_attn.in_proj_weight",
+   "dims": [
+    4096,
+    12288
+   ],
+   "ty": "Q8_0",
+   "offset": 210673920
+  },
+  {
+   "name": "transformer.layers.25.gating.linear_out.weight",
+   "dims": [
+    11264,
+    4096
+   ],
+   "ty": "Q8_0",
+   "offset": 264151296
+  },
+  {
+   "name": "depformer.7.transformer.layers.2.gating.linear_out.weight",
+   "dims": [
+    2816,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 313172224
+  },
+  {
+   "name": "transformer.layers.1.self_attn.in_proj_weight",
+   "dims": [
+    4096,
+    12288
+   ],
+   "ty": "Q8_0",
+   "offset": 316236032
+  },
+  {
+   "name": "depformer.4.transformer.layers.0.self_attn.in_proj_weight",
+   "dims": [
+    1024,
+    3072
+   ],
+   "ty": "Q8_0",
+   "offset": 369713408
+  },
+  {
+   "name": "depformer.6.transformer.layers.3.gating.linear_out.weight",
+   "dims": [
+    2816,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 373055744
+  },
+  {
+   "name": "depformer.6.transformer.layers.0.norm1.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 376119552
+  },
+  {
+   "name": "transformer.layers.20.gating.linear_in.weight",
+   "dims": [
+    4096,
+    22528
+   ],
+   "ty": "Q8_0",
+   "offset": 376123648
+  },
+  {
+   "name": "transformer.layers.2.self_attn.out_proj.weight",
+   "dims": [
+    4096,
+    4096
+   ],
+   "ty": "Q8_0",
+   "offset": 474165504
+  },
+  {
+   "name": "depformer.2.transformer.layers.0.gating.linear_out.weight",
+   "dims": [
+    2816,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 491991296
+  },
+  {
+   "name": "transformer.layers.15.norm2.alpha",
+   "dims": [
+    4096,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 495055104
+  },
+  {
+   "name": "transformer.layers.7.gating.linear_in.weight",
+   "dims": [
+    4096,
+    22528
+   ],
+   "ty": "Q8_0",
+   "offset": 495071488
+  },
+  {
+   "name": "depformer.5.transformer.layers.5.norm1.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 593113344
+  },
+  {
+   "name": "depformer.4.transformer.layers.3.norm1.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 593117440
+  },
+  {
+   "name": "transformer.layers.0.norm1.alpha",
+   "dims": [
+    4096,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 593121536
+  },
+  {
+   "name": "depformer.4.transformer.layers.4.self_attn.out_proj.weight",
+   "dims": [
+    1024,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 593137920
+  },
+  {
+   "name": "depformer.4.transformer.layers.3.norm2.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 594252032
+  },
+  {
+   "name": "transformer.layers.13.norm2.alpha",
+   "dims": [
+    4096,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 594256128
+  },
+  {
+   "name": "depformer.2.transformer.layers.5.norm2.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 594272512
+  },
+  {
+   "name": "depformer.4.transformer.layers.5.gating.linear_in.weight",
+   "dims": [
+    1024,
+    5632
+   ],
+   "ty": "Q8_0",
+   "offset": 594276608
+  },
+  {
+   "name": "transformer.layers.1.gating.linear_out.weight",
+   "dims": [
+    11264,
+    4096
+   ],
+   "ty": "Q8_0",
+   "offset": 600404224
+  },
+  {
+   "name": "transformer.layers.18.gating.linear_out.weight",
+   "dims": [
+    11264,
+    4096
+   ],
+   "ty": "Q8_0",
+   "offset": 649425152
+  },
+  {
+   "name": "depformer.5.transformer.layers.3.gating.linear_in.weight",
+   "dims": [
+    1024,
+    5632
+   ],
+   "ty": "Q8_0",
+   "offset": 698446080
+  },
+  {
+   "name": "depformer.0.transformer.layers.5.norm1.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 704573696
+  },
+  {
+   "name": "transformer.layers.30.norm1.alpha",
+   "dims": [
+    4096,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 704577792
+  },
+  {
+   "name": "depformer.2.linear_out.weight",
+   "dims": [
+    1024,
+    2048
+   ],
+   "ty": "Q8_0",
+   "offset": 704594176
+  },
+  {
+   "name": "transformer.layers.0.norm2.alpha",
+   "dims": [
+    4096,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 706822400
+  },
+  {
+   "name": "depformer.5.transformer.layers.1.gating.linear_in.weight",
+   "dims": [
+    1024,
+    5632
+   ],
+   "ty": "Q8_0",
+   "offset": 706838784
+  },
+  {
+   "name": "depformer.2.transformer.layers.2.gating.linear_in.weight",
+   "dims": [
+    1024,
+    5632
+   ],
+   "ty": "Q8_0",
+   "offset": 712966400
+  },
+  {
+   "name": "emb.7.weight",
+   "dims": [
+    4096,
+    2049
+   ],
+   "ty": "Q8_0",
+   "offset": 719094016
+  },
+  {
+   "name": "emb.1.weight",
+   "dims": [
+    4096,
+    2049
+   ],
+   "ty": "Q8_0",
+   "offset": 728011264
+  },
+  {
+   "name": "transformer.layers.9.self_attn.out_proj.weight",
+   "dims": [
+    4096,
+    4096
+   ],
+   "ty": "Q8_0",
+   "offset": 736928512
+  },
+  {
+   "name": "transformer.layers.18.gating.linear_in.weight",
+   "dims": [
+    4096,
+    22528
+   ],
+   "ty": "Q8_0",
+   "offset": 754754304
+  },
+  {
+   "name": "transformer.layers.19.gating.linear_out.weight",
+   "dims": [
+    11264,
+    4096
+   ],
+   "ty": "Q8_0",
+   "offset": 852796160
+  },
+  {
+   "name": "transformer.layers.26.norm1.alpha",
+   "dims": [
+    4096,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 901817088
+  },
+  {
+   "name": "depformer.7.transformer.layers.1.self_attn.in_proj_weight",
+   "dims": [
+    1024,
+    3072
+   ],
+   "ty": "Q8_0",
+   "offset": 901833472
+  },
+  {
+   "name": "depformer.5.emb.weight",
+   "dims": [
+    1024,
+    2049
+   ],
+   "ty": "Q8_0",
+   "offset": 905175808
+  },
+  {
+   "name": "transformer.layers.31.gating.linear_out.weight",
+   "dims": [
+    11264,
+    4096
+   ],
+   "ty": "Q8_0",
+   "offset": 907405120
+  },
+  {
+   "name": "transformer.layers.10.gating.linear_out.weight",
+   "dims": [
+    11264,
+    4096
+   ],
+   "ty": "Q8_0",
+   "offset": 956426048
+  },
+  {
+   "name": "transformer.layers.19.self_attn.in_proj_weight",
+   "dims": [
+    4096,
+    12288
+   ],
+   "ty": "Q8_0",
+   "offset": 1005446976
+  },
+  {
+   "name": "depformer.5.transformer.layers.4.self_attn.out_proj.weight",
+   "dims": [
+    1024,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 1058924352
+  },
+  {
+   "name": "transformer.layers.14.norm2.alpha",
+   "dims": [
+    4096,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 1060038464
+  },
+  {
+   "name": "depformer.7.transformer.layers.1.gating.linear_out.weight",
+   "dims": [
+    2816,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 1060054848
+  },
+  {
+   "name": "transformer.layers.22.norm1.alpha",
+   "dims": [
+    4096,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 1063118656
+  },
+  {
+   "name": "depformer.7.transformer.layers.2.self_attn.in_proj_weight",
+   "dims": [
+    1024,
+    3072
+   ],
+   "ty": "Q8_0",
+   "offset": 1063135040
+  },
+  {
+   "name": "transformer.layers.9.self_attn.in_proj_weight",
+   "dims": [
+    4096,
+    12288
+   ],
+   "ty": "Q8_0",
+   "offset": 1066477376
+  },
+  {
+   "name": "transformer.layers.28.gating.linear_in.weight",
+   "dims": [
+    4096,
+    22528
+   ],
+   "ty": "Q8_0",
+   "offset": 1119954752
+  },
+  {
+   "name": "depformer.5.transformer.layers.0.gating.linear_in.weight",
+   "dims": [
+    1024,
+    5632
+   ],
+   "ty": "Q8_0",
+   "offset": 1217996608
+  },
+  {
+   "name": "transformer.layers.0.self_attn.in_proj_weight",
+   "dims": [
+    4096,
+    12288
+   ],
+   "ty": "Q8_0",
+   "offset": 1224124224
+  },
+  {
+   "name": "depformer.3.transformer.layers.2.gating.linear_out.weight",
+   "dims": [
+    2816,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 1277601600
+  },
+  {
+   "name": "depformer.1.emb.weight",
+   "dims": [
+    1024,
+    2049
+   ],
+   "ty": "Q8_0",
+   "offset": 1280665408
+  },
+  {
+   "name": "depformer.0.transformer.layers.3.norm2.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 1282894720
+  },
+  {
+   "name": "depformer.0.transformer.layers.0.self_attn.out_proj.weight",
+   "dims": [
+    1024,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 1282898816
+  },
+  {
+   "name": "depformer.6.transformer.layers.3.self_attn.in_proj_weight",
+   "dims": [
+    1024,
+    3072
+   ],
+   "ty": "Q8_0",
+   "offset": 1284012928
+  },
+  {
+   "name": "transformer.layers.28.self_attn.out_proj.weight",
+   "dims": [
+    4096,
+    4096
+   ],
+   "ty": "Q8_0",
+   "offset": 1287355264
+  },
+  {
+   "name": "depformer.3.transformer.layers.0.self_attn.out_proj.weight",
+   "dims": [
+    1024,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 1305181056
+  },
+  {
+   "name": "depformer.7.linear_in.weight",
+   "dims": [
+    4096,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 1306295168
+  },
+  {
+   "name": "transformer.layers.30.norm2.alpha",
+   "dims": [
+    4096,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 1310751616
+  },
+  {
+   "name": "depformer.3.transformer.layers.3.gating.linear_in.weight",
+   "dims": [
+    1024,
+    5632
+   ],
+   "ty": "Q8_0",
+   "offset": 1310768000
+  },
+  {
+   "name": "depformer.4.transformer.layers.4.self_attn.in_proj_weight",
+   "dims": [
+    1024,
+    3072
+   ],
+   "ty": "Q8_0",
+   "offset": 1316895616
+  },
+  {
+   "name": "depformer.2.transformer.layers.0.gating.linear_in.weight",
+   "dims": [
+    1024,
+    5632
+   ],
+   "ty": "Q8_0",
+   "offset": 1320237952
+  },
+  {
+   "name": "depformer.5.transformer.layers.1.self_attn.in_proj_weight",
+   "dims": [
+    1024,
+    3072
+   ],
+   "ty": "Q8_0",
+   "offset": 1326365568
+  },
+  {
+   "name": "depformer.7.transformer.layers.3.gating.linear_in.weight",
+   "dims": [
+    1024,
+    5632
+   ],
+   "ty": "Q8_0",
+   "offset": 1329707904
+  },
+  {
+   "name": "transformer.layers.8.norm2.alpha",
+   "dims": [
+    4096,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 1335835520
+  },
+  {
+   "name": "transformer.layers.14.gating.linear_in.weight",
+   "dims": [
+    4096,
+    22528
+   ],
+   "ty": "Q8_0",
+   "offset": 1335851904
+  },
+  {
+   "name": "depformer.1.transformer.layers.2.norm2.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 1433893760
+  },
+  {
+   "name": "transformer.layers.20.self_attn.in_proj_weight",
+   "dims": [
+    4096,
+    12288
+   ],
+   "ty": "Q8_0",
+   "offset": 1433897856
+  },
+  {
+   "name": "depformer.2.transformer.layers.2.norm2.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 1487375232
+  },
+  {
+   "name": "depformer.1.transformer.layers.3.self_attn.out_proj.weight",
+   "dims": [
+    1024,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 1487379328
+  },
+  {
+   "name": "transformer.layers.3.self_attn.in_proj_weight",
+   "dims": [
+    4096,
+    12288
+   ],
+   "ty": "Q8_0",
+   "offset": 1488493440
+  },
+  {
+   "name": "transformer.layers.19.gating.linear_in.weight",
+   "dims": [
+    4096,
+    22528
+   ],
+   "ty": "Q8_0",
+   "offset": 1541970816
+  },
+  {
+   "name": "depformer.1.transformer.layers.5.gating.linear_in.weight",
+   "dims": [
+    1024,
+    5632
+   ],
+   "ty": "Q8_0",
+   "offset": 1640012672
+  },
+  {
+   "name": "depformer.3.transformer.layers.4.self_attn.in_proj_weight",
+   "dims": [
+    1024,
+    3072
+   ],
+   "ty": "Q8_0",
+   "offset": 1646140288
+  },
+  {
+   "name": "depformer.4.transformer.layers.4.norm1.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 1649482624
+  },
+  {
+   "name": "depformer.0.transformer.layers.1.gating.linear_out.weight",
+   "dims": [
+    2816,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 1649486720
+  },
+  {
+   "name": "depformer.0.emb.weight",
+   "dims": [
+    1024,
+    32001
+   ],
+   "ty": "Q8_0",
+   "offset": 1652550528
+  },
+  {
+   "name": "depformer.2.transformer.layers.3.self_attn.out_proj.weight",
+   "dims": [
+    1024,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 1687367616
+  },
+  {
+   "name": "transformer.layers.4.norm1.alpha",
+   "dims": [
+    4096,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 1688481728
+  },
+  {
+   "name": "transformer.layers.6.gating.linear_out.weight",
+   "dims": [
+    11264,
+    4096
+   ],
+   "ty": "Q8_0",
+   "offset": 1688498112
+  },
+  {
+   "name": "transformer.layers.8.self_attn.out_proj.weight",
+   "dims": [
+    4096,
+    4096
+   ],
+   "ty": "Q8_0",
+   "offset": 1737519040
+  },
+  {
+   "name": "depformer.5.transformer.layers.4.gating.linear_in.weight",
+   "dims": [
+    1024,
+    5632
+   ],
+   "ty": "Q8_0",
+   "offset": 1755344832
+  },
+  {
+   "name": "transformer.layers.31.self_attn.out_proj.weight",
+   "dims": [
+    4096,
+    4096
+   ],
+   "ty": "Q8_0",
+   "offset": 1761472448
+  },
+  {
+   "name": "transformer.layers.11.self_attn.in_proj_weight",
+   "dims": [
+    4096,
+    12288
+   ],
+   "ty": "Q8_0",
+   "offset": 1779298240
+  },
+  {
+   "name": "transformer.layers.7.self_attn.out_proj.weight",
+   "dims": [
+    4096,
+    4096
+   ],
+   "ty": "Q8_0",
+   "offset": 1832775616
+  },
+  {
+   "name": "depformer.6.transformer.layers.4.gating.linear_in.weight",
+   "dims": [
+    1024,
+    5632
+   ],
+   "ty": "Q8_0",
+   "offset": 1850601408
+  },
+  {
+   "name": "transformer.layers.11.gating.linear_in.weight",
+   "dims": [
+    4096,
+    22528
+   ],
+   "ty": "Q8_0",
+   "offset": 1856729024
+  },
+  {
+   "name": "depformer.4.transformer.layers.5.self_attn.out_proj.weight",
+   "dims": [
+    1024,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 1954770880
+  },
+  {
+   "name": "transformer.layers.21.gating.linear_out.weight",
+   "dims": [
+    11264,
+    4096
+   ],
+   "ty": "Q8_0",
+   "offset": 1955884992
+  },
+  {
+   "name": "depformer.3.transformer.layers.3.self_attn.in_proj_weight",
+   "dims": [
+    1024,
+    3072
+   ],
+   "ty": "Q8_0",
+   "offset": 2004905920
+  },
+  {
+   "name": "depformer.3.transformer.layers.5.self_attn.in_proj_weight",
+   "dims": [
+    1024,
+    3072
+   ],
+   "ty": "Q8_0",
+   "offset": 2008248256
+  },
+  {
+   "name": "transformer.layers.23.gating.linear_in.weight",
+   "dims": [
+    4096,
+    22528
+   ],
+   "ty": "Q8_0",
+   "offset": 2011590592
+  },
+  {
+   "name": "depformer.7.transformer.layers.4.norm2.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 2109632448
+  },
+  {
+   "name": "depformer.3.linear_out.weight",
+   "dims": [
+    1024,
+    2048
+   ],
+   "ty": "Q8_0",
+   "offset": 2109636544
+  },
+  {
+   "name": "depformer.5.transformer.layers.4.self_attn.in_proj_weight",
+   "dims": [
+    1024,
+    3072
+   ],
+   "ty": "Q8_0",
+   "offset": 2111864768
+  },
+  {
+   "name": "depformer.7.emb.weight",
+   "dims": [
+    1024,
+    2049
+   ],
+   "ty": "Q8_0",
+   "offset": 2115207104
+  },
+  {
+   "name": "depformer.6.transformer.layers.2.norm1.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 2117436416
+  },
+  {
+   "name": "depformer.7.transformer.layers.1.self_attn.out_proj.weight",
+   "dims": [
+    1024,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 2117440512
+  },
+  {
+   "name": "transformer.layers.9.norm1.alpha",
+   "dims": [
+    4096,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 2118554624
+  },
+  {
+   "name": "transformer.layers.31.norm2.alpha",
+   "dims": [
+    4096,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 2118571008
+  },
+  {
+   "name": "depformer.1.transformer.layers.1.self_attn.in_proj_weight",
+   "dims": [
+    1024,
+    3072
+   ],
+   "ty": "Q8_0",
+   "offset": 2118587392
+  },
+  {
+   "name": "transformer.layers.24.gating.linear_out.weight",
+   "dims": [
+    11264,
+    4096
+   ],
+   "ty": "Q8_0",
+   "offset": 2121929728
+  },
+  {
+   "name": "depformer.0.transformer.layers.4.gating.linear_out.weight",
+   "dims": [
+    2816,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 2170950656
+  },
+  {
+   "name": "depformer.3.transformer.layers.0.gating.linear_in.weight",
+   "dims": [
+    1024,
+    5632
+   ],
+   "ty": "Q8_0",
+   "offset": 2174014464
+  },
+  {
+   "name": "transformer.layers.3.gating.linear_out.weight",
+   "dims": [
+    11264,
+    4096
+   ],
+   "ty": "Q8_0",
+   "offset": 2180142080
+  },
+  {
+   "name": "transformer.layers.13.self_attn.out_proj.weight",
+   "dims": [
+    4096,
+    4096
+   ],
+   "ty": "Q8_0",
+   "offset": 2229163008
+  },
+  {
+   "name": "depformer.4.transformer.layers.0.self_attn.out_proj.weight",
+   "dims": [
+    1024,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 2246988800
+  },
+  {
+   "name": "depformer.6.transformer.layers.1.gating.linear_in.weight",
+   "dims": [
+    1024,
+    5632
+   ],
+   "ty": "Q8_0",
+   "offset": 2248102912
+  },
+  {
+   "name": "depformer.1.transformer.layers.0.norm2.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 2254230528
+  },
+  {
+   "name": "depformer.0.transformer.layers.2.norm1.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 2254234624
+  },
+  {
+   "name": "transformer.layers.1.gating.linear_in.weight",
+   "dims": [
+    4096,
+    22528
+   ],
+   "ty": "Q8_0",
+   "offset": 2254238720
+  },
+  {
+   "name": "depformer.1.transformer.layers.3.norm1.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 2352280576
+  },
+  {
+   "name": "depformer.6.transformer.layers.5.gating.linear_out.weight",
+   "dims": [
+    2816,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 2352284672
+  },
+  {
+   "name": "depformer.4.transformer.layers.2.norm2.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 2355348480
+  },
+  {
+   "name": "depformer.3.transformer.layers.2.norm1.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 2355352576
+  },
+  {
+   "name": "transformer.layers.10.self_attn.in_proj_weight",
+   "dims": [
+    4096,
+    12288
+   ],
+   "ty": "Q8_0",
+   "offset": 2355356672
+  },
+  {
+   "name": "transformer.layers.8.gating.linear_out.weight",
+   "dims": [
+    11264,
+    4096
+   ],
+   "ty": "Q8_0",
+   "offset": 2408834048
+  },
+  {
+   "name": "transformer.layers.12.gating.linear_in.weight",
+   "dims": [
+    4096,
+    22528
+   ],
+   "ty": "Q8_0",
+   "offset": 2457854976
+  },
+  {
+   "name": "transformer.layers.26.self_attn.out_proj.weight",
+   "dims": [
+    4096,
+    4096
+   ],
+   "ty": "Q8_0",
+   "offset": 2555896832
+  },
+  {
+   "name": "depformer.7.transformer.layers.4.norm1.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 2573722624
+  },
+  {
+   "name": "transformer.layers.30.self_attn.in_proj_weight",
+   "dims": [
+    4096,
+    12288
+   ],
+   "ty": "Q8_0",
+   "offset": 2573726720
+  },
+  {
+   "name": "out_norm.alpha",
+   "dims": [
+    4096,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 2627204096
+  },
+  {
+   "name": "transformer.layers.15.norm1.alpha",
+   "dims": [
+    4096,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 2627220480
+  },
+  {
+   "name": "depformer.2.transformer.layers.2.self_attn.in_proj_weight",
+   "dims": [
+    1024,
+    3072
+   ],
+   "ty": "Q8_0",
+   "offset": 2627236864
+  },
+  {
+   "name": "depformer.0.transformer.layers.4.norm1.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 2630579200
+  },
+  {
+   "name": "depformer.1.transformer.layers.0.norm1.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 2630583296
+  },
+  {
+   "name": "emb.6.weight",
+   "dims": [
+    4096,
+    2049
+   ],
+   "ty": "Q8_0",
+   "offset": 2630587392
+  },
+  {
+   "name": "transformer.layers.2.gating.linear_out.weight",
+   "dims": [
+    11264,
+    4096
+   ],
+   "ty": "Q8_0",
+   "offset": 2639504640
+  },
+  {
+   "name": "depformer.0.transformer.layers.1.gating.linear_in.weight",
+   "dims": [
+    1024,
+    5632
+   ],
+   "ty": "Q8_0",
+   "offset": 2688525568
+  },
+  {
+   "name": "depformer.6.transformer.layers.5.self_attn.in_proj_weight",
+   "dims": [
+    1024,
+    3072
+   ],
+   "ty": "Q8_0",
+   "offset": 2694653184
+  },
+  {
+   "name": "transformer.layers.0.gating.linear_in.weight",
+   "dims": [
+    4096,
+    22528
+   ],
+   "ty": "Q8_0",
+   "offset": 2697995520
+  },
+  {
+   "name": "depformer.4.transformer.layers.5.norm1.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 2796037376
+  },
+  {
+   "name": "depformer.7.transformer.layers.3.gating.linear_out.weight",
+   "dims": [
+    2816,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 2796041472
+  },
+  {
+   "name": "depformer.6.transformer.layers.5.self_attn.out_proj.weight",
+   "dims": [
+    1024,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 2799105280
+  },
+  {
+   "name": "depformer.3.transformer.layers.3.norm1.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 2800219392
+  },
+  {
+   "name": "depformer.2.transformer.layers.4.self_attn.out_proj.weight",
+   "dims": [
+    1024,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 2800223488
+  },
+  {
+   "name": "transformer.layers.17.gating.linear_out.weight",
+   "dims": [
+    11264,
+    4096
+   ],
+   "ty": "Q8_0",
+   "offset": 2801337600
+  },
+  {
+   "name": "transformer.layers.2.norm2.alpha",
+   "dims": [
+    4096,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 2850358528
+  },
+  {
+   "name": "depformer.4.transformer.layers.4.norm2.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 2850374912
+  },
+  {
+   "name": "depformer.0.transformer.layers.0.norm1.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 2850379008
+  },
+  {
+   "name": "transformer.layers.12.self_attn.out_proj.weight",
+   "dims": [
+    4096,
+    4096
+   ],
+   "ty": "Q8_0",
+   "offset": 2850383104
+  },
+  {
+   "name": "depformer.3.transformer.layers.0.norm2.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 2868208896
+  },
+  {
+   "name": "depformer.7.transformer.layers.3.self_attn.in_proj_weight",
+   "dims": [
+    1024,
+    3072
+   ],
+   "ty": "Q8_0",
+   "offset": 2868212992
+  },
+  {
+   "name": "depformer.1.transformer.layers.0.gating.linear_out.weight",
+   "dims": [
+    2816,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 2871555328
+  },
+  {
+   "name": "transformer.layers.26.self_attn.in_proj_weight",
+   "dims": [
+    4096,
+    12288
+   ],
+   "ty": "Q8_0",
+   "offset": 2874619136
+  },
+  {
+   "name": "depformer.5.transformer.layers.5.self_attn.in_proj_weight",
+   "dims": [
+    1024,
+    3072
+   ],
+   "ty": "Q8_0",
+   "offset": 2928096512
+  },
+  {
+   "name": "depformer.0.transformer.layers.3.gating.linear_out.weight",
+   "dims": [
+    2816,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 2931438848
+  },
+  {
+   "name": "depformer.2.transformer.layers.0.norm1.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 2934502656
+  },
+  {
+   "name": "emb.15.weight",
+   "dims": [
+    4096,
+    2049
+   ],
+   "ty": "Q8_0",
+   "offset": 2934506752
+  },
+  {
+   "name": "depformer.5.transformer.layers.2.self_attn.out_proj.weight",
+   "dims": [
+    1024,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 2943424000
+  },
+  {
+   "name": "depformer.7.transformer.layers.4.self_attn.in_proj_weight",
+   "dims": [
+    1024,
+    3072
+   ],
+   "ty": "Q8_0",
+   "offset": 2944538112
+  },
+  {
+   "name": "depformer.6.transformer.layers.4.norm1.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 2947880448
+  },
+  {
+   "name": "depformer.1.transformer.layers.4.self_attn.out_proj.weight",
+   "dims": [
+    1024,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 2947884544
+  },
+  {
+   "name": "depformer.3.transformer.layers.1.gating.linear_in.weight",
+   "dims": [
+    1024,
+    5632
+   ],
+   "ty": "Q8_0",
+   "offset": 2948998656
+  },
+  {
+   "name": "transformer.layers.29.gating.linear_out.weight",
+   "dims": [
+    11264,
+    4096
+   ],
+   "ty": "Q8_0",
+   "offset": 2955126272
+  },
+  {
+   "name": "depformer.6.transformer.layers.0.gating.linear_in.weight",
+   "dims": [
+    1024,
+    5632
+   ],
+   "ty": "Q8_0",
+   "offset": 3004147200
+  },
+  {
+   "name": "depformer.2.transformer.layers.4.self_attn.in_proj_weight",
+   "dims": [
+    1024,
+    3072
+   ],
+   "ty": "Q8_0",
+   "offset": 3010274816
+  },
+  {
+   "name": "transformer.layers.26.gating.linear_out.weight",
+   "dims": [
+    11264,
+    4096
+   ],
+   "ty": "Q8_0",
+   "offset": 3013617152
+  },
+  {
+   "name": "transformer.layers.8.self_attn.in_proj_weight",
+   "dims": [
+    4096,
+    12288
+   ],
+   "ty": "Q8_0",
+   "offset": 3062638080
+  },
+  {
+   "name": "transformer.layers.15.gating.linear_out.weight",
+   "dims": [
+    11264,
+    4096
+   ],
+   "ty": "Q8_0",
+   "offset": 3116115456
+  },
+  {
+   "name": "transformer.layers.31.norm1.alpha",
+   "dims": [
+    4096,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 3165136384
+  },
+  {
+   "name": "depformer.1.transformer.layers.5.gating.linear_out.weight",
+   "dims": [
+    2816,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 3165152768
+  },
+  {
+   "name": "transformer.layers.2.self_attn.in_proj_weight",
+   "dims": [
+    4096,
+    12288
+   ],
+   "ty": "Q8_0",
+   "offset": 3168216576
+  },
+  {
+   "name": "depformer.7.transformer.layers.0.norm1.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 3221693952
+  },
+  {
+   "name": "transformer.layers.10.gating.linear_in.weight",
+   "dims": [
+    4096,
+    22528
+   ],
+   "ty": "Q8_0",
+   "offset": 3221698048
+  },
+  {
+   "name": "transformer.layers.23.self_attn.in_proj_weight",
+   "dims": [
+    4096,
+    12288
+   ],
+   "ty": "Q8_0",
+   "offset": 3319739904
+  },
+  {
+   "name": "depformer.5.transformer.layers.2.self_attn.in_proj_weight",
+   "dims": [
+    1024,
+    3072
+   ],
+   "ty": "Q8_0",
+   "offset": 3373217280
+  },
+  {
+   "name": "emb.9.weight",
+   "dims": [
+    4096,
+    2049
+   ],
+   "ty": "Q8_0",
+   "offset": 3376559616
+  },
+  {
+   "name": "transformer.layers.12.gating.linear_out.weight",
+   "dims": [
+    11264,
+    4096
+   ],
+   "ty": "Q8_0",
+   "offset": 3385476864
+  },
+  {
+   "name": "depformer.3.transformer.layers.4.gating.linear_out.weight",
+   "dims": [
+    2816,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 3434497792
+  },
+  {
+   "name": "transformer.layers.7.norm2.alpha",
+   "dims": [
+    4096,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 3437561600
+  },
+  {
+   "name": "depformer.0.transformer.layers.4.self_attn.in_proj_weight",
+   "dims": [
+    1024,
+    3072
+   ],
+   "ty": "Q8_0",
+   "offset": 3437577984
+  },
+  {
+   "name": "depformer.1.transformer.layers.2.gating.linear_in.weight",
+   "dims": [
+    1024,
+    5632
+   ],
+   "ty": "Q8_0",
+   "offset": 3440920320
+  },
+  {
+   "name": "depformer.2.transformer.layers.1.gating.linear_out.weight",
+   "dims": [
+    2816,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 3447047936
+  },
+  {
+   "name": "depformer.1.transformer.layers.1.gating.linear_out.weight",
+   "dims": [
+    2816,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 3450111744
+  },
+  {
+   "name": "transformer.layers.24.gating.linear_in.weight",
+   "dims": [
+    4096,
+    22528
+   ],
+   "ty": "Q8_0",
+   "offset": 3453175552
+  },
+  {
+   "name": "depformer.5.transformer.layers.0.norm1.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 3551217408
+  },
+  {
+   "name": "depformer.3.transformer.layers.2.norm2.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 3551221504
+  },
+  {
+   "name": "depformer.4.transformer.layers.5.gating.linear_out.weight",
+   "dims": [
+    2816,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 3551225600
+  },
+  {
+   "name": "depformer.5.transformer.layers.3.norm2.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 3554289408
+  },
+  {
+   "name": "transformer.layers.16.gating.linear_in.weight",
+   "dims": [
+    4096,
+    22528
+   ],
+   "ty": "Q8_0",
+   "offset": 3554293504
+  },
+  {
+   "name": "transformer.layers.6.self_attn.out_proj.weight",
+   "dims": [
+    4096,
+    4096
+   ],
+   "ty": "Q8_0",
+   "offset": 3652335360
+  },
+  {
+   "name": "depformer.7.transformer.layers.5.self_attn.in_proj_weight",
+   "dims": [
+    1024,
+    3072
+   ],
+   "ty": "Q8_0",
+   "offset": 3670161152
+  },
+  {
+   "name": "depformer.2.transformer.layers.5.gating.linear_in.weight",
+   "dims": [
+    1024,
+    5632
+   ],
+   "ty": "Q8_0",
+   "offset": 3673503488
+  },
+  {
+   "name": "depformer.7.transformer.layers.3.self_attn.out_proj.weight",
+   "dims": [
+    1024,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 3679631104
+  },
+  {
+   "name": "depformer.3.transformer.layers.2.gating.linear_in.weight",
+   "dims": [
+    1024,
+    5632
+   ],
+   "ty": "Q8_0",
+   "offset": 3680745216
+  },
+  {
+   "name": "transformer.layers.26.gating.linear_in.weight",
+   "dims": [
+    4096,
+    22528
+   ],
+   "ty": "Q8_0",
+   "offset": 3686872832
+  },
+  {
+   "name": "depformer.4.linear_out.weight",
+   "dims": [
+    1024,
+    2048
+   ],
+   "ty": "Q8_0",
+   "offset": 3784914688
+  },
+  {
+   "name": "depformer.5.transformer.layers.0.self_attn.in_proj_weight",
+   "dims": [
+    1024,
+    3072
+   ],
+   "ty": "Q8_0",
+   "offset": 3787142912
+  },
+  {
+   "name": "transformer.layers.12.norm1.alpha",
+   "dims": [
+    4096,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 3790485248
+  },
+  {
+   "name": "depformer.5.transformer.layers.3.self_attn.in_proj_weight",
+   "dims": [
+    1024,
+    3072
+   ],
+   "ty": "Q8_0",
+   "offset": 3790501632
+  },
+  {
+   "name": "depformer.1.transformer.layers.4.gating.linear_out.weight",
+   "dims": [
+    2816,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 3793843968
+  },
+  {
+   "name": "transformer.layers.23.gating.linear_out.weight",
+   "dims": [
+    11264,
+    4096
+   ],
+   "ty": "Q8_0",
+   "offset": 3796907776
+  },
+  {
+   "name": "depformer.5.transformer.layers.1.norm1.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 3845928704
+  },
+  {
+   "name": "depformer.7.transformer.layers.3.norm1.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 3845932800
+  },
+  {
+   "name": "depformer.1.transformer.layers.1.norm2.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 3845936896
+  },
+  {
+   "name": "transformer.layers.27.norm2.alpha",
+   "dims": [
+    4096,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 3845940992
+  },
+  {
+   "name": "depformer.5.transformer.layers.1.norm2.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 3845957376
+  },
+  {
+   "name": "depformer.2.linear_in.weight",
+   "dims": [
+    4096,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 3845961472
+  },
+  {
+   "name": "transformer.layers.13.gating.linear_in.weight",
+   "dims": [
+    4096,
+    22528
+   ],
+   "ty": "Q8_0",
+   "offset": 3850417920
+  },
+  {
+   "name": "transformer.layers.13.norm1.alpha",
+   "dims": [
+    4096,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 3948459776
+  },
+  {
+   "name": "depformer.0.transformer.layers.4.gating.linear_in.weight",
+   "dims": [
+    1024,
+    5632
+   ],
+   "ty": "Q8_0",
+   "offset": 3948476160
+  },
+  {
+   "name": "depformer.6.transformer.layers.4.self_attn.in_proj_weight",
+   "dims": [
+    1024,
+    3072
+   ],
+   "ty": "Q8_0",
+   "offset": 3954603776
+  },
+  {
+   "name": "transformer.layers.18.norm1.alpha",
+   "dims": [
+    4096,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 3957946112
+  },
+  {
+   "name": "depformer.6.transformer.layers.2.self_attn.in_proj_weight",
+   "dims": [
+    1024,
+    3072
+   ],
+   "ty": "Q8_0",
+   "offset": 3957962496
+  },
+  {
+   "name": "depformer.3.transformer.layers.1.norm2.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 3961304832
+  },
+  {
+   "name": "depformer.7.transformer.layers.1.norm1.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 3961308928
+  },
+  {
+   "name": "depformer.4.transformer.layers.1.gating.linear_in.weight",
+   "dims": [
+    1024,
+    5632
+   ],
+   "ty": "Q8_0",
+   "offset": 3961313024
+  },
+  {
+   "name": "depformer.1.transformer.layers.0.gating.linear_in.weight",
+   "dims": [
+    1024,
+    5632
+   ],
+   "ty": "Q8_0",
+   "offset": 3967440640
+  },
+  {
+   "name": "depformer.5.transformer.layers.2.norm2.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 3973568256
+  },
+  {
+   "name": "depformer.4.transformer.layers.3.self_attn.out_proj.weight",
+   "dims": [
+    1024,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 3973572352
+  },
+  {
+   "name": "transformer.layers.30.gating.linear_in.weight",
+   "dims": [
+    4096,
+    22528
+   ],
+   "ty": "Q8_0",
+   "offset": 3974686464
+  },
+  {
+   "name": "transformer.layers.3.self_attn.out_proj.weight",
+   "dims": [
+    4096,
+    4096
+   ],
+   "ty": "Q8_0",
+   "offset": 4072728320
+  },
+  {
+   "name": "depformer.5.transformer.layers.0.norm2.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 4090554112
+  },
+  {
+   "name": "depformer.0.transformer.layers.2.norm2.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 4090558208
+  },
+  {
+   "name": "transformer.layers.10.norm1.alpha",
+   "dims": [
+    4096,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 4090562304
+  },
+  {
+   "name": "depformer.1.transformer.layers.2.gating.linear_out.weight",
+   "dims": [
+    2816,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 4090578688
+  },
+  {
+   "name": "transformer.layers.25.gating.linear_in.weight",
+   "dims": [
+    4096,
+    22528
+   ],
+   "ty": "Q8_0",
+   "offset": 4093642496
+  },
+  {
+   "name": "depformer.7.transformer.layers.4.gating.linear_in.weight",
+   "dims": [
+    1024,
+    5632
+   ],
+   "ty": "Q8_0",
+   "offset": 4191684352
+  },
+  {
+   "name": "depformer.6.transformer.layers.0.gating.linear_out.weight",
+   "dims": [
+    2816,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 4197811968
+  },
+  {
+   "name": "depformer.2.transformer.layers.2.self_attn.out_proj.weight",
+   "dims": [
+    1024,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 4200875776
+  },
+  {
+   "name": "depformer.0.transformer.layers.2.gating.linear_in.weight",
+   "dims": [
+    1024,
+    5632
+   ],
+   "ty": "Q8_0",
+   "offset": 4201989888
+  },
+  {
+   "name": "depformer.7.transformer.layers.5.self_attn.out_proj.weight",
+   "dims": [
+    1024,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 4208117504
+  },
+  {
+   "name": "transformer.layers.10.self_attn.out_proj.weight",
+   "dims": [
+    4096,
+    4096
+   ],
+   "ty": "Q8_0",
+   "offset": 4209231616
+  },
+  {
+   "name": "depformer.1.transformer.layers.3.gating.linear_in.weight",
+   "dims": [
+    1024,
+    5632
+   ],
+   "ty": "Q8_0",
+   "offset": 4227057408
+  },
+  {
+   "name": "transformer.layers.2.norm1.alpha",
+   "dims": [
+    4096,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 4233185024
+  },
+  {
+   "name": "depformer.1.linear_out.weight",
+   "dims": [
+    1024,
+    2048
+   ],
+   "ty": "Q8_0",
+   "offset": 4233201408
+  },
+  {
+   "name": "depformer.0.transformer.layers.2.self_attn.in_proj_weight",
+   "dims": [
+    1024,
+    3072
+   ],
+   "ty": "Q8_0",
+   "offset": 4235429632
+  },
+  {
+   "name": "transformer.layers.20.norm1.alpha",
+   "dims": [
+    4096,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 4238771968
+  },
+  {
+   "name": "depformer.0.transformer.layers.0.gating.linear_in.weight",
+   "dims": [
+    1024,
+    5632
+   ],
+   "ty": "Q8_0",
+   "offset": 4238788352
+  },
+  {
+   "name": "depformer.6.transformer.layers.0.norm2.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 4244915968
+  },
+  {
+   "name": "transformer.layers.22.gating.linear_in.weight",
+   "dims": [
+    4096,
+    22528
+   ],
+   "ty": "Q8_0",
+   "offset": 4244920064
+  },
+  {
+   "name": "depformer.6.transformer.layers.4.self_attn.out_proj.weight",
+   "dims": [
+    1024,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 4342961920
+  },
+  {
+   "name": "depformer.1.transformer.layers.5.norm1.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 4344076032
+  },
+  {
+   "name": "depformer.0.transformer.layers.1.norm1.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 4344080128
+  },
+  {
+   "name": "depformer.1.transformer.layers.2.norm1.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 4344084224
+  },
+  {
+   "name": "depformer.2.transformer.layers.1.self_attn.in_proj_weight",
+   "dims": [
+    1024,
+    3072
+   ],
+   "ty": "Q8_0",
+   "offset": 4344088320
+  },
+  {
+   "name": "depformer.3.transformer.layers.3.self_attn.out_proj.weight",
+   "dims": [
+    1024,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 4347430656
+  },
+  {
+   "name": "depformer.6.transformer.layers.1.norm2.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 4348544768
+  },
+  {
+   "name": "depformer.6.transformer.layers.4.norm2.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 4348548864
+  },
+  {
+   "name": "depformer.5.transformer.layers.1.gating.linear_out.weight",
+   "dims": [
+    2816,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 4348552960
+  },
+  {
+   "name": "depformer.4.transformer.layers.2.self_attn.out_proj.weight",
+   "dims": [
+    1024,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 4351616768
+  },
+  {
+   "name": "emb.11.weight",
+   "dims": [
+    4096,
+    2049
+   ],
+   "ty": "Q8_0",
+   "offset": 4352730880
+  },
+  {
+   "name": "transformer.layers.9.gating.linear_in.weight",
+   "dims": [
+    4096,
+    22528
+   ],
+   "ty": "Q8_0",
+   "offset": 4361648128
+  },
+  {
+   "name": "emb.0.weight",
+   "dims": [
+    4096,
+    2049
+   ],
+   "ty": "Q8_0",
+   "offset": 4459689984
+  },
+  {
+   "name": "depformer.0.transformer.layers.3.self_attn.out_proj.weight",
+   "dims": [
+    1024,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 4468607232
+  },
+  {
+   "name": "depformer.0.transformer.layers.1.self_attn.in_proj_weight",
+   "dims": [
+    1024,
+    3072
+   ],
+   "ty": "Q8_0",
+   "offset": 4469721344
+  },
+  {
+   "name": "transformer.layers.1.norm2.alpha",
+   "dims": [
+    4096,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 4473063680
+  },
+  {
+   "name": "depformer.7.transformer.layers.5.gating.linear_in.weight",
+   "dims": [
+    1024,
+    5632
+   ],
+   "ty": "Q8_0",
+   "offset": 4473080064
+  },
+  {
+   "name": "depformer.3.transformer.layers.5.norm2.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 4479207680
+  },
+  {
+   "name": "depformer.1.transformer.layers.0.self_attn.out_proj.weight",
+   "dims": [
+    1024,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 4479211776
+  },
+  {
+   "name": "depformer.3.transformer.layers.1.self_attn.in_proj_weight",
+   "dims": [
+    1024,
+    3072
+   ],
+   "ty": "Q8_0",
+   "offset": 4480325888
+  },
+  {
+   "name": "transformer.layers.29.self_attn.in_proj_weight",
+   "dims": [
+    4096,
+    12288
+   ],
+   "ty": "Q8_0",
+   "offset": 4483668224
+  },
+  {
+   "name": "depformer.6.transformer.layers.0.self_attn.in_proj_weight",
+   "dims": [
+    1024,
+    3072
+   ],
+   "ty": "Q8_0",
+   "offset": 4537145600
+  },
+  {
+   "name": "depformer.2.emb.weight",
+   "dims": [
+    1024,
+    2049
+   ],
+   "ty": "Q8_0",
+   "offset": 4540487936
+  },
+  {
+   "name": "depformer.4.transformer.layers.5.self_attn.in_proj_weight",
+   "dims": [
+    1024,
+    3072
+   ],
+   "ty": "Q8_0",
+   "offset": 4542717248
+  },
+  {
+   "name": "depformer.0.linear_in.weight",
+   "dims": [
+    4096,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 4546059584
+  },
+  {
+   "name": "depformer.3.transformer.layers.4.norm2.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 4550516032
+  },
+  {
+   "name": "depformer.3.transformer.layers.5.gating.linear_out.weight",
+   "dims": [
+    2816,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 4550520128
+  },
+  {
+   "name": "transformer.layers.11.self_attn.out_proj.weight",
+   "dims": [
+    4096,
+    4096
+   ],
+   "ty": "Q8_0",
+   "offset": 4553583936
+  },
+  {
+   "name": "depformer.6.transformer.layers.5.gating.linear_in.weight",
+   "dims": [
+    1024,
+    5632
+   ],
+   "ty": "Q8_0",
+   "offset": 4571409728
+  },
+  {
+   "name": "depformer.6.transformer.layers.1.self_attn.out_proj.weight",
+   "dims": [
+    1024,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 4577537344
+  },
+  {
+   "name": "transformer.layers.5.self_attn.in_proj_weight",
+   "dims": [
+    4096,
+    12288
+   ],
+   "ty": "Q8_0",
+   "offset": 4578651456
+  },
+  {
+   "name": "transformer.layers.29.norm2.alpha",
+   "dims": [
+    4096,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 4632128832
+  },
+  {
+   "name": "depformer.2.transformer.layers.4.norm1.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 4632145216
+  },
+  {
+   "name": "transformer.layers.14.gating.linear_out.weight",
+   "dims": [
+    11264,
+    4096
+   ],
+   "ty": "Q8_0",
+   "offset": 4632149312
+  },
+  {
+   "name": "transformer.layers.28.norm2.alpha",
+   "dims": [
+    4096,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 4681170240
+  },
+  {
+   "name": "emb.13.weight",
+   "dims": [
+    4096,
+    2049
+   ],
+   "ty": "Q8_0",
+   "offset": 4681186624
+  },
+  {
+   "name": "transformer.layers.17.norm1.alpha",
+   "dims": [
+    4096,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 4690103872
+  },
+  {
+   "name": "transformer.layers.7.self_attn.in_proj_weight",
+   "dims": [
+    4096,
+    12288
+   ],
+   "ty": "Q8_0",
+   "offset": 4690120256
+  },
+  {
+   "name": "depformer.7.transformer.layers.2.norm1.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 4743597632
+  },
+  {
+   "name": "depformer.1.transformer.layers.0.self_attn.in_proj_weight",
+   "dims": [
+    1024,
+    3072
+   ],
+   "ty": "Q8_0",
+   "offset": 4743601728
+  },
+  {
+   "name": "transformer.layers.9.gating.linear_out.weight",
+   "dims": [
+    11264,
+    4096
+   ],
+   "ty": "Q8_0",
+   "offset": 4746944064
+  },
+  {
+   "name": "depformer.4.transformer.layers.5.norm2.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 4795964992
+  },
+  {
+   "name": "transformer.layers.31.self_attn.in_proj_weight",
+   "dims": [
+    4096,
+    12288
+   ],
+   "ty": "Q8_0",
+   "offset": 4795969088
+  },
+  {
+   "name": "transformer.layers.1.self_attn.out_proj.weight",
+   "dims": [
+    4096,
+    4096
+   ],
+   "ty": "Q8_0",
+   "offset": 4849446464
+  },
+  {
+   "name": "transformer.layers.2.gating.linear_in.weight",
+   "dims": [
+    4096,
+    22528
+   ],
+   "ty": "Q8_0",
+   "offset": 4867272256
+  },
+  {
+   "name": "depformer.6.emb.weight",
+   "dims": [
+    1024,
+    2049
+   ],
+   "ty": "Q8_0",
+   "offset": 4965314112
+  },
+  {
+   "name": "depformer.5.transformer.layers.4.norm1.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 4967543424
+  },
+  {
+   "name": "emb.14.weight",
+   "dims": [
+    4096,
+    2049
+   ],
+   "ty": "Q8_0",
+   "offset": 4967547520
+  },
+  {
+   "name": "transformer.layers.4.self_attn.out_proj.weight",
+   "dims": [
+    4096,
+    4096
+   ],
+   "ty": "Q8_0",
+   "offset": 4976464768
+  },
+  {
+   "name": "depformer.7.transformer.layers.4.gating.linear_out.weight",
+   "dims": [
+    2816,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 4994290560
+  },
+  {
+   "name": "emb.5.weight",
+   "dims": [
+    4096,
+    2049
+   ],
+   "ty": "Q8_0",
+   "offset": 4997354368
+  },
+  {
+   "name": "depformer.6.linear_in.weight",
+   "dims": [
+    4096,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 5006271616
+  },
+  {
+   "name": "transformer.layers.15.self_attn.in_proj_weight",
+   "dims": [
+    4096,
+    12288
+   ],
+   "ty": "Q8_0",
+   "offset": 5010728064
+  },
+  {
+   "name": "transformer.layers.14.self_attn.in_proj_weight",
+   "dims": [
+    4096,
+    12288
+   ],
+   "ty": "Q8_0",
+   "offset": 5064205440
+  },
+  {
+   "name": "transformer.layers.6.gating.linear_in.weight",
+   "dims": [
+    4096,
+    22528
+   ],
+   "ty": "Q8_0",
+   "offset": 5117682816
+  },
+  {
+   "name": "transformer.layers.5.gating.linear_in.weight",
+   "dims": [
+    4096,
+    22528
+   ],
+   "ty": "Q8_0",
+   "offset": 5215724672
+  },
+  {
+   "name": "depformer.6.transformer.layers.3.norm1.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 5313766528
+  },
+  {
+   "name": "depformer.6.transformer.layers.3.gating.linear_in.weight",
+   "dims": [
+    1024,
+    5632
+   ],
+   "ty": "Q8_0",
+   "offset": 5313770624
+  },
+  {
+   "name": "transformer.layers.25.self_attn.out_proj.weight",
+   "dims": [
+    4096,
+    4096
+   ],
+   "ty": "Q8_0",
+   "offset": 5319898240
+  },
+  {
+   "name": "transformer.layers.16.norm2.alpha",
+   "dims": [
+    4096,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 5337724032
+  },
+  {
+   "name": "depformer.1.transformer.layers.2.self_attn.out_proj.weight",
+   "dims": [
+    1024,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 5337740416
+  },
+  {
+   "name": "depformer.0.transformer.layers.0.gating.linear_out.weight",
+   "dims": [
+    2816,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 5338854528
+  },
+  {
+   "name": "depformer.5.transformer.layers.4.gating.linear_out.weight",
+   "dims": [
+    2816,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 5341918336
+  },
+  {
+   "name": "transformer.layers.14.self_attn.out_proj.weight",
+   "dims": [
+    4096,
+    4096
+   ],
+   "ty": "Q8_0",
+   "offset": 5344982144
+  },
+  {
+   "name": "depformer.7.transformer.layers.4.self_attn.out_proj.weight",
+   "dims": [
+    1024,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 5362807936
+  },
+  {
+   "name": "depformer.5.transformer.layers.5.self_attn.out_proj.weight",
+   "dims": [
+    1024,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 5363922048
+  },
+  {
+   "name": "transformer.layers.27.norm1.alpha",
+   "dims": [
+    4096,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 5365036160
+  },
+  {
+   "name": "depformer.0.linear_out.weight",
+   "dims": [
+    1024,
+    2048
+   ],
+   "ty": "Q8_0",
+   "offset": 5365052544
+  },
+  {
+   "name": "transformer.layers.12.norm2.alpha",
+   "dims": [
+    4096,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 5367280768
+  },
+  {
+   "name": "depformer.6.transformer.layers.2.gating.linear_out.weight",
+   "dims": [
+    2816,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 5367297152
+  },
+  {
+   "name": "transformer.layers.21.norm1.alpha",
+   "dims": [
+    4096,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 5370360960
+  },
+  {
+   "name": "transformer.layers.4.norm2.alpha",
+   "dims": [
+    4096,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 5370377344
+  },
+  {
+   "name": "depformer.1.transformer.layers.4.norm1.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 5370393728
+  },
+  {
+   "name": "depformer.1.transformer.layers.3.norm2.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 5370397824
+  },
+  {
+   "name": "depformer.1.linear_in.weight",
+   "dims": [
+    4096,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 5370401920
+  },
+  {
+   "name": "depformer.3.transformer.layers.5.norm1.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 5374858368
+  },
+  {
+   "name": "transformer.layers.25.norm2.alpha",
+   "dims": [
+    4096,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 5374862464
+  },
+  {
+   "name": "transformer.layers.30.gating.linear_out.weight",
+   "dims": [
+    11264,
+    4096
+   ],
+   "ty": "Q8_0",
+   "offset": 5374878848
+  },
+  {
+   "name": "depformer.3.transformer.layers.1.gating.linear_out.weight",
+   "dims": [
+    2816,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 5423899776
+  },
+  {
+   "name": "transformer.layers.19.norm2.alpha",
+   "dims": [
+    4096,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 5426963584
+  },
+  {
+   "name": "depformer.5.transformer.layers.5.gating.linear_in.weight",
+   "dims": [
+    1024,
+    5632
+   ],
+   "ty": "Q8_0",
+   "offset": 5426979968
+  },
+  {
+   "name": "transformer.layers.22.norm2.alpha",
+   "dims": [
+    4096,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 5433107584
+  },
+  {
+   "name": "depformer.2.transformer.layers.4.gating.linear_out.weight",
+   "dims": [
+    2816,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 5433123968
+  },
+  {
+   "name": "transformer.layers.18.norm2.alpha",
+   "dims": [
+    4096,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 5436187776
+  },
+  {
+   "name": "depformer.2.transformer.layers.3.self_attn.in_proj_weight",
+   "dims": [
+    1024,
+    3072
+   ],
+   "ty": "Q8_0",
+   "offset": 5436204160
+  },
+  {
+   "name": "transformer.layers.0.self_attn.out_proj.weight",
+   "dims": [
+    4096,
+    4096
+   ],
+   "ty": "Q8_0",
+   "offset": 5439546496
+  },
+  {
+   "name": "transformer.layers.29.gating.linear_in.weight",
+   "dims": [
+    4096,
+    22528
+   ],
+   "ty": "Q8_0",
+   "offset": 5457372288
+  },
+  {
+   "name": "transformer.layers.28.norm1.alpha",
+   "dims": [
+    4096,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 5555414144
+  },
+  {
+   "name": "depformer.2.transformer.layers.0.norm2.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 5555430528
+  },
+  {
+   "name": "transformer.layers.1.norm1.alpha",
+   "dims": [
+    4096,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 5555434624
+  },
+  {
+   "name": "transformer.layers.13.self_attn.in_proj_weight",
+   "dims": [
+    4096,
+    12288
+   ],
+   "ty": "Q8_0",
+   "offset": 5555451008
+  },
+  {
+   "name": "depformer.2.transformer.layers.0.self_attn.out_proj.weight",
+   "dims": [
+    1024,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 5608928384
+  },
+  {
+   "name": "transformer.layers.29.self_attn.out_proj.weight",
+   "dims": [
+    4096,
+    4096
+   ],
+   "ty": "Q8_0",
+   "offset": 5610042496
+  },
+  {
+   "name": "depformer.7.transformer.layers.3.norm2.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 5627868288
+  },
+  {
+   "name": "depformer.3.transformer.layers.0.norm1.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 5627872384
+  },
+  {
+   "name": "depformer.3.transformer.layers.4.gating.linear_in.weight",
+   "dims": [
+    1024,
+    5632
+   ],
+   "ty": "Q8_0",
+   "offset": 5627876480
+  },
+  {
+   "name": "transformer.layers.6.norm1.alpha",
+   "dims": [
+    4096,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 5634004096
+  },
+  {
+   "name": "transformer.layers.8.norm1.alpha",
+   "dims": [
+    4096,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 5634020480
+  },
+  {
+   "name": "depformer.2.transformer.layers.1.norm1.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 5634036864
+  },
+  {
+   "name": "depformer.3.transformer.layers.0.gating.linear_out.weight",
+   "dims": [
+    2816,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 5634040960
+  },
+  {
+   "name": "transformer.layers.17.self_attn.in_proj_weight",
+   "dims": [
+    4096,
+    12288
+   ],
+   "ty": "Q8_0",
+   "offset": 5637104768
+  },
+  {
+   "name": "depformer.2.transformer.layers.3.gating.linear_out.weight",
+   "dims": [
+    2816,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 5690582144
+  },
+  {
+   "name": "depformer.1.transformer.layers.4.gating.linear_in.weight",
+   "dims": [
+    1024,
+    5632
+   ],
+   "ty": "Q8_0",
+   "offset": 5693645952
+  },
+  {
+   "name": "depformer.4.transformer.layers.3.gating.linear_in.weight",
+   "dims": [
+    1024,
+    5632
+   ],
+   "ty": "Q8_0",
+   "offset": 5699773568
+  },
+  {
+   "name": "depformer.6.transformer.layers.0.self_attn.out_proj.weight",
+   "dims": [
+    1024,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 5705901184
+  },
+  {
+   "name": "depformer.6.transformer.layers.3.self_attn.out_proj.weight",
+   "dims": [
+    1024,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 5707015296
+  },
+  {
+   "name": "depformer.3.transformer.layers.3.norm2.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 5708129408
+  },
+  {
+   "name": "transformer.layers.5.norm2.alpha",
+   "dims": [
+    4096,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 5708133504
+  },
+  {
+   "name": "depformer.2.transformer.layers.3.gating.linear_in.weight",
+   "dims": [
+    1024,
+    5632
+   ],
+   "ty": "Q8_0",
+   "offset": 5708149888
+  },
+  {
+   "name": "depformer.7.transformer.layers.2.norm2.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 5714277504
+  },
+  {
+   "name": "emb.3.weight",
+   "dims": [
+    4096,
+    2049
+   ],
+   "ty": "Q8_0",
+   "offset": 5714281600
+  },
+  {
+   "name": "depformer.5.transformer.layers.5.norm2.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 5723198848
+  },
+  {
+   "name": "depformer.6.transformer.layers.1.self_attn.in_proj_weight",
+   "dims": [
+    1024,
+    3072
+   ],
+   "ty": "Q8_0",
+   "offset": 5723202944
+  },
+  {
+   "name": "transformer.layers.12.self_attn.in_proj_weight",
+   "dims": [
+    4096,
+    12288
+   ],
+   "ty": "Q8_0",
+   "offset": 5726545280
+  },
+  {
+   "name": "depformer.0.transformer.layers.0.self_attn.in_proj_weight",
+   "dims": [
+    1024,
+    3072
+   ],
+   "ty": "Q8_0",
+   "offset": 5780022656
+  },
+  {
+   "name": "transformer.layers.17.gating.linear_in.weight",
+   "dims": [
+    4096,
+    22528
+   ],
+   "ty": "Q8_0",
+   "offset": 5783364992
+  },
+  {
+   "name": "depformer.5.transformer.layers.5.gating.linear_out.weight",
+   "dims": [
+    2816,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 5881406848
+  },
+  {
+   "name": "depformer.6.transformer.layers.5.norm2.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 5884470656
+  },
+  {
+   "name": "depformer.1.transformer.layers.5.self_attn.in_proj_weight",
+   "dims": [
+    1024,
+    3072
+   ],
+   "ty": "Q8_0",
+   "offset": 5884474752
+  },
+  {
+   "name": "depformer.6.transformer.layers.3.norm2.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 5887817088
+  },
+  {
+   "name": "depformer.7.transformer.layers.1.gating.linear_in.weight",
+   "dims": [
+    1024,
+    5632
+   ],
+   "ty": "Q8_0",
+   "offset": 5887821184
+  },
+  {
+   "name": "depformer.3.transformer.layers.2.self_attn.out_proj.weight",
+   "dims": [
+    1024,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 5893948800
+  },
+  {
+   "name": "depformer.4.transformer.layers.1.gating.linear_out.weight",
+   "dims": [
+    2816,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 5895062912
+  },
+  {
+   "name": "depformer.7.transformer.layers.0.gating.linear_in.weight",
+   "dims": [
+    1024,
+    5632
+   ],
+   "ty": "Q8_0",
+   "offset": 5898126720
+  },
+  {
+   "name": "transformer.layers.7.gating.linear_out.weight",
+   "dims": [
+    11264,
+    4096
+   ],
+   "ty": "Q8_0",
+   "offset": 5904254336
+  },
+  {
+   "name": "transformer.layers.3.norm2.alpha",
+   "dims": [
+    4096,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 5953275264
+  },
+  {
+   "name": "depformer.7.transformer.layers.5.gating.linear_out.weight",
+   "dims": [
+    2816,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 5953291648
+  },
+  {
+   "name": "transformer.layers.23.norm2.alpha",
+   "dims": [
+    4096,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 5956355456
+  },
+  {
+   "name": "depformer.0.transformer.layers.1.norm2.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 5956371840
+  },
+  {
+   "name": "transformer.layers.21.gating.linear_in.weight",
+   "dims": [
+    4096,
+    22528
+   ],
+   "ty": "Q8_0",
+   "offset": 5956375936
+  },
+  {
+   "name": "transformer.layers.0.gating.linear_out.weight",
+   "dims": [
+    11264,
+    4096
+   ],
+   "ty": "Q8_0",
+   "offset": 6054417792
+  },
+  {
+   "name": "transformer.layers.3.gating.linear_in.weight",
+   "dims": [
+    4096,
+    22528
+   ],
+   "ty": "Q8_0",
+   "offset": 6103438720
+  },
+  {
+   "name": "transformer.layers.19.norm1.alpha",
+   "dims": [
+    4096,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 6201480576
+  },
+  {
+   "name": "transformer.layers.24.norm1.alpha",
+   "dims": [
+    4096,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 6201496960
+  },
+  {
+   "name": "transformer.layers.16.self_attn.in_proj_weight",
+   "dims": [
+    4096,
+    12288
+   ],
+   "ty": "Q8_0",
+   "offset": 6201513344
+  },
+  {
+   "name": "depformer.7.transformer.layers.0.self_attn.in_proj_weight",
+   "dims": [
+    1024,
+    3072
+   ],
+   "ty": "Q8_0",
+   "offset": 6254990720
+  },
+  {
+   "name": "depformer.6.linear_out.weight",
+   "dims": [
+    1024,
+    2048
+   ],
+   "ty": "Q8_0",
+   "offset": 6258333056
+  },
+  {
+   "name": "transformer.layers.5.self_attn.out_proj.weight",
+   "dims": [
+    4096,
+    4096
+   ],
+   "ty": "Q8_0",
+   "offset": 6260561280
+  },
+  {
+   "name": "transformer.layers.6.norm2.alpha",
+   "dims": [
+    4096,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 6278387072
+  },
+  {
+   "name": "depformer.4.transformer.layers.3.self_attn.in_proj_weight",
+   "dims": [
+    1024,
+    3072
+   ],
+   "ty": "Q8_0",
+   "offset": 6278403456
+  },
+  {
+   "name": "emb.4.weight",
+   "dims": [
+    4096,
+    2049
+   ],
+   "ty": "Q8_0",
+   "offset": 6281745792
+  },
+  {
+   "name": "depformer.5.linear_in.weight",
+   "dims": [
+    4096,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 6290663040
+  },
+  {
+   "name": "transformer.layers.14.norm1.alpha",
+   "dims": [
+    4096,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 6295119488
+  },
+  {
+   "name": "depformer.6.transformer.layers.4.gating.linear_out.weight",
+   "dims": [
+    2816,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 6295135872
+  },
+  {
+   "name": "transformer.layers.13.gating.linear_out.weight",
+   "dims": [
+    11264,
+    4096
+   ],
+   "ty": "Q8_0",
+   "offset": 6298199680
+  },
+  {
+   "name": "depformer.5.transformer.layers.3.norm1.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 6347220608
+  },
+  {
+   "name": "depformer.0.transformer.layers.3.self_attn.in_proj_weight",
+   "dims": [
+    1024,
+    3072
+   ],
+   "ty": "Q8_0",
+   "offset": 6347224704
+  },
+  {
+   "name": "depformer.5.transformer.layers.2.gating.linear_in.weight",
+   "dims": [
+    1024,
+    5632
+   ],
+   "ty": "Q8_0",
+   "offset": 6350567040
+  },
+  {
+   "name": "transformer.layers.5.gating.linear_out.weight",
+   "dims": [
+    11264,
+    4096
+   ],
+   "ty": "Q8_0",
+   "offset": 6356694656
+  },
+  {
+   "name": "depformer.4.linear_in.weight",
+   "dims": [
+    4096,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 6405715584
+  },
+  {
+   "name": "depformer.3.transformer.layers.4.self_attn.out_proj.weight",
+   "dims": [
+    1024,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 6410172032
+  },
+  {
+   "name": "depformer.6.transformer.layers.2.self_attn.out_proj.weight",
+   "dims": [
+    1024,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 6411286144
+  },
+  {
+   "name": "depformer.0.transformer.layers.2.gating.linear_out.weight",
+   "dims": [
+    2816,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 6412400256
+  },
+  {
+   "name": "transformer.layers.4.self_attn.in_proj_weight",
+   "dims": [
+    4096,
+    12288
+   ],
+   "ty": "Q8_0",
+   "offset": 6415464064
+  },
+  {
+   "name": "depformer.1.transformer.layers.3.self_attn.in_proj_weight",
+   "dims": [
+    1024,
+    3072
+   ],
+   "ty": "Q8_0",
+   "offset": 6468941440
+  },
+  {
+   "name": "transformer.layers.17.norm2.alpha",
+   "dims": [
+    4096,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 6472283776
+  },
+  {
+   "name": "depformer.4.transformer.layers.0.norm1.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 6472300160
+  },
+  {
+   "name": "depformer.7.transformer.layers.5.norm1.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 6472304256
+  },
+  {
+   "name": "depformer.2.transformer.layers.1.gating.linear_in.weight",
+   "dims": [
+    1024,
+    5632
+   ],
+   "ty": "Q8_0",
+   "offset": 6472308352
+  },
+  {
+   "name": "transformer.layers.10.norm2.alpha",
+   "dims": [
+    4096,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 6478435968
+  },
+  {
+   "name": "emb.12.weight",
+   "dims": [
+    4096,
+    2049
+   ],
+   "ty": "Q8_0",
+   "offset": 6478452352
+  },
+  {
+   "name": "transformer.layers.21.self_attn.in_proj_weight",
+   "dims": [
+    4096,
+    12288
+   ],
+   "ty": "Q8_0",
+   "offset": 6487369600
+  },
+  {
+   "name": "transformer.layers.31.gating.linear_in.weight",
+   "dims": [
+    4096,
+    22528
+   ],
+   "ty": "Q8_0",
+   "offset": 6540846976
+  },
+  {
+   "name": "transformer.layers.28.self_attn.in_proj_weight",
+   "dims": [
+    4096,
+    12288
+   ],
+   "ty": "Q8_0",
+   "offset": 6638888832
+  },
+  {
+   "name": "transformer.layers.25.norm1.alpha",
+   "dims": [
+    4096,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 6692366208
+  },
+  {
+   "name": "depformer.3.emb.weight",
+   "dims": [
+    1024,
+    2049
+   ],
+   "ty": "Q8_0",
+   "offset": 6692382592
+  },
+  {
+   "name": "text_linear.weight",
+   "dims": [
+    4096,
+    32000
+   ],
+   "ty": "Q8_0",
+   "offset": 6694611904
+  },
+  {
+   "name": "depformer.7.transformer.layers.2.gating.linear_in.weight",
+   "dims": [
+    1024,
+    5632
+   ],
+   "ty": "Q8_0",
+   "offset": 6833875904
+  },
+  {
+   "name": "transformer.layers.4.gating.linear_out.weight",
+   "dims": [
+    11264,
+    4096
+   ],
+   "ty": "Q8_0",
+   "offset": 6840003520
+  },
+  {
+   "name": "depformer.5.transformer.layers.3.self_attn.out_proj.weight",
+   "dims": [
+    1024,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 6889024448
+  },
+  {
+   "name": "depformer.3.transformer.layers.1.norm1.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 6890138560
+  },
+  {
+   "name": "depformer.4.transformer.layers.0.gating.linear_in.weight",
+   "dims": [
+    1024,
+    5632
+   ],
+   "ty": "Q8_0",
+   "offset": 6890142656
+  },
+  {
+   "name": "depformer.0.transformer.layers.1.self_attn.out_proj.weight",
+   "dims": [
+    1024,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 6896270272
+  },
+  {
+   "name": "depformer.2.transformer.layers.5.self_attn.out_proj.weight",
+   "dims": [
+    1024,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 6897384384
+  },
+  {
+   "name": "depformer.1.transformer.layers.4.norm2.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 6898498496
+  },
+  {
+   "name": "depformer.4.transformer.layers.2.gating.linear_out.weight",
+   "dims": [
+    2816,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 6898502592
+  },
+  {
+   "name": "transformer.layers.27.gating.linear_out.weight",
+   "dims": [
+    11264,
+    4096
+   ],
+   "ty": "Q8_0",
+   "offset": 6901566400
+  },
+  {
+   "name": "depformer.1.transformer.layers.5.self_attn.out_proj.weight",
+   "dims": [
+    1024,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 6950587328
+  },
+  {
+   "name": "transformer.layers.21.norm2.alpha",
+   "dims": [
+    4096,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 6951701440
+  },
+  {
+   "name": "transformer.layers.20.gating.linear_out.weight",
+   "dims": [
+    11264,
+    4096
+   ],
+   "ty": "Q8_0",
+   "offset": 6951717824
+  },
+  {
+   "name": "depformer.7.transformer.layers.2.self_attn.out_proj.weight",
+   "dims": [
+    1024,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 7000738752
+  },
+  {
+   "name": "transformer.layers.27.self_attn.out_proj.weight",
+   "dims": [
+    4096,
+    4096
+   ],
+   "ty": "Q8_0",
+   "offset": 7001852864
+  },
+  {
+   "name": "depformer.1.transformer.layers.1.norm1.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 7019678656
+  },
+  {
+   "name": "depformer.2.transformer.layers.4.norm2.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 7019682752
+  },
+  {
+   "name": "depformer.2.transformer.layers.4.gating.linear_in.weight",
+   "dims": [
+    1024,
+    5632
+   ],
+   "ty": "Q8_0",
+   "offset": 7019686848
+  },
+  {
+   "name": "depformer.5.transformer.layers.2.gating.linear_out.weight",
+   "dims": [
+    2816,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 7025814464
+  },
+  {
+   "name": "depformer.4.emb.weight",
+   "dims": [
+    1024,
+    2049
+   ],
+   "ty": "Q8_0",
+   "offset": 7028878272
+  },
+  {
+   "name": "transformer.layers.30.self_attn.out_proj.weight",
+   "dims": [
+    4096,
+    4096
+   ],
+   "ty": "Q8_0",
+   "offset": 7031107584
+  },
+  {
+   "name": "transformer.layers.28.gating.linear_out.weight",
+   "dims": [
+    11264,
+    4096
+   ],
+   "ty": "Q8_0",
+   "offset": 7048933376
+  },
+  {
+   "name": "transformer.layers.24.self_attn.out_proj.weight",
+   "dims": [
+    4096,
+    4096
+   ],
+   "ty": "Q8_0",
+   "offset": 7097954304
+  },
+  {
+   "name": "depformer.4.transformer.layers.0.norm2.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 7115780096
+  },
+  {
+   "name": "depformer.7.transformer.layers.0.self_attn.out_proj.weight",
+   "dims": [
+    1024,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 7115784192
+  },
+  {
+   "name": "depformer.2.transformer.layers.5.self_attn.in_proj_weight",
+   "dims": [
+    1024,
+    3072
+   ],
+   "ty": "Q8_0",
+   "offset": 7116898304
+  },
+  {
+   "name": "depformer.7.transformer.layers.0.norm2.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 7120240640
+  },
+  {
+   "name": "depformer.2.transformer.layers.2.norm1.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 7120244736
+  },
+  {
+   "name": "text_emb.weight",
+   "dims": [
+    4096,
+    32001
+   ],
+   "ty": "Q8_0",
+   "offset": 7120248832
+  },
+  {
+   "name": "depformer.3.transformer.layers.4.norm1.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 7259517184
+  },
+  {
+   "name": "depformer.4.transformer.layers.1.self_attn.in_proj_weight",
+   "dims": [
+    1024,
+    3072
+   ],
+   "ty": "Q8_0",
+   "offset": 7259521280
+  },
+  {
+   "name": "depformer.4.transformer.layers.2.norm1.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 7262863616
+  },
+  {
+   "name": "depformer.3.transformer.layers.0.self_attn.in_proj_weight",
+   "dims": [
+    1024,
+    3072
+   ],
+   "ty": "Q8_0",
+   "offset": 7262867712
+  },
+  {
+   "name": "transformer.layers.29.norm1.alpha",
+   "dims": [
+    4096,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 7266210048
+  },
+  {
+   "name": "depformer.2.transformer.layers.3.norm1.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 7266226432
+  },
+  {
+   "name": "transformer.layers.22.gating.linear_out.weight",
+   "dims": [
+    11264,
+    4096
+   ],
+   "ty": "Q8_0",
+   "offset": 7266230528
+  },
+  {
+   "name": "depformer.2.transformer.layers.5.gating.linear_out.weight",
+   "dims": [
+    2816,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 7315251456
+  },
+  {
+   "name": "transformer.layers.16.self_attn.out_proj.weight",
+   "dims": [
+    4096,
+    4096
+   ],
+   "ty": "Q8_0",
+   "offset": 7318315264
+  },
+  {
+   "name": "depformer.0.transformer.layers.5.self_attn.out_proj.weight",
+   "dims": [
+    1024,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 7336141056
+  },
+  {
+   "name": "depformer.4.transformer.layers.3.gating.linear_out.weight",
+   "dims": [
+    2816,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 7337255168
+  },
+  {
+   "name": "transformer.layers.24.self_attn.in_proj_weight",
+   "dims": [
+    4096,
+    12288
+   ],
+   "ty": "Q8_0",
+   "offset": 7340318976
+  },
+  {
+   "name": "depformer.0.transformer.layers.5.norm2.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 7393796352
+  },
+  {
+   "name": "depformer.3.linear_in.weight",
+   "dims": [
+    4096,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 7393800448
+  },
+  {
+   "name": "depformer.5.linear_out.weight",
+   "dims": [
+    1024,
+    2048
+   ],
+   "ty": "Q8_0",
+   "offset": 7398256896
+  },
+  {
+   "name": "transformer.layers.6.self_attn.in_proj_weight",
+   "dims": [
+    4096,
+    12288
+   ],
+   "ty": "Q8_0",
+   "offset": 7400485120
+  },
+  {
+   "name": "depformer.5.transformer.layers.1.self_attn.out_proj.weight",
+   "dims": [
+    1024,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 7453962496
+  },
+  {
+   "name": "depformer.6.transformer.layers.2.gating.linear_in.weight",
+   "dims": [
+    1024,
+    5632
+   ],
+   "ty": "Q8_0",
+   "offset": 7455076608
+  },
+  {
+   "name": "depformer.1.transformer.layers.4.self_attn.in_proj_weight",
+   "dims": [
+    1024,
+    3072
+   ],
+   "ty": "Q8_0",
+   "offset": 7461204224
+  },
+  {
+   "name": "depformer.1.transformer.layers.1.gating.linear_in.weight",
+   "dims": [
+    1024,
+    5632
+   ],
+   "ty": "Q8_0",
+   "offset": 7464546560
+  },
+  {
+   "name": "depformer.1.transformer.layers.2.self_attn.in_proj_weight",
+   "dims": [
+    1024,
+    3072
+   ],
+   "ty": "Q8_0",
+   "offset": 7470674176
+  },
+  {
+   "name": "depformer.6.transformer.layers.1.norm1.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 7474016512
+  },
+  {
+   "name": "depformer.0.transformer.layers.5.self_attn.in_proj_weight",
+   "dims": [
+    1024,
+    3072
+   ],
+   "ty": "Q8_0",
+   "offset": 7474020608
+  },
+  {
+   "name": "depformer.7.linear_out.weight",
+   "dims": [
+    1024,
+    2048
+   ],
+   "ty": "Q8_0",
+   "offset": 7477362944
+  },
+  {
+   "name": "depformer.0.transformer.layers.5.gating.linear_out.weight",
+   "dims": [
+    2816,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 7479591168
+  },
+  {
+   "name": "depformer.7.transformer.layers.0.gating.linear_out.weight",
+   "dims": [
+    2816,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 7482654976
+  },
+  {
+   "name": "depformer.6.transformer.layers.2.norm2.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 7485718784
+  },
+  {
+   "name": "depformer.3.transformer.layers.3.gating.linear_out.weight",
+   "dims": [
+    2816,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 7485722880
+  },
+  {
+   "name": "transformer.layers.9.norm2.alpha",
+   "dims": [
+    4096,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 7488786688
+  },
+  {
+   "name": "depformer.1.transformer.layers.3.gating.linear_out.weight",
+   "dims": [
+    2816,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 7488803072
+  },
+  {
+   "name": "transformer.layers.11.norm2.alpha",
+   "dims": [
+    4096,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 7491866880
+  },
+  {
+   "name": "depformer.0.transformer.layers.5.gating.linear_in.weight",
+   "dims": [
+    1024,
+    5632
+   ],
+   "ty": "Q8_0",
+   "offset": 7491883264
+  },
+  {
+   "name": "transformer.layers.15.gating.linear_in.weight",
+   "dims": [
+    4096,
+    22528
+   ],
+   "ty": "Q8_0",
+   "offset": 7498010880
+  },
+  {
+   "name": "depformer.4.transformer.layers.0.gating.linear_out.weight",
+   "dims": [
+    2816,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 7596052736
+  },
+  {
+   "name": "transformer.layers.23.self_attn.out_proj.weight",
+   "dims": [
+    4096,
+    4096
+   ],
+   "ty": "Q8_0",
+   "offset": 7599116544
+  },
+  {
+   "name": "transformer.layers.18.self_attn.in_proj_weight",
+   "dims": [
+    4096,
+    12288
+   ],
+   "ty": "Q8_0",
+   "offset": 7616942336
+  },
+  {
+   "name": "depformer.0.transformer.layers.4.self_attn.out_proj.weight",
+   "dims": [
+    1024,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 7670419712
+  },
+  {
+   "name": "transformer.layers.3.norm1.alpha",
+   "dims": [
+    4096,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 7671533824
+  },
+  {
+   "name": "depformer.4.transformer.layers.4.gating.linear_in.weight",
+   "dims": [
+    1024,
+    5632
+   ],
+   "ty": "Q8_0",
+   "offset": 7671550208
+  },
+  {
+   "name": "depformer.5.transformer.layers.0.gating.linear_out.weight",
+   "dims": [
+    2816,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 7677677824
+  },
+  {
+   "name": "transformer.layers.22.self_attn.in_proj_weight",
+   "dims": [
+    4096,
+    12288
+   ],
+   "ty": "Q8_0",
+   "offset": 7680741632
+  },
+  {
+   "name": "transformer.layers.19.self_attn.out_proj.weight",
+   "dims": [
+    4096,
+    4096
+   ],
+   "ty": "Q8_0",
+   "offset": 7734219008
+  },
+  {
+   "name": "emb.8.weight",
+   "dims": [
+    4096,
+    2049
+   ],
+   "ty": "Q8_0",
+   "offset": 7752044800
+  },
+  {
+   "name": "transformer.layers.20.self_attn.out_proj.weight",
+   "dims": [
+    4096,
+    4096
+   ],
+   "ty": "Q8_0",
+   "offset": 7760962048
+  },
+  {
+   "name": "transformer.layers.18.self_attn.out_proj.weight",
+   "dims": [
+    4096,
+    4096
+   ],
+   "ty": "Q8_0",
+   "offset": 7778787840
+  },
+  {
+   "name": "transformer.layers.8.gating.linear_in.weight",
+   "dims": [
+    4096,
+    22528
+   ],
+   "ty": "Q8_0",
+   "offset": 7796613632
+  },
+  {
+   "name": "depformer.0.transformer.layers.0.norm2.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 7894655488
+  },
+  {
+   "name": "transformer.layers.20.norm2.alpha",
+   "dims": [
+    4096,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 7894659584
+  },
+  {
+   "name": "depformer.3.transformer.layers.5.self_attn.out_proj.weight",
+   "dims": [
+    1024,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 7894675968
+  },
+  {
+   "name": "transformer.layers.16.gating.linear_out.weight",
+   "dims": [
+    11264,
+    4096
+   ],
+   "ty": "Q8_0",
+   "offset": 7895790080
+  },
+  {
+   "name": "transformer.layers.11.norm1.alpha",
+   "dims": [
+    4096,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 7944811008
+  },
+  {
+   "name": "emb.10.weight",
+   "dims": [
+    4096,
+    2049
+   ],
+   "ty": "Q8_0",
+   "offset": 7944827392
+  },
+  {
+   "name": "depformer.2.transformer.layers.5.norm1.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 7953744640
+  },
+  {
+   "name": "depformer.2.transformer.layers.0.self_attn.in_proj_weight",
+   "dims": [
+    1024,
+    3072
+   ],
+   "ty": "Q8_0",
+   "offset": 7953748736
+  },
+  {
+   "name": "transformer.layers.22.self_attn.out_proj.weight",
+   "dims": [
+    4096,
+    4096
+   ],
+   "ty": "Q8_0",
+   "offset": 7957091072
+  },
+  {
+   "name": "transformer.layers.25.self_attn.in_proj_weight",
+   "dims": [
+    4096,
+    12288
+   ],
+   "ty": "Q8_0",
+   "offset": 7974916864
+  },
+  {
+   "name": "transformer.layers.4.gating.linear_in.weight",
+   "dims": [
+    4096,
+    22528
+   ],
+   "ty": "Q8_0",
+   "offset": 8028394240
+  },
+  {
+   "name": "depformer.0.transformer.layers.4.norm2.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 8126436096
+  },
+  {
+   "name": "depformer.6.transformer.layers.1.gating.linear_out.weight",
+   "dims": [
+    2816,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 8126440192
+  },
+  {
+   "name": "depformer.0.transformer.layers.2.self_attn.out_proj.weight",
+   "dims": [
+    1024,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 8129504000
+  },
+  {
+   "name": "transformer.layers.21.self_attn.out_proj.weight",
+   "dims": [
+    4096,
+    4096
+   ],
+   "ty": "Q8_0",
+   "offset": 8130618112
+  },
+  {
+   "name": "depformer.4.transformer.layers.1.norm2.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 8148443904
+  },
+  {
+   "name": "depformer.2.transformer.layers.2.gating.linear_out.weight",
+   "dims": [
+    2816,
+    1024
+   ],
+   "ty": "Q8_0",
+   "offset": 8148448000
+  },
+  {
+   "name": "transformer.layers.26.norm2.alpha",
+   "dims": [
+    4096,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 8151511808
+  },
+  {
+   "name": "transformer.layers.23.norm1.alpha",
+   "dims": [
+    4096,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 8151528192
+  },
+  {
+   "name": "depformer.7.transformer.layers.5.norm2.alpha",
+   "dims": [
+    1024,
+    1,
+    1
+   ],
+   "ty": "F32",
+   "offset": 8151544576
+  },
+  {
+   "name": "transformer.layers.17.self_attn.out_proj.weight",
+   "dims": [
+    4096,
+    4096
+   ],
+   "ty": "Q8_0",
+   "offset": 8151548672
+  }
+ ]
+}

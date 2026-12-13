@@ -6,20 +6,29 @@
 //! transformer (all 8 codebook steps in ONE command buffer — the sts-web
 //! lesson; see that module).
 //!
-//! v0.1 scope: kernel sources + dispatch geometry + depth scheduling plan
-//! (all pure data, naga-validated headlessly in tests) and, behind the
-//! `wgpu` feature, real device init + pipeline creation + a headless
-//! smoke entry point. The VM this was written in has no GPU: shaders are
-//! parse/validation-checked only, never hardware-tested yet. Correctness
-//! vs the moshi-core CPU reference is the next gate, on real hardware.
+//! v0.2 scope: kernel sources + dispatch geometry + depth scheduling
+//! plan (pure data, naga-validated headlessly), the temporal+depth
+//! forward definition with synthetic weights and a CPU correctness
+//! oracle ([`forward`]), and behind the `wgpu` feature the real GPU
+//! step ([`gpu_forward`]): weight upload, KV rings on device, one
+//! command-buffer submission per frame, token/logit readback. The VM
+//! this was written in has no GPU adapter, so GPU tests skip there
+//! with a clear message and run for real on GPU hardware; no frame
+//! times are claimed from the VM. See `docs/WGPU-FORWARD.md`.
 
 pub mod depth;
+pub mod forward;
 pub mod shaders;
 
 #[cfg(feature = "wgpu")]
 pub mod device;
+#[cfg(feature = "wgpu")]
+pub mod gpu_forward;
 
 pub use depth::{DepthConfig, DepthPlan, DepthScheduler, Dispatch, KernelKind, QuantKind};
+pub use forward::{
+    CpuForward, ForwardConfig, FrameInput, FrameOutput, StepOptions, StepStats, SyntheticWeights,
+};
 pub use shaders::KernelShader;
 
 /// Moshi temporal transformer width.
@@ -58,6 +67,15 @@ pub enum WgpuError {
     /// Adapter found but device request failed.
     #[error("wgpu device request failed: {0}")]
     DeviceRequest(String),
+    /// Forward config / frame input failed validation.
+    #[error("invalid forward config/input: {0}")]
+    InvalidConfig(String),
+    /// A buffer exceeds the adapter's size/binding limits.
+    #[error("buffer too large for adapter: {0}")]
+    BufferTooLarge(String),
+    /// Staging-buffer readback failed.
+    #[error("gpu readback failed: {0}")]
+    Readback(String),
 }
 
 pub type Result<T> = std::result::Result<T, WgpuError>;

@@ -123,8 +123,13 @@ pub fn transformer_block_forward(
     use_rope: bool,
 ) -> Vec<f32> {
     let d = cfg.d_model;
-    let ff = cfg.dim_feedforward;
+    // Gated hidden width comes from the weights, not
+    // cfg.dim_feedforward: for real checkpoints hidden is
+    // gated_hidden() (11264 temporal), not dim_feedforward (16384).
+    let ff = w.w_gate.len() / d.max(1);
     debug_assert_eq!(x.len(), d);
+    debug_assert_eq!(w.w_up.len(), ff * d);
+    debug_assert_eq!(w.w_down.len(), d * ff);
 
     // Attention sub-block (pre-norm).
     let h = rms_norm(x, &w.attn_norm, 1e-8);

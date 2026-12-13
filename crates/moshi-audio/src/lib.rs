@@ -228,7 +228,10 @@ impl Aec for NoopAec {
 // ------------------------------------------------------------ Mimi codec
 
 /// Streaming neural audio codec interface (Mimi): one 80 ms PCM frame
-/// <-> one token per codebook.
+/// <-> one token per codebook. The real implementation is
+/// `moshi_mimi::Mimi` (SEANet + transformer + split RVQ); this crate
+/// keeps the trait and [`StubMimi`] so framing code need not depend
+/// on the codec or its weights.
 pub trait MimiCodec {
     fn num_codebooks(&self) -> usize;
     /// Encode one frame (1920 samples at 24 kHz) to `num_codebooks`

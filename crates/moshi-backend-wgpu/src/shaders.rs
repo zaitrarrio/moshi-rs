@@ -81,7 +81,10 @@ pub const fn q4_k_row_bytes(in_dim: u32) -> u32 {
 ///   `out_dim` rows of `row_bytes` bytes each (see [`q4_k_row_bytes`]).
 /// - binding 1: `x: array<f32>` — input vector, `in_dim` elements.
 /// - binding 2: `y: array<f32>` (read_write) — output, `out_dim` elements.
-/// - binding 3: `params: { out_dim, in_dim, row_bytes, _pad }` uniform.
+/// - binding 3: `params: { out_dim, in_dim, row_bytes, x_off, y_off, .. }` uniform
+///   (element offsets into `x`/`y`; offsets live in params, not bind-group
+///   buffer offsets, because storage binding offsets must be 256B-aligned
+///   under default WebGPU limits — too coarse for token/logit slots).
 ///
 /// Dispatch: one workgroup (128 threads) per output row —
 /// `geometry::matvec_workgroups(out_dim)`. Each thread owns whole 32-weight
@@ -89,7 +92,7 @@ pub const fn q4_k_row_bytes(in_dim: u32) -> u32 {
 /// ff=16384, 32 for depth d=1024) striding by 128, then a shared-memory
 /// tree reduction. `in_dim` must be a multiple of 256.
 pub const DEQUANT_MATVEC_Q4_K_WGSL: &str = r#"
-struct Params { out_dim: u32, in_dim: u32, row_bytes: u32, _pad: u32 };
+struct Params { out_dim: u32, in_dim: u32, row_bytes: u32, x_off: u32, y_off: u32, _pad0: u32, _pad1: u32, _pad2: u32 };
 
 @group(0) @binding(0) var<storage, read> weights: array<u32>;
 @group(0) @binding(1) var<storage, read> x: array<f32>;
@@ -148,7 +151,7 @@ fn dequant_matvec_q4_k(@builtin(workgroup_id) wg: vec3<u32>,
         let m1 = dmin * f32(sm.y);
         // qs layout: byte (j/2)*32 + l, low nibble if j even, high if odd.
         let qs_base = sb + 16u + (j / 2u) * 32u;
-        let x_base = s * 32u;
+        let x_base = p.x_off + s * 32u;
         for (var l = 0u; l < 32u; l = l + 1u) {
             let byte = load_byte(qs_base + l);
             var nib = byte & 0xfu;
@@ -162,7 +165,7 @@ fn dequant_matvec_q4_k(@builtin(workgroup_id) wg: vec3<u32>,
         if (li.x < stride) { partial[li.x] = partial[li.x] + partial[li.x + stride]; }
         workgroupBarrier();
     }
-    if (li.x == 0u) { y[row] = partial[0]; }
+    if (li.x == 0u) { y[p.y_off + row] = partial[0]; }
 }
 "#;
 
@@ -181,7 +184,7 @@ pub const DEQUANT_MATVEC_Q4_K_SUBGROUP_WGSL: &str = r#"
 // subgroup ops without it. Browser WebGPU requires the directive; the
 // device layer prepends it on wasm32 (see device::make_pipeline).
 
-struct Params { out_dim: u32, in_dim: u32, row_bytes: u32, _pad: u32 };
+struct Params { out_dim: u32, in_dim: u32, row_bytes: u32, x_off: u32, y_off: u32, _pad0: u32, _pad1: u32, _pad2: u32 };
 
 @group(0) @binding(0) var<storage, read> weights: array<u32>;
 @group(0) @binding(1) var<storage, read> x: array<f32>;
@@ -240,7 +243,7 @@ fn dequant_matvec_q4_k_subgroup(@builtin(workgroup_id) wg: vec3<u32>,
         let d1 = d * f32(sm.x);
         let m1 = dmin * f32(sm.y);
         let qs_base = sb + 16u + (j / 2u) * 32u;
-        let x_base = s * 32u;
+        let x_base = p.x_off + s * 32u;
         for (var l = 0u; l < 32u; l = l + 1u) {
             let byte = load_byte(qs_base + l);
             var nib = byte & 0xfu;
@@ -256,7 +259,7 @@ fn dequant_matvec_q4_k_subgroup(@builtin(workgroup_id) wg: vec3<u32>,
         for (var i = 0u; i < 128u / sgs; i = i + 1u) {
             total = total + partial[i];
         }
-        y[row] = total;
+        y[p.y_off + row] = total;
     }
 }
 "#;
@@ -269,7 +272,7 @@ fn dequant_matvec_q4_k_subgroup(@builtin(workgroup_id) wg: vec3<u32>,
 ///
 /// Bind group 0: same layout as [`DEQUANT_MATVEC_Q4_K_WGSL`]
 /// (0 = packed weights `array<u32>`, 1 = `x`, 2 = `y`,
-/// 3 = `{ out_dim, in_dim, row_bytes, _pad }` uniform; `row_bytes` from
+/// 3 = `{ out_dim, in_dim, row_bytes, x_off, y_off, .. }` uniform; `row_bytes` from
 /// [`q8_0_row_bytes`]).
 ///
 /// Dispatch: one workgroup (128 threads) per output row. Each thread owns
@@ -277,7 +280,7 @@ fn dequant_matvec_q4_k_subgroup(@builtin(workgroup_id) wg: vec3<u32>,
 /// thread; 512 for ff=16384; 32 for depth d=1024), then a shared-memory
 /// tree reduction. `in_dim` must be a multiple of 32.
 pub const DEQUANT_MATVEC_Q8_0_WGSL: &str = r#"
-struct Params { out_dim: u32, in_dim: u32, row_bytes: u32, _pad: u32 };
+struct Params { out_dim: u32, in_dim: u32, row_bytes: u32, x_off: u32, y_off: u32, _pad0: u32, _pad1: u32, _pad2: u32 };
 
 @group(0) @binding(0) var<storage, read> weights: array<u32>;
 @group(0) @binding(1) var<storage, read> x: array<f32>;
@@ -319,7 +322,7 @@ fn dequant_matvec_q8_0(@builtin(workgroup_id) wg: vec3<u32>,
         let blk = row_base + b * 34u;
         let scale = load_f16(blk);
         let qs_base = blk + 2u;
-        let x_base = b * 32u;
+        let x_base = p.x_off + b * 32u;
         for (var l = 0u; l < 32u; l = l + 1u) {
             var q = i32(load_byte(qs_base + l));
             if (q >= 128) { q = q - 256; }
@@ -332,7 +335,7 @@ fn dequant_matvec_q8_0(@builtin(workgroup_id) wg: vec3<u32>,
         if (li.x < stride) { partial[li.x] = partial[li.x] + partial[li.x + stride]; }
         workgroupBarrier();
     }
-    if (li.x == 0u) { y[row] = partial[0]; }
+    if (li.x == 0u) { y[p.y_off + row] = partial[0]; }
 }
 "#;
 
@@ -349,13 +352,13 @@ fn dequant_matvec_q8_0(@builtin(workgroup_id) wg: vec3<u32>,
 ///   `x`'s buffer only via a separate binding of the same buffer; WebGPU
 ///   forbids read+read_write aliasing in one dispatch, so use distinct
 ///   buffers or an in-place variant later).
-/// - binding 3: `params: { rows, dim, eps, _pad }` uniform.
+/// - binding 3: `params: { rows, dim, eps, _pad, x_off, y_off, .. }` uniform.
 ///
 /// Dispatch: one workgroup (256 threads) per row —
 /// `geometry::rms_norm_workgroups(rows)`. Decode uses rows = 1, dim = 4096
 /// (temporal) or 1024 (depth). Adapted from chatterbox-rs `RMSNORM_WGSL`.
 pub const RMS_NORM_WGSL: &str = r#"
-struct Params { rows: u32, dim: u32, eps: f32, _pad: u32 };
+struct Params { rows: u32, dim: u32, eps: f32, _pad: u32, x_off: u32, y_off: u32, _pad1: u32, _pad2: u32 };
 
 @group(0) @binding(0) var<storage, read> x: array<f32>;
 @group(0) @binding(1) var<storage, read> gamma: array<f32>;
@@ -371,7 +374,7 @@ fn rms_norm(@builtin(workgroup_id) wg: vec3<u32>,
     if (row >= p.rows) { return; }
     var sum: f32 = 0.0;
     for (var i = li.x; i < p.dim; i = i + 256u) {
-        let v = x[row * p.dim + i];
+        let v = x[p.x_off + row * p.dim + i];
         sum = sum + v * v;
     }
     partial[li.x] = sum;
@@ -382,7 +385,7 @@ fn rms_norm(@builtin(workgroup_id) wg: vec3<u32>,
     }
     let inv = inverseSqrt(partial[0] / f32(p.dim) + p.eps);
     for (var i = li.x; i < p.dim; i = i + 256u) {
-        y[row * p.dim + i] = x[row * p.dim + i] * inv * gamma[i];
+        y[p.y_off + row * p.dim + i] = x[p.x_off + row * p.dim + i] * inv * gamma[i];
     }
 }
 "#;
@@ -400,14 +403,14 @@ fn rms_norm(@builtin(workgroup_id) wg: vec3<u32>,
 /// - binding 0: `x: array<f32>` (read_write) — `num_heads * head_dim`,
 ///   rotated in place. Dispatch once for Q and once for K (or once over a
 ///   concatenated Q+K buffer with `num_heads` = q_heads + kv_heads).
-/// - binding 1: `params: { num_heads, head_dim, position, theta }`
+/// - binding 1: `params: { num_heads, head_dim, position, theta, x_off, .. }`
 ///   uniform (`position` = absolute sequence position of this token;
 ///   for the depth transformer it is the codebook step index).
 ///
 /// Dispatch: `geometry::rope_workgroups(num_heads, head_dim)` —
 /// one thread per pair, 256 threads/workgroup. `head_dim` must be even.
 pub const ROPE_APPLY_WGSL: &str = r#"
-struct Params { num_heads: u32, head_dim: u32, position: u32, theta: f32 };
+struct Params { num_heads: u32, head_dim: u32, position: u32, theta: f32, x_off: u32, _pad0: u32, _pad1: u32, _pad2: u32 };
 
 @group(0) @binding(0) var<storage, read_write> x: array<f32>;
 @group(0) @binding(1) var<uniform> p: Params;
@@ -423,7 +426,7 @@ fn rope_apply(@builtin(global_invocation_id) gid: vec3<u32>) {
     let angle = f32(p.position) * freq;
     let c = cos(angle);
     let s = sin(angle);
-    let base = head * p.head_dim + 2u * i;
+    let base = p.x_off + head * p.head_dim + 2u * i;
     let x0 = x[base];
     let x1 = x[base + 1u];
     x[base] = x0 * c - x1 * s;
@@ -445,7 +448,7 @@ fn rope_apply(@builtin(global_invocation_id) gid: vec3<u32>) {
 /// - binding 2: `v_cache: array<f32>` — same layout as `k_cache`.
 /// - binding 3: `out: array<f32>` (read_write) — `[num_heads, head_dim]`.
 /// - binding 4: `params: { num_heads, head_dim, capacity, seq_len,
-///   start_pos, scale, _pad0, _pad1 }` uniform. `seq_len` = number of
+///   start_pos, scale, q_off, out_off }` uniform. `seq_len` = number of
 ///   valid positions (<= capacity; Moshi temporal context up to 3000),
 ///   `scale` typically `1/sqrt(head_dim)`.
 ///
@@ -459,7 +462,7 @@ fn rope_apply(@builtin(global_invocation_id) gid: vec3<u32>) {
 pub const DECODE_ATTENTION_WGSL: &str = r#"
 struct Params {
     num_heads: u32, head_dim: u32, capacity: u32, seq_len: u32,
-    start_pos: u32, scale: f32, _pad0: u32, _pad1: u32,
+    start_pos: u32, scale: f32, q_off: u32, out_off: u32,
 };
 
 @group(0) @binding(0) var<storage, read> q: array<f32>;
@@ -475,10 +478,11 @@ fn decode_attention(@builtin(workgroup_id) wg: vec3<u32>,
                     @builtin(local_invocation_id) li: vec3<u32>) {
     let head = wg.x;
     if (head >= p.num_heads) { return; }
-    let q_base = head * p.head_dim;
+    let q_base = p.q_off + head * p.head_dim;
+    let out_base = p.out_off + head * p.head_dim;
     if (p.seq_len == 0u) {
         for (var d = li.x; d < p.head_dim; d = d + 128u) {
-            out[q_base + d] = 0.0;
+            out[out_base + d] = 0.0;
         }
         return;
     }
@@ -517,7 +521,7 @@ fn decode_attention(@builtin(workgroup_id) wg: vec3<u32>,
     let inv_l = 1.0 / l;
     var chunk = 0u;
     for (var d = li.x; d < p.head_dim; d = d + 128u) {
-        out[q_base + d] = acc[chunk] * inv_l;
+        out[out_base + d] = acc[chunk] * inv_l;
         chunk = chunk + 1u;
     }
 }
@@ -533,14 +537,14 @@ fn decode_attention(@builtin(workgroup_id) wg: vec3<u32>,
 /// - binding 0: `gate: array<f32>` — `n` (ff_dim; 16384 temporal).
 /// - binding 1: `up: array<f32>` — `n`.
 /// - binding 2: `out: array<f32>` (read_write) — `n`.
-/// - binding 3: `params: { n, _pad0, _pad1, _pad2 }` uniform.
+/// - binding 3: `params: { n, gate_off, up_off, out_off }` uniform
+///   (element offsets; gate/up are usually one fused buffer).
 ///
 /// Dispatch: `geometry::elementwise_workgroups(n)` (256 threads/workgroup).
-/// If gate/up come from one fused matvec output of `2*ff_dim`, bind the
-/// same buffer twice with offsets — wgpu bind groups support buffer
-/// offsets, so no copy is needed.
+/// Gate/up from one fused matvec output of `2*ff_dim`: bind the same
+/// buffer twice and set `up_off = ff_dim` — no copy needed.
 pub const SILU_MUL_WGSL: &str = r#"
-struct Params { n: u32, _pad0: u32, _pad1: u32, _pad2: u32 };
+struct Params { n: u32, gate_off: u32, up_off: u32, out_off: u32 };
 
 @group(0) @binding(0) var<storage, read> gate: array<f32>;
 @group(0) @binding(1) var<storage, read> up: array<f32>;
@@ -550,8 +554,8 @@ struct Params { n: u32, _pad0: u32, _pad1: u32, _pad2: u32 };
 @compute @workgroup_size(256)
 fn silu_mul(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (gid.x >= p.n) { return; }
-    let g = gate[gid.x];
-    out[gid.x] = (g / (1.0 + exp(-g))) * up[gid.x];
+    let g = gate[p.gate_off + gid.x];
+    out[p.out_off + gid.x] = (g / (1.0 + exp(-g))) * up[p.up_off + gid.x];
 }
 "#;
 
@@ -572,7 +576,7 @@ fn silu_mul(@builtin(global_invocation_id) gid: vec3<u32>) {
 /// - binding 0: `rows: array<f32>` — `[num_streams, dim]` pre-gathered
 ///   embedding rows (zero row for a padded/delayed stream).
 /// - binding 1: `out: array<f32>` (read_write) — `dim`.
-/// - binding 2: `params: { dim, num_streams, _pad0, _pad1 }` uniform.
+/// - binding 2: `params: { dim, num_streams, out_off, _pad }` uniform.
 ///
 /// Gather stays outside this kernel so embedding tables can be quantized
 /// or split across buffers (the f32 text table alone is ~0.5 GB, far over
@@ -589,7 +593,7 @@ fn silu_mul(@builtin(global_invocation_id) gid: vec3<u32>) {
 ///
 /// Dispatch (both): `geometry::elementwise_workgroups(dim)`.
 pub const EMBED_SUM_WGSL: &str = r#"
-struct Params { dim: u32, num_streams: u32, _pad0: u32, _pad1: u32 };
+struct Params { dim: u32, num_streams: u32, out_off: u32, _pad0: u32 };
 
 @group(0) @binding(0) var<storage, read> rows: array<f32>;
 @group(0) @binding(1) var<storage, read_write> out: array<f32>;
@@ -605,7 +609,7 @@ fn embed_sum(@builtin(global_invocation_id) gid: vec3<u32>) {
     for (var s = 0u; s < p.num_streams; s = s + 1u) {
         acc = acc + rows[s * p.dim + gid.x];
     }
-    out[gid.x] = acc;
+    out[p.out_off + gid.x] = acc;
 }
 
 @compute @workgroup_size(256)
@@ -616,7 +620,7 @@ fn embed_sum_gather(@builtin(global_invocation_id) gid: vec3<u32>) {
         let row = stream_offsets[s] + tokens[s] * p.dim;
         acc = acc + tables[row + gid.x];
     }
-    out[gid.x] = acc;
+    out[p.out_off + gid.x] = acc;
 }
 "#;
 
@@ -627,10 +631,11 @@ fn embed_sum_gather(@builtin(global_invocation_id) gid: vec3<u32>) {
 // ---------------------------------------------------------------------------
 
 /// `out[i] = a[i] + b[i]` (residual stream add).
-/// Bindings: 0 = a, 1 = b, 2 = out (read_write), 3 = `{ n, .. }` uniform.
+/// Bindings: 0 = a, 1 = b, 2 = out (read_write),
+/// 3 = `{ n, a_off, b_off, out_off }` uniform (element offsets).
 /// Dispatch: `geometry::elementwise_workgroups(n)`.
 pub const RESIDUAL_ADD_WGSL: &str = r#"
-struct Params { n: u32, _pad0: u32, _pad1: u32, _pad2: u32 };
+struct Params { n: u32, a_off: u32, b_off: u32, out_off: u32 };
 
 @group(0) @binding(0) var<storage, read> a: array<f32>;
 @group(0) @binding(1) var<storage, read> b: array<f32>;
@@ -640,7 +645,7 @@ struct Params { n: u32, _pad0: u32, _pad1: u32, _pad2: u32 };
 @compute @workgroup_size(256)
 fn residual_add(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (gid.x >= p.n) { return; }
-    out[gid.x] = a[gid.x] + b[gid.x];
+    out[p.out_off + gid.x] = a[p.a_off + gid.x] + b[p.b_off + gid.x];
 }
 "#;
 
@@ -650,13 +655,14 @@ fn residual_add(@builtin(global_invocation_id) gid: vec3<u32>) {
 ///
 /// Bind group 0:
 /// - binding 0: `logits: array<f32>` — `n` (codebook vocab, 2048).
-/// - binding 1: `out_token: array<u32>` (read_write) — 1 element
-///   (bind with offset to write step k's slot of a token buffer).
-/// - binding 2: `params: { n, _pad0, _pad1, _pad2 }` uniform.
+/// - binding 1: `out_token: array<u32>` (read_write) — token buffer;
+///   `out_off` param selects the slot (step k writes slot k+1).
+/// - binding 2: `params: { n, logits_off, out_off, _pad }` uniform
+///   (`out_off` = token-buffer slot to write).
 ///
 /// Dispatch: exactly 1 workgroup (256 threads).
 pub const ARGMAX_WGSL: &str = r#"
-struct Params { n: u32, _pad0: u32, _pad1: u32, _pad2: u32 };
+struct Params { n: u32, logits_off: u32, out_off: u32, _pad0: u32 };
 
 @group(0) @binding(0) var<storage, read> logits: array<f32>;
 @group(0) @binding(1) var<storage, read_write> out_token: array<u32>;
@@ -670,8 +676,8 @@ fn argmax(@builtin(local_invocation_id) li: vec3<u32>) {
     var val: f32 = -1.0e30;
     var idx: u32 = 0u;
     for (var i = li.x; i < p.n; i = i + 256u) {
-        if (logits[i] > val) {
-            val = logits[i];
+        if (logits[p.logits_off + i] > val) {
+            val = logits[p.logits_off + i];
             idx = i;
         }
     }
@@ -685,7 +691,82 @@ fn argmax(@builtin(local_invocation_id) li: vec3<u32>) {
         }
         workgroupBarrier();
     }
-    if (li.x == 0u) { out_token[0] = best_idx[0]; }
+    if (li.x == 0u) { out_token[p.out_off] = best_idx[0]; }
+}
+"#;
+
+// ---------------------------------------------------------------------------
+// Extras added for the v0.2 forward wiring: KV ring write and depth
+// embed-add. Without these the one-submit frame cannot be encoded at
+// all (the v0.1 depth plan had no way to populate the KV ring, and no
+// way to add a GPU-produced token's embedding to the projected state).
+// ---------------------------------------------------------------------------
+
+/// Copy one position's K and V into the KV ring buffers:
+/// `k_cache[head, slot, :] = qkv[k_off + head*head_dim ..]`, likewise V.
+/// Cache layout matches [`DECODE_ATTENTION_WGSL`]:
+/// `[num_heads, capacity, head_dim]`.
+///
+/// Bind group 0:
+/// - binding 0: `qkv: array<f32>` — fused QKV output; K at element
+///   offset `k_off` (= dim), V at `v_off` (= 2*dim).
+/// - binding 1: `k_cache: array<f32>` (read_write).
+/// - binding 2: `v_cache: array<f32>` (read_write).
+/// - binding 3: `params: { dim, head_dim, capacity, slot, k_off, v_off,
+///   .. }` uniform. `slot = position % capacity` (host-computed).
+///
+/// Dispatch: `geometry::elementwise_workgroups(dim)`.
+pub const KV_WRITE_WGSL: &str = r#"
+struct Params {
+    dim: u32, head_dim: u32, capacity: u32, slot: u32,
+    k_off: u32, v_off: u32, _pad0: u32, _pad1: u32,
+};
+
+@group(0) @binding(0) var<storage, read> qkv: array<f32>;
+@group(0) @binding(1) var<storage, read_write> k_cache: array<f32>;
+@group(0) @binding(2) var<storage, read_write> v_cache: array<f32>;
+@group(0) @binding(3) var<uniform> p: Params;
+
+@compute @workgroup_size(256)
+fn kv_write(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= p.dim) { return; }
+    let head = gid.x / p.head_dim;
+    let d = gid.x % p.head_dim;
+    let dst = head * p.capacity * p.head_dim + p.slot * p.head_dim + d;
+    k_cache[dst] = qkv[p.k_off + gid.x];
+    v_cache[dst] = qkv[p.v_off + gid.x];
+}
+"#;
+
+/// Depth-slice input: `out[i] = proj[i] + table[token * dim + i]`, where
+/// `token = tokens[token_index]` is read on GPU (the text token for
+/// slice 0, the previous codebook token after that — both produced by
+/// an earlier `argmax` dispatch in the same submission, so the host
+/// never sees them between depth steps).
+///
+/// Bind group 0:
+/// - binding 0: `proj: array<f32>` — `linear_in` output, `dim`.
+/// - binding 1: `table: array<f32>` — `[in_vocab, dim]` embedding table.
+/// - binding 2: `tokens: array<u32>` — frame token buffer
+///   `[text, codebook0, ..]`; `token_index` selects the slot.
+/// - binding 3: `out: array<f32>` (read_write) — `dim`.
+/// - binding 4: `params: { dim, token_index, proj_off, out_off }` uniform.
+///
+/// Dispatch: `geometry::elementwise_workgroups(dim)`.
+pub const EMBED_ADD_WGSL: &str = r#"
+struct Params { dim: u32, token_index: u32, proj_off: u32, out_off: u32 };
+
+@group(0) @binding(0) var<storage, read> proj: array<f32>;
+@group(0) @binding(1) var<storage, read> table: array<f32>;
+@group(0) @binding(2) var<storage, read> tokens: array<u32>;
+@group(0) @binding(3) var<storage, read_write> out: array<f32>;
+@group(0) @binding(4) var<uniform> p: Params;
+
+@compute @workgroup_size(256)
+fn embed_add(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= p.dim) { return; }
+    let row = tokens[p.token_index] * p.dim;
+    out[p.out_off + gid.x] = proj[p.proj_off + gid.x] + table[row + gid.x];
 }
 "#;
 
@@ -755,6 +836,18 @@ pub const ALL_KERNELS: &[KernelShader] = &[
         name: "argmax",
         entry_point: "argmax",
         source: ARGMAX_WGSL,
+        requires_subgroups: false,
+    },
+    KernelShader {
+        name: "kv_write",
+        entry_point: "kv_write",
+        source: KV_WRITE_WGSL,
+        requires_subgroups: false,
+    },
+    KernelShader {
+        name: "embed_add",
+        entry_point: "embed_add",
+        source: EMBED_ADD_WGSL,
         requires_subgroups: false,
     },
 ];

@@ -1,0 +1,15 @@
+[package]
+name = "moshi-mimi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Mimi neural audio codec (SEANet + transformer + split RVQ), CPU f32 reference, for moshi-rs"
+repository.workspace = true
+
+[dependencies]
+moshi-audio = { path = "../moshi-audio" }
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

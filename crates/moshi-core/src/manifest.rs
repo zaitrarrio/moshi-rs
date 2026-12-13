@@ -7,20 +7,23 @@
 //!
 //! Tensor paths were derived by reading upstream Kyutai `lm.rs` /
 //! `transformer.rs` VarBuilder prefixes (Apache-2.0; names/shapes only,
-//! no code copied): e.g. `text_emb`, `emb.{i}` for audio embeddings,
-//! `transformer.layers.{i}.self_attn.in_proj_weight`,
-//! `transformer.layers.{i}.gating.linear_in`, `out_norm`,
-//! `text_linear`, `depformer.{s}.transformer.layers.{i}...`,
-//! `depformer.{s}.emb` / `linear_in` / `linear_out`, RMSNorm weight
-//! leaf `alpha`. Leaf suffixes for embeddings/linears (`.weight`) and
-//! the exact GGUF tensor naming are **not verified** against a real
-//! checkpoint file — every spec carries `verified: false` until a
-//! loader checks it against an actual header. Treat names as the
-//! safetensors-style logical paths.
+//! no code copied), then **verified against the real
+//! `kyutai/moshika-candle-q8` GGUF header** on 2026-12-13 (range
+//! request, header only; fixture at `docs/gguf-header-moshika-q8.json`,
+//! details in `docs/GGUF.md`). Result: all 523 names match exactly,
+//! every logical shape matches, norms are F32 and everything else is
+//! Q8_0. The header-only surprises were format-level, not model-level:
+//! GGUF version 2, zero metadata KVs, dims stored reversed vs logical
+//! `[out, in]`, and norm alphas stored as `[d, 1, 1]`. Moshika specs
+//! therefore carry `verified: true`; Moshiko (same architecture,
+//! header not fetched) stays `verified: false` until checked.
 
 use serde::{Deserialize, Serialize};
 
+use std::collections::HashMap;
+
 use crate::config::{MoshiConfig, TransformerConfig};
+use crate::gguf::TensorInfo;
 
 /// One file in a checkpoint repo.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -35,17 +38,35 @@ pub struct ManifestFile {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TensorSpec {
     pub name: String,
+    /// Logical `[out, in, ...]` shape (GGUF dims are the reverse).
     pub shape: Vec<usize>,
+    /// Expected GGUF element type (`"Q8_0"` / `"F32"` for Moshika).
+    #[serde(default = "default_dtype")]
+    pub dtype: String,
     /// True only once checked against a real checkpoint header.
-    /// Currently always false — see module docs.
+    /// True for Moshika (2026-12-13 header fetch), false for Moshiko
+    /// and for the generic [`tensor_specs`] list — see module docs.
     pub verified: bool,
+}
+
+fn default_dtype() -> String {
+    "Q8_0".into()
 }
 
 impl TensorSpec {
     fn new(name: String, shape: Vec<usize>) -> Self {
+        Self::with_dtype(name, shape, "Q8_0")
+    }
+
+    fn norm(name: String, d: usize) -> Self {
+        Self::with_dtype(name, vec![d], "F32")
+    }
+
+    fn with_dtype(name: String, shape: Vec<usize>, dtype: &str) -> Self {
         Self {
             name,
             shape,
+            dtype: dtype.into(),
             verified: false,
         }
     }
@@ -90,7 +111,7 @@ fn block_tensors(prefix: &str, cfg: &TransformerConfig, out: &mut Vec<TensorSpec
     let hidden = cfg.gated_hidden();
     for i in 0..cfg.num_layers {
         let p = format!("{prefix}.layers.{i}");
-        out.push(TensorSpec::new(format!("{p}.norm1.alpha"), vec![d]));
+        out.push(TensorSpec::norm(format!("{p}.norm1.alpha"), d));
         // Fused QKV in-projection: [3d, d] at kv_repeat=1.
         out.push(TensorSpec::new(
             format!("{p}.self_attn.in_proj_weight"),
@@ -100,7 +121,7 @@ fn block_tensors(prefix: &str, cfg: &TransformerConfig, out: &mut Vec<TensorSpec
             format!("{p}.self_attn.out_proj.weight"),
             vec![d, d],
         ));
-        out.push(TensorSpec::new(format!("{p}.norm2.alpha"), vec![d]));
+        out.push(TensorSpec::norm(format!("{p}.norm2.alpha"), d));
         // SiLU-gated FFN: linear_in emits [gate; up] halves.
         out.push(TensorSpec::new(
             format!("{p}.gating.linear_in.weight"),
@@ -133,7 +154,7 @@ pub fn tensor_specs(cfg: &MoshiConfig) -> Vec<TensorSpec> {
         ));
     }
     block_tensors("transformer", &cfg.temporal, &mut out);
-    out.push(TensorSpec::new("out_norm.alpha".into(), vec![d]));
+    out.push(TensorSpec::norm("out_norm.alpha".into(), d));
     out.push(TensorSpec::new(
         "text_linear.weight".into(),
         vec![cfg.text_out_vocab, d],
@@ -169,18 +190,31 @@ pub fn param_count_estimate(cfg: &MoshiConfig) -> u64 {
 }
 
 impl WeightManifest {
-    fn for_voice(voice: &str, hf_repo: &str, cfg: &MoshiConfig) -> Self {
+    fn for_voice(voice: &str, hf_repo: &str, cfg: &MoshiConfig, verified: bool) -> Self {
+        let mut tensors = tensor_specs(cfg);
+        if verified {
+            for t in &mut tensors {
+                t.verified = true;
+            }
+        }
         Self {
             voice: voice.into(),
             hf_repo: hf_repo.into(),
             files: checkpoint_files(),
-            tensors: tensor_specs(cfg),
-            notes: "Tensor names are logical VarBuilder-style paths read from \
-                    upstream lm.rs/transformer.rs; .weight leaf suffixes and \
-                    GGUF naming are unverified against a real header \
-                    (verified=false on every spec). Sizes are approximate \
-                    repo-listing values."
-                .into(),
+            tensors,
+            notes: if verified {
+                "All 523 tensor names, logical shapes and dtypes verified \
+                 against the real GGUF header (2026-12-13 range fetch; \
+                 docs/gguf-header-moshika-q8.json, docs/GGUF.md). GGUF \
+                 v2, zero metadata, dims reversed vs logical, norm \
+                 alphas F32 [d,1,1], everything else Q8_0."
+                    .into()
+            } else {
+                "Same architecture as Moshika (whose header is verified), \
+                 but this voice's header has not been fetched; \
+                 verified=false on every spec until it is."
+                    .into()
+            },
         }
     }
 
@@ -189,6 +223,7 @@ impl WeightManifest {
             "moshika",
             "kyutai/moshika-candle-q8",
             &MoshiConfig::moshika(),
+            true,
         )
     }
 
@@ -197,12 +232,71 @@ impl WeightManifest {
             "moshiko",
             "kyutai/moshiko-candle-q8",
             &MoshiConfig::moshiko(),
+            false,
         )
     }
 
     pub fn param_count(&self) -> u64 {
         self.tensors.iter().map(|t| t.numel()).sum()
     }
+}
+
+/// Result of checking manifest specs against a real GGUF header.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ManifestReport {
+    pub matched: usize,
+    /// In the manifest, absent from the header.
+    pub missing: Vec<String>,
+    /// In the header, absent from the manifest.
+    pub extra: Vec<String>,
+    /// Present in both but shape/dtype differ (human-readable).
+    pub mismatches: Vec<String>,
+}
+
+impl ManifestReport {
+    pub fn is_exact(&self) -> bool {
+        self.missing.is_empty() && self.extra.is_empty() && self.mismatches.is_empty()
+    }
+}
+
+/// Compare expected specs with header tensor infos: names, logical
+/// shapes (GGUF dims reversed, norm padding stripped) and dtypes.
+pub fn verify_specs(specs: &[TensorSpec], header_tensors: &[TensorInfo]) -> ManifestReport {
+    let by_name: HashMap<&str, &TensorInfo> = header_tensors
+        .iter()
+        .map(|t| (t.name.as_str(), t))
+        .collect();
+    let mut report = ManifestReport {
+        matched: 0,
+        missing: Vec::new(),
+        extra: Vec::new(),
+        mismatches: Vec::new(),
+    };
+    for spec in specs {
+        match by_name.get(spec.name.as_str()) {
+            None => report.missing.push(spec.name.clone()),
+            Some(info) => {
+                let shape = info.logical_shape();
+                let dtype = info.ty.to_string();
+                if shape != spec.shape || dtype != spec.dtype {
+                    report.mismatches.push(format!(
+                        "{}: manifest {:?}/{} vs header {:?}/{} (gguf dims {:?})",
+                        spec.name, spec.shape, spec.dtype, shape, dtype, info.dims
+                    ));
+                } else {
+                    report.matched += 1;
+                }
+            }
+        }
+    }
+    let spec_names: std::collections::HashSet<&str> =
+        specs.iter().map(|s| s.name.as_str()).collect();
+    for info in header_tensors {
+        if !spec_names.contains(info.name.as_str()) {
+            report.extra.push(info.name.clone());
+        }
+    }
+    report
 }
 
 #[cfg(test)]
@@ -274,15 +368,61 @@ mod tests {
                 .shape,
             vec![3072, 1024]
         );
+        // Generic spec list is unverified; dtypes: norms F32, rest Q8_0.
         assert!(specs.iter().all(|t| !t.verified));
+        assert_eq!(find("out_norm.alpha").unwrap().dtype, "F32");
+        assert_eq!(find("text_emb.weight").unwrap().dtype, "Q8_0");
+        assert_eq!(specs.len(), 523);
+        assert_eq!(specs.iter().filter(|t| t.dtype == "F32").count(), 161);
+        assert_eq!(specs.iter().filter(|t| t.dtype == "Q8_0").count(), 362);
+    }
+
+    #[test]
+    fn moshika_verified_moshiko_not() {
+        assert!(WeightManifest::moshika().tensors.iter().all(|t| t.verified));
+        assert!(WeightManifest::moshiko()
+            .tensors
+            .iter()
+            .all(|t| !t.verified));
+    }
+
+    #[test]
+    fn manifest_matches_real_header_fixture() {
+        // Offline: committed summary of the real header range-fetched
+        // 2026-12-13 from kyutai/moshika-candle-q8 (docs/GGUF.md).
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../docs/gguf-header-moshika-q8.json"
+        );
+        let text = std::fs::read_to_string(path).expect("header fixture present");
+        let summary: crate::gguf::HeaderSummary =
+            serde_json::from_str(&text).expect("header fixture parses");
+        assert_eq!(summary.version, 2);
+        assert_eq!(summary.tensor_count, 523);
+        assert_eq!(summary.metadata_count, 0);
+        assert_eq!(summary.data_offset, 46_240);
+        assert_eq!(summary.file_size, Some(8_169_420_704));
+        let manifest = WeightManifest::moshika();
+        let report = verify_specs(&manifest.tensors, &summary.tensors);
+        assert!(report.is_exact(), "{report:?}");
+        assert_eq!(report.matched, 523);
+        // Data layout: contiguous, 32-aligned, ends exactly at EOF.
+        let mut by_offset: Vec<&TensorInfo> = summary.tensors.iter().collect();
+        by_offset.sort_by_key(|t| t.offset);
+        let mut cursor = 0u64;
+        for t in by_offset {
+            assert_eq!(t.offset, cursor, "gap/overlap before {}", t.name);
+            assert_eq!(t.offset % 32, 0);
+            cursor += t.byte_len().unwrap();
+        }
+        assert_eq!(summary.data_offset + cursor, summary.file_size.unwrap());
     }
 
     #[test]
     fn param_count_is_about_seven_billion() {
         let n = param_count_estimate(&MoshiConfig::moshika());
-        // Temporal stack alone is ~7B; including depformer slices and
-        // embeddings lands somewhat above. Sanity band, not exactness:
-        // names/shapes are unverified against a real header.
+        // Exact count from the verified header: 7,687,815,168 params.
+        assert_eq!(n, 7_687_815_168);
         assert!(
             (6_500_000_000..8_500_000_000).contains(&n),
             "param estimate {n}"

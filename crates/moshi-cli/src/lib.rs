@@ -2,11 +2,33 @@
 //! and frame-timing stats. Kept in the lib so tests cover them without
 //! spawning the binary. No clap, no audio crates.
 //!
-//! Honest status (v0.1): every subcommand runs the tiny synthetic config
-//! (`TinyDuplexEngine`). Output audio is stub synthesis from that engine,
-//! not speech from the 7B Moshika/Moshiko checkpoint, which is not loaded.
+//! Honest status: `info`/`benchmark`/`file` run the tiny synthetic
+//! config (`TinyDuplexEngine`); `inspect`/`verify-manifest` read real
+//! GGUF headers via the moshi-core mmap loader but do not run the
+//! model; `bench-gpu` (feature `wgpu`) runs the wgpu temporal+depth
+//! forward on synthetic weights at configurable dims. None of these
+//! loads or runs the 7B Moshika/Moshiko checkpoint, and no number
+//! here is a 7B performance claim.
 
 use std::path::PathBuf;
+
+/// Synthetic dims preset for `bench-gpu` (see moshi-backend-wgpu
+/// `ForwardConfig::{tiny,medium,wide}`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GpuPreset {
+    Tiny,
+    Medium,
+    Wide,
+}
+
+/// Quant format for `bench-gpu` synthetic weights. Variant names match
+/// the ggml quant names exactly.
+#[allow(non_camel_case_types)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GpuQuant {
+    Q8_0,
+    Q4_K,
+}
 
 /// Parsed command line.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -15,10 +37,24 @@ pub enum Command {
     Benchmark {
         frames: usize,
     },
+    BenchGpu {
+        frames: usize,
+        warmup: usize,
+        preset: GpuPreset,
+        quant: GpuQuant,
+        temporal_layers: Option<usize>,
+        depth_layers: Option<usize>,
+    },
     File {
         input: PathBuf,
         output: PathBuf,
         log: Option<PathBuf>,
+    },
+    Inspect {
+        path: PathBuf,
+    },
+    VerifyManifest {
+        path: PathBuf,
     },
     Help,
 }
@@ -32,15 +68,26 @@ USAGE:
 SUBCOMMANDS:
     info                          Config shapes, weight manifest, backend matrix, status
     benchmark [--frames N]        Time N tiny-engine steps on silence (default 250 = 20 s of audio)
+    bench-gpu [--frames N] [--warmup N] [--preset tiny|medium|wide]
+              [--quant q8_0|q4_k] [--temporal-layers N] [--depth-layers N]
+                                  Time the wgpu temporal+depth forward step on
+                                  synthetic weights (needs --features wgpu build;
+                                  defaults: 100 frames, 10 warmup, wide, q8_0).
+                                  No adapter -> clear diagnostic, exit 0.
     file <in.wav> <out.wav> [--log tokens.txt]
                                   Run the tiny engine over a WAV file frame by frame;
                                   writes output WAV + inner-monologue token log
+    inspect <file.gguf>           GGUF header: version, metadata, tensor count,
+                                  type histogram, data layout (mmap; header only
+                                  is enough, tensor data is not read)
+    verify-manifest <file.gguf>   Check a GGUF header against the verified
+                                  Moshika 523-tensor manifest; exit 1 on mismatch
     help                          This text
 
 NOTES:
-    v0.1 runs a tiny synthetic config only. The 7B Moshika/Moshiko weights
-    are not loaded; benchmark numbers say nothing about 7B performance and
-    file-mode output audio is stub synthesis, not speech.
+    Everything runs synthetic configs/weights only. The 7B Moshika/Moshiko
+    weights are not loaded; benchmark/bench-gpu numbers say nothing about
+    7B performance and file-mode output audio is stub synthesis, not speech.
     Input WAV: 16-bit PCM or 32-bit float, any channel count (downmixed),
     any sample rate (linear-resampled to 24 kHz). Output: 16-bit mono 24 kHz.
 ";
@@ -73,6 +120,78 @@ pub fn parse_args(args: &[String]) -> Result<Command, String> {
             }
             Ok(Command::Benchmark { frames })
         }
+        "bench-gpu" => {
+            let (mut frames, mut warmup) = (100usize, 10usize);
+            let (mut preset, mut quant) = (GpuPreset::Wide, GpuQuant::Q8_0);
+            let (mut temporal_layers, mut depth_layers) = (None, None);
+            let mut i = 0;
+            while i < rest.len() {
+                let opt = rest[i].as_str();
+                let val = rest
+                    .get(i + 1)
+                    .ok_or_else(|| format!("{opt} needs a value"))?;
+                match opt {
+                    "--frames" | "-n" => {
+                        frames = val
+                            .parse()
+                            .map_err(|_| format!("bad --frames value: {val}"))?;
+                        if frames == 0 {
+                            return Err("--frames must be > 0".into());
+                        }
+                    }
+                    "--warmup" => {
+                        warmup = val
+                            .parse()
+                            .map_err(|_| format!("bad --warmup value: {val}"))?;
+                    }
+                    "--preset" => {
+                        preset = match val.as_str() {
+                            "tiny" => GpuPreset::Tiny,
+                            "medium" => GpuPreset::Medium,
+                            "wide" => GpuPreset::Wide,
+                            other => {
+                                return Err(format!("unknown --preset: {other} (tiny|medium|wide)"))
+                            }
+                        };
+                    }
+                    "--quant" => {
+                        quant = match val.as_str() {
+                            "q8_0" | "q8" => GpuQuant::Q8_0,
+                            "q4_k" | "q4" => GpuQuant::Q4_K,
+                            other => return Err(format!("unknown --quant: {other} (q8_0|q4_k)")),
+                        };
+                    }
+                    "--temporal-layers" => {
+                        let n: usize = val
+                            .parse()
+                            .map_err(|_| format!("bad --temporal-layers value: {val}"))?;
+                        if n == 0 {
+                            return Err("--temporal-layers must be > 0".into());
+                        }
+                        temporal_layers = Some(n);
+                    }
+                    "--depth-layers" => {
+                        let n: usize = val
+                            .parse()
+                            .map_err(|_| format!("bad --depth-layers value: {val}"))?;
+                        if n == 0 {
+                            return Err("--depth-layers must be > 0".into());
+                        }
+                        depth_layers = Some(n);
+                    }
+                    other => return Err(format!("unknown bench-gpu option: {other}")),
+                }
+                i += 2;
+            }
+            Ok(Command::BenchGpu {
+                frames,
+                warmup,
+                preset,
+                quant,
+                temporal_layers,
+                depth_layers,
+            })
+        }
         "file" => {
             let mut positional: Vec<PathBuf> = Vec::new();
             let mut log = None;
@@ -99,6 +218,17 @@ pub fn parse_args(args: &[String]) -> Result<Command, String> {
                 }),
                 n => Err(format!("file needs <in.wav> <out.wav>, got {n} path(s)")),
             }
+        }
+        "inspect" | "verify-manifest" => {
+            let [path] = rest else {
+                return Err(format!("{cmd} needs exactly one <file.gguf> path"));
+            };
+            let path = PathBuf::from(path);
+            Ok(if cmd == "inspect" {
+                Command::Inspect { path }
+            } else {
+                Command::VerifyManifest { path }
+            })
         }
         other => Err(format!("unknown subcommand: {other}")),
     }
@@ -270,6 +400,55 @@ mod tests {
                 log: Some("t.txt".into())
             }
         );
+        assert_eq!(
+            parse_args(&args(&["inspect", "model.q8.gguf"])).unwrap(),
+            Command::Inspect {
+                path: "model.q8.gguf".into()
+            }
+        );
+        assert_eq!(
+            parse_args(&args(&["verify-manifest", "model.q8.gguf"])).unwrap(),
+            Command::VerifyManifest {
+                path: "model.q8.gguf".into()
+            }
+        );
+        assert!(parse_args(&args(&["inspect"])).is_err());
+        assert!(parse_args(&args(&["inspect", "a.gguf", "b.gguf"])).is_err());
+        assert_eq!(
+            parse_args(&args(&["bench-gpu"])).unwrap(),
+            Command::BenchGpu {
+                frames: 100,
+                warmup: 10,
+                preset: GpuPreset::Wide,
+                quant: GpuQuant::Q8_0,
+                temporal_layers: None,
+                depth_layers: None,
+            }
+        );
+        assert_eq!(
+            parse_args(&args(&[
+                "bench-gpu",
+                "--preset",
+                "medium",
+                "--quant",
+                "q4_k",
+                "--frames",
+                "5",
+                "--temporal-layers",
+                "4",
+            ]))
+            .unwrap(),
+            Command::BenchGpu {
+                frames: 5,
+                warmup: 10,
+                preset: GpuPreset::Medium,
+                quant: GpuQuant::Q4_K,
+                temporal_layers: Some(4),
+                depth_layers: None,
+            }
+        );
+        assert!(parse_args(&args(&["bench-gpu", "--preset", "huge"])).is_err());
+        assert!(parse_args(&args(&["bench-gpu", "--frames", "0"])).is_err());
         assert!(parse_args(&args(&["nope"])).is_err());
         assert!(parse_args(&args(&["benchmark", "--frames", "0"])).is_err());
         assert!(parse_args(&args(&["file", "only.wav"])).is_err());

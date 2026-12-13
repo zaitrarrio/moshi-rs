@@ -2,6 +2,7 @@
 members = [
     "crates/moshi-core",
     "crates/moshi-audio",
+    "crates/moshi-mimi",
     "crates/moshi-backend-wgpu",
     "crates/moshi-backend-cuda",
     "crates/moshi-wasm",
@@ -10,7 +11,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 authors = ["zaitrarrio"]

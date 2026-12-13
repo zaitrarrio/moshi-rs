@@ -8,7 +8,10 @@
 //! * [`kv`] — per-layer KV ring cache.
 //! * [`stream`] — text/semantic/acoustic delay alignment.
 //! * [`cpu`] — CPU reference transformer ops (kernel ground truth).
-//! * [`manifest`] — checkpoint file/tensor map (no downloading).
+//! * [`manifest`] — checkpoint file/tensor map, verified against the
+//!   real Moshika GGUF header (523/523).
+//! * [`gguf`] — GGUF v2/v3 loader: header parse, mmap (native) /
+//!   byte-slice (wasm) tensor access, Q8_0/F32/F16/BF16/Q4_K dequant.
 //! * [`engine`] — [`DuplexEngine`] trait + [`TinyDuplexEngine`],
 //!   a deterministic synthetic-weight engine running the real
 //!   streaming computation shape. It is not speech and uses no real
@@ -21,6 +24,7 @@
 pub mod config;
 pub mod cpu;
 pub mod engine;
+pub mod gguf;
 pub mod kv;
 pub mod manifest;
 pub mod quant;

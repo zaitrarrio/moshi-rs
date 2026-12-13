@@ -70,12 +70,16 @@ impl SamplingParams {
 
 /// Index of the maximum logit (first max wins ties).
 pub fn argmax(logits: &[f32]) -> u32 {
-    logits
-        .iter()
-        .enumerate()
-        .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
-        .map(|(i, _)| i as u32)
-        .unwrap_or(0)
+    // Strict `>` keeps the first maximum on ties, matching the WGSL
+    // argmax kernel (lowest index wins). `Iterator::max_by` would
+    // return the last maximum instead.
+    let mut best = 0usize;
+    for (i, &v) in logits.iter().enumerate().skip(1) {
+        if v > logits[best] {
+            best = i;
+        }
+    }
+    best as u32
 }
 
 /// Numerically stable softmax.

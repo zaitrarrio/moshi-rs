@@ -14,7 +14,7 @@
 //!   `submits == 1`. The device layer encodes the whole list into one
 //!   compute pass in one command encoder and submits once per frame.
 //! - No host readback between steps: step k's token is produced by the
-//!   GPU `argmax` dispatch and consumed by step k+1's `embed_sum_gather`
+//!   GPU `argmax` dispatch and consumed by step k+1's `embed_add`
 //!   dispatch (token buffer slot k), so the chain never leaves the GPU.
 //!   (Temperature/top-k sampling replaces `argmax` later; it must stay
 //!   GPU-side for the same reason.)
@@ -42,11 +42,11 @@ pub enum QuantKind {
 #[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KernelKind {
-    EmbedSumGather,
+    EmbedAdd,
     RmsNorm,
     MatvecQ8_0,
     MatvecQ4_K,
-    RopeApply,
+    KvWrite,
     DecodeAttention,
     SiluMul,
     ResidualAdd,
@@ -57,11 +57,11 @@ impl KernelKind {
     /// WGSL entry-point name for this kernel.
     pub const fn entry_point(self) -> &'static str {
         match self {
-            KernelKind::EmbedSumGather => "embed_sum_gather",
+            KernelKind::EmbedAdd => "embed_add",
             KernelKind::RmsNorm => "rms_norm",
             KernelKind::MatvecQ8_0 => "dequant_matvec_q8_0",
             KernelKind::MatvecQ4_K => "dequant_matvec_q4_k",
-            KernelKind::RopeApply => "rope_apply",
+            KernelKind::KvWrite => "kv_write",
             KernelKind::DecodeAttention => "decode_attention",
             KernelKind::SiluMul => "silu_mul",
             KernelKind::ResidualAdd => "residual_add",
@@ -165,8 +165,8 @@ impl DepthPlan {
             return Err("depth plan has no codebook steps".into());
         }
         // Steps are contiguous and non-decreasing; each step starts with
-        // embed_sum_gather and ends with argmax (whose token feeds the
-        // next step's gather — the no-readback chain).
+        // the linear_in matvec + embed_add and ends with argmax (whose
+        // token feeds the next step's embed_add — the no-readback chain).
         let mut prev_step = 0;
         for (i, d) in self.dispatches.iter().enumerate() {
             if d.step >= self.codebooks {
@@ -185,8 +185,10 @@ impl DepthPlan {
             if ds.is_empty() {
                 return Err(format!("step {step} has no dispatches"));
             }
-            if ds.first().unwrap().kernel != KernelKind::EmbedSumGather {
-                return Err(format!("step {step} must start with embed_sum_gather"));
+            if ds[0].label != "linear_in"
+                || ds.get(1).map(|d| d.kernel) != Some(KernelKind::EmbedAdd)
+            {
+                return Err(format!("step {step} must start with linear_in + embed_add"));
             }
             if ds.last().unwrap().kernel != KernelKind::Argmax {
                 return Err(format!("step {step} must end with argmax"));
@@ -210,12 +212,14 @@ impl DepthScheduler {
     }
 
     /// Dispatches per codebook step:
-    /// embed(1) + layers * 11 + final norm(1) + head(1) + argmax(1).
-    /// Per layer: rms_norm, qkv matvec, rope, decode_attention,
+    /// linear_in(1) + embed_add(1) + layers * 11 + head(1) + argmax(1).
+    /// Per layer: rms_norm, qkv matvec, kv_write, decode_attention,
     /// attn-out matvec, residual_add, rms_norm, gate+up matvec,
-    /// silu_mul, down matvec, residual_add.
+    /// silu_mul, down matvec, residual_add. No RoPE and no final norm:
+    /// the depformer has neither (moshi-core CPU reference semantics).
+    /// At stock dims: 2 + 6*11 + 2 = 70/step, 560/frame.
     pub fn dispatches_per_step(&self) -> usize {
-        1 + (self.config.layers as usize) * 11 + 3
+        2 + (self.config.layers as usize) * 11 + 2
     }
 
     pub fn plan(&self) -> DepthPlan {
@@ -232,15 +236,23 @@ impl DepthScheduler {
             });
         };
         for step in 0..c.codebooks {
-            // Input: projected temporal state + previous codebook token
-            // embedding (gathered on GPU; step 0 gathers the text-token
-            // slot the host seeded). 2 streams summed into dim.
+            // Input: this slice's linear_in projection of the temporal
+            // state, plus the previous token's embedding added on GPU
+            // (step 0 reads the text-token slot the temporal argmax
+            // wrote; step k reads codebook k-1's argmax slot).
             push(
-                KernelKind::EmbedSumGather,
+                matvec,
+                step,
+                None,
+                geometry::matvec_workgroups(c.dim),
+                "linear_in",
+            );
+            push(
+                KernelKind::EmbedAdd,
                 step,
                 None,
                 geometry::elementwise_workgroups(c.dim),
-                "embed_sum",
+                "embed_add",
             );
             for layer in 0..c.layers {
                 let l = Some(layer);
@@ -258,13 +270,14 @@ impl DepthScheduler {
                     geometry::matvec_workgroups(3 * c.dim),
                     "qkv",
                 );
-                // One rope dispatch over concatenated Q+K heads.
+                // Populate this slice's KV ring slot (slot = step).
+                // No RoPE in the depformer.
                 push(
-                    KernelKind::RopeApply,
+                    KernelKind::KvWrite,
                     step,
                     l,
-                    geometry::rope_workgroups(2 * c.heads, c.head_dim()),
-                    "rope_qk",
+                    geometry::elementwise_workgroups(c.dim),
+                    "kv_write",
                 );
                 push(
                     KernelKind::DecodeAttention,
@@ -317,13 +330,8 @@ impl DepthScheduler {
                     "residual_ffn",
                 );
             }
-            push(
-                KernelKind::RmsNorm,
-                step,
-                None,
-                geometry::rms_norm_workgroups(1),
-                "final_norm",
-            );
+            // No final norm before the depth output head (depformer
+            // shape, matching the CPU reference).
             push(
                 matvec,
                 step,
@@ -362,7 +370,7 @@ mod tests {
         let plan = DepthScheduler::default().plan();
         assert_eq!(plan.codebooks, 8);
         assert_eq!(plan.submits, 1);
-        // Per step: 1 embed + 6 layers * 11 + norm/head/argmax = 70.
+        // Per step: linear_in + embed_add + 6 layers * 11 + head/argmax = 70.
         assert_eq!(plan.total_dispatches(), 8 * 70);
         plan.validate().unwrap();
     }
@@ -371,11 +379,12 @@ mod tests {
     fn plan_ordering_and_no_readback_chain() {
         let plan = DepthScheduler::default().plan();
         // Steps strictly sequential; argmax of step k immediately precedes
-        // embed_sum_gather of step k+1 (GPU token chain, no host sync).
+        // linear_in of step k+1 (GPU token chain, no host sync).
         for step in 0..8u32 {
             let ds: Vec<&Dispatch> = plan.step_dispatches(step).collect();
             assert_eq!(ds.len(), 70);
-            assert_eq!(ds[0].kernel, KernelKind::EmbedSumGather);
+            assert_eq!(ds[0].label, "linear_in");
+            assert_eq!(ds[1].kernel, KernelKind::EmbedAdd);
             assert_eq!(ds[69].kernel, KernelKind::Argmax);
             // Layers in order within the step.
             let layers: Vec<u32> = ds.iter().filter_map(|d| d.layer).collect();
@@ -389,7 +398,7 @@ mod tests {
                 .position(|d| d.step == k && d.kernel == KernelKind::Argmax)
                 .unwrap();
             assert_eq!(flat[argmax_idx + 1].step, k + 1);
-            assert_eq!(flat[argmax_idx + 1].kernel, KernelKind::EmbedSumGather);
+            assert_eq!(flat[argmax_idx + 1].label, "linear_in");
         }
     }
 
@@ -403,9 +412,10 @@ mod tests {
                 .unwrap()
                 .workgroups
         };
-        assert_eq!(find("embed_sum"), (4, 1, 1)); // dim 1024 / 256
+        assert_eq!(find("linear_in"), (1024, 1, 1)); // dim rows
+        assert_eq!(find("embed_add"), (4, 1, 1)); // dim 1024 / 256
+        assert_eq!(find("kv_write"), (4, 1, 1)); // dim 1024 / 256
         assert_eq!(find("qkv"), (3072, 1, 1)); // 3*1024 rows
-        assert_eq!(find("rope_qk"), (4, 1, 1)); // 32 heads * 32 pairs / 256
         assert_eq!(find("attention"), (16, 1, 1)); // heads
         assert_eq!(find("gate_up"), (8192, 1, 1)); // 2*4096 rows
         assert_eq!(find("silu_mul"), (16, 1, 1)); // ff 4096 / 256
@@ -455,11 +465,11 @@ mod tests {
     #[test]
     fn kernel_entry_points_exist_in_shaders() {
         for kind in [
-            KernelKind::EmbedSumGather,
+            KernelKind::EmbedAdd,
             KernelKind::RmsNorm,
             KernelKind::MatvecQ8_0,
             KernelKind::MatvecQ4_K,
-            KernelKind::RopeApply,
+            KernelKind::KvWrite,
             KernelKind::DecodeAttention,
             KernelKind::SiluMul,
             KernelKind::ResidualAdd,
