@@ -1,0 +1,206 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>moshi-rs — conversation</title>
+<meta name="description" content="moshi-rs full implementation app: real Mimi codec in the browser, tiny synthetic duplex brain, Moshi 7B slot. No Burn, no Candle.">
+<style>
+:root{
+  --bg:#0b0e14; --panel:#131824; --panel2:#1a2132; --line:#26304a;
+  --text:#e8ecf4; --muted:#93a0b8; --accent:#5eead4; --accent2:#818cf8;
+  --warn:#fbbf24; --bad:#f87171; --good:#34d399; --radius:16px;
+}
+*{box-sizing:border-box} html,body{margin:0;padding:0}
+body{background:radial-gradient(1200px 700px at 50% -10%,#1b2440 0%,var(--bg) 55%);
+  color:var(--text);font:16px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;
+  min-height:100dvh;padding:20px 16px 48px}
+.wrap{max-width:860px;margin:0 auto}
+header{display:flex;justify-content:space-between;align-items:baseline;gap:12px;flex-wrap:wrap}
+h1{font-size:28px;margin:0;letter-spacing:-.02em}
+h1 .rs{color:var(--accent)}
+.sub{color:var(--muted);font-size:14px;margin:4px 0 0}
+nav a{color:var(--accent);text-decoration:none;font-size:14px;margin-left:16px}
+nav a:hover{text-decoration:underline}
+.banner{margin:16px 0;padding:12px 16px;border:1px solid var(--line);border-radius:var(--radius);
+  background:rgba(251,191,36,.07);font-size:14px;color:#fde68a}
+.banner b{color:var(--warn)}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+  padding:18px;margin:16px 0}
+.modes{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
+@media(max-width:640px){.modes{grid-template-columns:1fr}}
+.mode{border:1px solid var(--line);border-radius:12px;padding:12px 14px;cursor:pointer;
+  background:var(--panel2);text-align:left;color:var(--text);font:inherit;width:100%}
+.mode[aria-pressed="true"]{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent) inset}
+.mode:disabled{opacity:.55;cursor:not-allowed}
+.mode h3{margin:0 0 4px;font-size:15px}
+.mode p{margin:0;font-size:13px;color:var(--muted)}
+.tag{display:inline-block;font-size:11px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;
+  padding:2px 8px;border-radius:999px;margin-bottom:6px}
+.tag.real{background:rgba(52,211,153,.15);color:var(--good)}
+.tag.synth{background:rgba(129,140,248,.18);color:#a5b4fc}
+.tag.blocked{background:rgba(248,113,113,.15);color:var(--bad)}
+.stage{text-align:center;padding:8px 0 4px}
+#state{font-size:14px;letter-spacing:.14em;text-transform:uppercase;color:var(--muted);min-height:21px}
+#state.live{color:var(--accent)} #state.barge{color:var(--warn)}
+#talk{margin:14px auto 6px;width:132px;height:132px;border-radius:50%;border:none;cursor:pointer;
+  background:linear-gradient(145deg,var(--accent),var(--accent2));color:#0b0e14;
+  font-size:17px;font-weight:800;letter-spacing:.02em;box-shadow:0 10px 40px rgba(94,234,212,.25);
+  transition:transform .15s,box-shadow .15s}
+#talk:hover{transform:scale(1.03)} #talk:disabled{opacity:.45;cursor:wait;transform:none}
+#talk.on{background:linear-gradient(145deg,#f87171,#fbbf24);box-shadow:0 10px 40px rgba(248,113,113,.3)}
+#timer{color:var(--muted);font-variant-numeric:tabular-nums;font-size:14px}
+.meters{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-top:14px;text-align:left}
+.meter label{font-size:12px;color:var(--muted);text-transform:uppercase;letter-spacing:.08em}
+.bar{height:10px;background:#0d1220;border:1px solid var(--line);border-radius:999px;overflow:hidden;margin-top:4px}
+.bar i{display:block;height:100%;width:0%;background:linear-gradient(90deg,var(--accent2),var(--accent));transition:width 60ms linear}
+.bar.out i{background:linear-gradient(90deg,var(--accent),#fbbf24)}
+canvas{width:100%;display:block}
+#wave{height:72px;margin-top:12px;background:#0d1220;border:1px solid var(--line);border-radius:12px}
+#trace{height:96px;background:#0d1220;border:1px solid var(--line);border-radius:12px}
+.stats{display:flex;gap:18px;flex-wrap:wrap;font-size:13px;color:var(--muted);margin-top:10px;
+  font-variant-numeric:tabular-nums}
+.stats b{color:var(--text);font-weight:600}
+h2{font-size:16px;margin:0 0 10px}
+#transcript{min-height:64px;max-height:160px;overflow-y:auto;font-size:14px;color:var(--muted)}
+#transcript .tok{display:inline-block;background:var(--panel2);border:1px solid var(--line);
+  border-radius:8px;padding:1px 7px;margin:2px;font-variant-numeric:tabular-nums;color:var(--text)}
+#tokens{font-size:13px;color:var(--muted);font-variant-numeric:tabular-nums;word-break:break-all}
+.row{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:10px 0;
+  border-top:1px solid var(--line);flex-wrap:wrap}
+.row:first-of-type{border-top:none}
+.row .meta{font-size:13px;color:var(--muted)}
+button.btn{background:var(--panel2);color:var(--text);border:1px solid var(--line);
+  border-radius:10px;padding:9px 16px;font:inherit;font-size:14px;cursor:pointer}
+button.btn:hover{border-color:var(--accent)} button.btn:disabled{opacity:.5;cursor:not-allowed}
+progress{width:100%;height:10px;accent-color:var(--accent)}
+.settings{display:grid;grid-template-columns:1fr 1fr 1fr;gap:16px}
+@media(max-width:640px){.settings{grid-template-columns:1fr}}
+.settings label{font-size:13px;color:var(--muted);display:block}
+.settings output{color:var(--text);font-variant-numeric:tabular-nums}
+input[type=range]{width:100%;accent-color:var(--accent)}
+select{width:100%;background:var(--panel2);color:var(--text);border:1px solid var(--line);
+  border-radius:10px;padding:9px;font:inherit}
+footer{color:var(--muted);font-size:13px;text-align:center;margin-top:24px}
+.legend{font-size:12px;color:var(--muted);margin-top:6px}
+.legend i{display:inline-block;width:10px;height:10px;border-radius:3px;margin:0 4px 0 12px;vertical-align:-1px}
+</style>
+</head>
+<body>
+<div class="wrap">
+<header>
+  <div>
+    <h1>moshi<span class="rs">-rs</span></h1>
+    <p class="sub">Full-duplex speech-to-speech, hand-rolled Rust → WASM. No Burn, no Candle.</p>
+  </div>
+  <nav>
+    <a href="https://moshi-rs-test.maximalize.workers.dev">Diagnostics</a>
+    <a href="https://github.com/zaitrarrio/moshi-rs">GitHub</a>
+  </nav>
+</header>
+
+<div class="banner"><b>Honest status:</b> the <b>Mimi codec is real</b> and runs in your browser
+once you download its 385&nbsp;MB checkpoint below. The brain is still the <b>tiny synthetic
+engine</b> — the 7B Moshi model does not run in the browser yet (see its slot below for exact
+blockers). Codec CPU cost is above the 80&nbsp;ms frame budget on most hardware, so expect
+lag and dropped frames; the trace shows it rather than hiding it. Headphones recommended.</div>
+
+<section class="card" aria-label="Mode">
+  <div class="modes">
+    <button class="mode" id="mode-loopback" aria-pressed="true">
+      <span class="tag real">Real codec</span>
+      <h3>Codec loopback</h3>
+      <p>Mic → Mimi encode → Mimi decode → speaker. Proves the real codec in-browser.</p>
+    </button>
+    <button class="mode" id="mode-tiny" aria-pressed="false">
+      <span class="tag synth">Synthetic brain</span>
+      <h3>Tiny duplex</h3>
+      <p>Mimi tokens → tiny synthetic engine → Mimi decode. Full loop shape, noise brain.</p>
+    </button>
+    <button class="mode" id="mode-7b" disabled>
+      <span class="tag blocked">Blocked</span>
+      <h3>Moshi 7B</h3>
+      <p>Real conversation. Disabled — embedding sharding + GPU forward verification pending.</p>
+    </button>
+  </div>
+
+  <div class="stage">
+    <div id="state">loading engine…</div>
+    <button id="talk" disabled>Talk</button>
+    <div id="timer">00:00</div>
+    <div class="meters">
+      <div class="meter"><label>You (mic)</label><div class="bar"><i id="micbar"></i></div></div>
+      <div class="meter"><label>Moshi (output)</label><div class="bar out"><i id="outbar"></i></div></div>
+    </div>
+    <canvas id="wave" width="800" height="72" aria-label="Microphone waveform"></canvas>
+    <div class="stats">
+      <span>codec <b id="st-codec">stub</b></span>
+      <span>frames <b id="st-frames">0</b></span>
+      <span>dropped <b id="st-dropped">0</b></span>
+      <span>lag <b id="st-lag">0 ms</b></span>
+      <span>last frame <b id="st-last">—</b></span>
+      <span>underruns <b id="st-under">0</b></span>
+    </div>
+  </div>
+</section>
+
+<section class="card" aria-label="Frame trace">
+  <h2>Frame trace <span style="color:var(--muted);font-weight:400">— compute ms per 80 ms frame</span></h2>
+  <canvas id="trace" width="800" height="96"></canvas>
+  <div class="legend">budget line = 80 ms
+    <i style="background:#5eead4"></i>encode
+    <i style="background:#818cf8"></i>engine
+    <i style="background:#fbbf24"></i>decode
+    <i style="background:#f87171"></i>barge-in</div>
+</section>
+
+<section class="card" aria-label="Transcript">
+  <h2>Inner monologue <span style="color:var(--muted);font-weight:400">— synthetic text tokens (no detokenizer yet)</span></h2>
+  <div id="transcript"><span style="color:var(--muted)">Start Tiny duplex and talk — sampled text tokens stream here.</span></div>
+  <div id="tokens" style="margin-top:10px">user tokens: —<br>own tokens: —</div>
+</section>
+
+<section class="card" aria-label="Weights">
+  <h2>Weights</h2>
+  <div class="row">
+    <div><b>Mimi codec</b> <span class="meta">tokenizer-e351c8d8 · 384.6 MB · CC-BY-4.0</span>
+      <div class="meta" id="mimi-status">checking cache…</div></div>
+    <button class="btn" id="mimi-btn">Download &amp; load</button>
+  </div>
+  <progress id="mimi-progress" value="0" max="1" hidden></progress>
+  <div class="row">
+    <div><b>Moshi 7B Q8</b> <span class="meta">model.q8.gguf · 8.17 GB</span>
+      <div class="meta">Not downloadable here — desktop/Tauri path; browser needs Q4_K shards.</div></div>
+    <button class="btn" disabled>Unavailable</button>
+  </div>
+  <div class="row">
+    <div><b>Moshi 7B Q4_K (browser plan)</b> <span class="meta">~4.4 GB · 9 shards &lt;512 MB</span>
+      <div class="meta">Blocked on: embedding-table sharding (~1.06 GB f32 single buffer),
+        GPU forward hardware verification, GPU-side sampling. See repo roadmap.</div></div>
+    <button class="btn" disabled>Blocked</button>
+  </div>
+  <div class="row">
+    <div class="meta">Cached weights live in your browser's Cache API. Nothing downloads automatically.</div>
+    <button class="btn" id="clear-cache">Clear cache</button>
+  </div>
+</section>
+
+<section class="card" aria-label="Settings">
+  <h2>Settings</h2>
+  <div class="settings">
+    <div><label>Voice</label>
+      <select disabled><option>Moshika (female) — needs 7B weights</option>
+      <option>Moshiko (male) — needs 7B weights</option></select></div>
+    <div><label>Temperature <output id="temp-out">0.80</output></label>
+      <input type="range" id="temp" min="0" max="1.5" step="0.05" value="0.8"></div>
+    <div><label>Top-k <output id="topk-out">off</output></label>
+      <input type="range" id="topk" min="0" max="100" step="1" value="0"></div>
+  </div>
+  <p class="meta" style="font-size:13px;color:var(--muted)">Temperature/top-k wire into the tiny engine's sampler today, and into Moshi sampling when the 7B path lands.</p>
+</section>
+
+<footer>moshi-rs v0.2 · audio never leaves your device · <a href="https://moshi-rs-test.maximalize.workers.dev" style="color:var(--accent)">diagnostics page</a></footer>
+</div>
+<script type="module" src="app.js"></script>
+</body>
+</html>

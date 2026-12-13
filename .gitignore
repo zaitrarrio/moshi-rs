@@ -7,3 +7,6 @@ weights/
 *.safetensors
 web/dist/
 web/.wrangler/
+web-app/pkg/
+web-app/dist/
+web-app/.wrangler/

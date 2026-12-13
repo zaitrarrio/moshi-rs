@@ -381,6 +381,7 @@ dependencies = [
  "js-sys",
  "moshi-audio",
  "moshi-core",
+ "moshi-mimi",
  "serde_json",
  "wasm-bindgen",
  "web-sys",

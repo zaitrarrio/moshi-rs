@@ -102,6 +102,7 @@ pub struct TinyDuplexEngine {
     position: usize,
     rng: Rng,
     synth_phase: f32,
+    sampling: SamplingParams,
 }
 
 impl TinyDuplexEngine {
@@ -174,8 +175,17 @@ impl TinyDuplexEngine {
             position: 0,
             rng: Rng::new(seed ^ 0x5eed),
             synth_phase: 0.0,
+            sampling: SamplingParams { temperature: 0.8, top_k: 0, top_p: 0.95 },
         }
     }
+
+    /// Set sampling parameters for text + audio token sampling.
+    pub fn set_sampling(&mut self, temperature: f32, top_k: usize) {
+        self.sampling.temperature = temperature.clamp(0.0, 2.0);
+        self.sampling.top_k = top_k;
+    }
+
+    pub fn sampling(&self) -> SamplingParams { self.sampling }
 
     /// Engine with [`MoshiConfig::tiny`].
     pub fn tiny() -> Self {
@@ -249,20 +259,38 @@ impl TinyDuplexEngine {
     }
 }
 
-impl DuplexEngine for TinyDuplexEngine {
-    fn push_frame(&mut self, pcm_24k_80ms: &[f32]) -> FrameOut {
+impl TinyDuplexEngine {
+    /// Token-level step: real codec tokens in, own-voice tokens out.
+    /// This is the seam the browser app uses (Mimi encode -> tiny
+    /// engine -> Mimi decode). User tokens are clamped into this
+    /// engine's synthetic vocab (`token % (audio_vocab-1)`, pad
+    /// preserved) because the tiny config's vocab (256) is smaller
+    /// than real Mimi's 2048 codes — labelled synthetic-brain glue,
+    /// not a property of the real model. Returned `pcm` is the stub
+    /// synthesis; callers with a real codec decode `audio_tokens`
+    /// themselves and ignore it.
+    pub fn push_tokens(&mut self, user_tokens: &[u32]) -> FrameOut {
+        let cb = self.config.audio_codebooks;
+        let vocab = (self.config.audio_vocab - 1) as u32;
+        let pad = self.config.audio_pad();
+        let mapped: Vec<u32> = (0..cb)
+            .map(|i| match user_tokens.get(i) {
+                Some(&t) if t >= 2048 => pad,
+                Some(&t) => t % vocab,
+                None => pad,
+            })
+            .collect();
+        self.step(&mapped, FRAME_SAMPLES)
+    }
+
+    fn step(&mut self, user_tokens: &[u32], out_len: usize) -> FrameOut {
         let cfg = self.config;
         let d = cfg.temporal.d_model;
         let cb = cfg.audio_codebooks;
-        let out_len = if pcm_24k_80ms.is_empty() {
-            FRAME_SAMPLES
-        } else {
-            pcm_24k_80ms.len()
-        };
 
         // 1. User tokens, delay-aligned; own previous tokens likewise
         //    were aligned when generated. Embed text + own + user sum.
-        let user_tokens = self.stub_encode_user(pcm_24k_80ms);
+        let user_tokens = user_tokens.to_vec();
         let user_aligned = self.aligner.align_user(&user_tokens);
         let mut x = vec![0.0f32; d];
         let add_emb = |emb: &[f32], token: u32, dim: usize, x: &mut [f32]| {
@@ -296,11 +324,7 @@ impl DuplexEngine for TinyDuplexEngine {
         let text_vocab = cfg.text_out_vocab.min(cfg.text_in_vocab - 1);
         let text_token = sample(
             &text_logits[..text_vocab],
-            SamplingParams {
-                temperature: 0.8,
-                top_k: 0,
-                top_p: 0.95,
-            },
+            self.sampling,
             &mut self.rng,
         );
 
@@ -338,11 +362,7 @@ impl DuplexEngine for TinyDuplexEngine {
             );
             let tok = sample(
                 &logits,
-                SamplingParams {
-                    temperature: 0.8,
-                    top_k: 0,
-                    top_p: 0.95,
-                },
+                self.sampling,
                 &mut self.rng,
             );
             own_tokens.push(tok);
@@ -366,6 +386,18 @@ impl DuplexEngine for TinyDuplexEngine {
             text_token: Some(text_token),
             audio_tokens: aligned_own,
         }
+    }
+}
+
+impl DuplexEngine for TinyDuplexEngine {
+    fn push_frame(&mut self, pcm_24k_80ms: &[f32]) -> FrameOut {
+        let out_len = if pcm_24k_80ms.is_empty() {
+            FRAME_SAMPLES
+        } else {
+            pcm_24k_80ms.len()
+        };
+        let user_tokens = self.stub_encode_user(pcm_24k_80ms);
+        self.step(&user_tokens, out_len)
     }
 
     fn reset(&mut self) {

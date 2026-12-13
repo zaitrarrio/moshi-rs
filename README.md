@@ -50,6 +50,7 @@ Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 | `moshi-wasm` | wasm-bindgen browser API over the tiny engine, honest status JSON |
 | `moshi-cli` | Desktop CLI: `info`, `benchmark`, `file in.wav out.wav`, `inspect`/`verify-manifest <file.gguf>`, `bench-gpu` (feature `wgpu`) |
 | `web/` | Web test page (WebGPU/WASM/mic diagnostics, deployed) + demo shell: worker + AudioWorklet topology, Cache-API weight-shard loader |
+| `web-app/` | Conversation app page (deployed): real Mimi codec in WASM after explicit checkpoint download, tiny synthetic brain, frame trace, weights manager; 7B slot labelled blocked |
 
 ## Backends
 
@@ -81,6 +82,12 @@ cargo check -p moshi-backend-cuda --features cuda   # no toolkit needed to build
 Web test page: **https://moshi-rs-test.maximalize.workers.dev** — WebGPU
 Q8_0 kernel benchmark, WASM tiny-engine steps, mic frame timing, copyable
 report. See [web/README.md](web/README.md). Real weights are not loaded.
+
+Conversation app: **https://moshi-rs-app.maximalize.workers.dev** — real
+Mimi encode/decode in the browser (384.6 MB checkpoint on explicit tap,
+SHA-256 verified, cached), codec loopback + tiny synthetic duplex modes,
+frame trace with honest lag/drop counts. The 7B brain does not run yet.
+See [web-app/README.md](web-app/README.md).
 
 ## What works / what's stubbed
 

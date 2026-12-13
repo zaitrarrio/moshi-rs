@@ -21,3 +21,12 @@ web-sys = { version = "0.3", features = ["console"] }
 
 [package.metadata.wasm-pack.profile.release]
 wasm-opt = false
+
+[features]
+# Real Mimi codec in the browser build (web-app). Off for the test
+# page build, which only needs the tiny engine.
+mimi = ["dep:moshi-mimi"]
+
+[dependencies.moshi-mimi]
+path = "../moshi-mimi"
+optional = true

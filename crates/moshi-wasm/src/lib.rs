@@ -9,7 +9,7 @@
 //! in, one 80 ms frame out, plus inner-monologue text token and agent
 //! audio tokens for that frame.
 
-use moshi_audio::{FRAME_SAMPLES, SAMPLE_RATE};
+use moshi_audio::{MimiCodec, StubMimi, FRAME_SAMPLES, SAMPLE_RATE};
 use moshi_core::{DuplexEngine, MoshiConfig, TinyDuplexEngine};
 
 /// Platform-independent engine state shared by the wasm wrapper and
@@ -113,9 +113,129 @@ pub fn config_info_json() -> String {
     .to_string()
 }
 
+/// Conversation-app core (web-app page): real Mimi codec when the
+/// checkpoint is loaded (feature `mimi`), stub codec otherwise,
+/// plus the tiny synthetic duplex engine at token level. The 7B
+/// Moshi LM does not run here; `status_json` says so.
+pub struct AppCore {
+    tiny: TinyDuplexEngine,
+    stub: StubMimi,
+    #[cfg(feature = "mimi")]
+    mimi: Option<moshi_mimi::Mimi>,
+    frames: u64,
+    last_text_token: Option<u32>,
+    last_user_tokens: Vec<u32>,
+    last_own_tokens: Vec<u32>,
+}
+
+impl Default for AppCore {
+    fn default() -> Self { Self::new() }
+}
+
+impl AppCore {
+    pub fn new() -> Self {
+        Self {
+            tiny: TinyDuplexEngine::tiny(),
+            stub: StubMimi::new(8),
+            #[cfg(feature = "mimi")]
+            mimi: None,
+            frames: 0,
+            last_text_token: None,
+            last_user_tokens: Vec::new(),
+            last_own_tokens: Vec::new(),
+        }
+    }
+
+    pub fn mimi_loaded(&self) -> bool {
+        #[cfg(feature = "mimi")]
+        { self.mimi.is_some() }
+        #[cfg(not(feature = "mimi"))]
+        { false }
+    }
+
+    pub fn codec_name(&self) -> &'static str {
+        if self.mimi_loaded() { "mimi-real" } else { "stub-not-a-codec" }
+    }
+
+    /// Load the real Mimi checkpoint from safetensors bytes.
+    #[cfg(feature = "mimi")]
+    pub fn load_mimi(&mut self, bytes: &[u8]) -> Result<(), String> {
+        let m = moshi_mimi::Mimi::from_safetensors_bytes(
+            moshi_mimi::MimiConfig::v0_1(8), bytes,
+        ).map_err(|e| e.to_string())?;
+        self.mimi = Some(m);
+        Ok(())
+    }
+    #[cfg(not(feature = "mimi"))]
+    pub fn load_mimi(&mut self, _bytes: &[u8]) -> Result<(), String> {
+        Err("moshi-wasm built without the `mimi` feature".into())
+    }
+
+    pub fn encode_frame(&mut self, pcm: &[f32]) -> Vec<u32> {
+        #[cfg(feature = "mimi")]
+        if let Some(m) = &mut self.mimi {
+            let t = MimiCodec::encode_frame(m, pcm);
+            self.last_user_tokens = t.clone();
+            return t;
+        }
+        let t = self.stub.encode_frame(pcm);
+        self.last_user_tokens = t.clone();
+        t
+    }
+
+    pub fn decode_frame(&mut self, tokens: &[u32]) -> Vec<f32> {
+        #[cfg(feature = "mimi")]
+        if let Some(m) = &mut self.mimi {
+            return MimiCodec::decode_frame(m, tokens);
+        }
+        self.stub.decode_frame(tokens)
+    }
+
+    /// Tiny synthetic brain step: user tokens -> own tokens.
+    pub fn tiny_step(&mut self, user_tokens: &[u32]) -> Vec<u32> {
+        let out = self.tiny.push_tokens(user_tokens);
+        self.frames += 1;
+        self.last_text_token = out.text_token;
+        self.last_own_tokens = out.audio_tokens.clone();
+        out.audio_tokens
+    }
+
+    pub fn set_sampling(&mut self, temperature: f32, top_k: usize) {
+        self.tiny.set_sampling(temperature, top_k);
+    }
+
+    pub fn reset(&mut self) {
+        self.tiny.reset();
+        self.stub.reset();
+        #[cfg(feature = "mimi")]
+        if let Some(m) = &mut self.mimi { m.reset(); }
+        self.frames = 0;
+        self.last_text_token = None;
+    }
+
+    pub fn last_text_token(&self) -> Option<u32> { self.last_text_token }
+    pub fn frames(&self) -> u64 { self.frames }
+
+    pub fn status_json(&self) -> String {
+        serde_json::json!({
+            "app": "moshi-rs-app",
+            "version": env!("CARGO_PKG_VERSION"),
+            "codec": self.codec_name(),
+            "mimi_loaded": self.mimi_loaded(),
+            "brain": "tiny-synthetic",
+            "moshi_7b_loaded": false,
+            "status": "real Mimi codec when checkpoint loaded; brain is the tiny synthetic engine; 7B Moshika/Moshiko does not run in the browser yet",
+            "sample_rate": SAMPLE_RATE,
+            "frame_samples": FRAME_SAMPLES,
+            "frame_ms": 80,
+            "frames_processed": self.frames,
+        }).to_string()
+    }
+}
+
 #[cfg(target_arch = "wasm32")]
 mod wasm_api {
-    use super::{config_info_json, EngineCore};
+    use super::{config_info_json, AppCore, EngineCore};
     use js_sys::Float32Array;
     use wasm_bindgen::prelude::*;
 
@@ -161,6 +281,45 @@ mod wasm_api {
         }
     }
 
+
+    /// Conversation app API (web-app): codec + tiny brain at token
+    /// level so the worker can time encode/engine/decode separately.
+    #[wasm_bindgen]
+    pub struct MoshiApp {
+        core: AppCore,
+    }
+
+    #[wasm_bindgen]
+    impl MoshiApp {
+        #[wasm_bindgen(constructor)]
+        pub fn new() -> MoshiApp { MoshiApp { core: AppCore::new() } }
+
+        /// Load real Mimi safetensors bytes. Throws on parse error.
+        pub fn load_mimi(&mut self, bytes: &[u8]) -> Result<(), JsValue> {
+            self.core.load_mimi(bytes).map_err(|e| JsValue::from_str(&e))
+        }
+        pub fn mimi_loaded(&self) -> bool { self.core.mimi_loaded() }
+        pub fn codec_name(&self) -> String { self.core.codec_name().to_string() }
+
+        pub fn encode_frame(&mut self, pcm: &Float32Array) -> Vec<u32> {
+            let mut buf = vec![0.0f32; pcm.length() as usize];
+            pcm.copy_to(&mut buf);
+            self.core.encode_frame(&buf)
+        }
+        pub fn decode_frame(&mut self, tokens: &[u32]) -> Float32Array {
+            Float32Array::from(self.core.decode_frame(tokens).as_slice())
+        }
+        pub fn tiny_step(&mut self, user_tokens: &[u32]) -> Vec<u32> {
+            self.core.tiny_step(user_tokens)
+        }
+        pub fn set_sampling(&mut self, temperature: f32, top_k: usize) {
+            self.core.set_sampling(temperature, top_k);
+        }
+        pub fn reset(&mut self) { self.core.reset(); }
+        pub fn last_text_token(&self) -> Option<u32> { self.core.last_text_token() }
+        pub fn status(&self) -> String { self.core.status_json() }
+    }
+
     #[wasm_bindgen]
     pub fn moshi_config_info() -> String {
         config_info_json()
@@ -168,7 +327,7 @@ mod wasm_api {
 }
 
 #[cfg(target_arch = "wasm32")]
-pub use wasm_api::{moshi_config_info, MoshiEngine};
+pub use wasm_api::{moshi_config_info, MoshiApp, MoshiEngine};
 
 #[cfg(test)]
 mod tests {
@@ -193,6 +352,25 @@ mod tests {
         assert_eq!(v["model"], "tiny-synthetic");
         assert_eq!(v["sample_rate"], 24000);
         assert_eq!(v["frame_samples"], 1920);
+    }
+
+    #[test]
+    fn app_core_stub_loopback_and_tiny_step() {
+        let mut app = AppCore::new();
+        assert!(!app.mimi_loaded());
+        assert_eq!(app.codec_name(), "stub-not-a-codec");
+        let toks = app.encode_frame(&vec![0.1; FRAME_SAMPLES]);
+        assert_eq!(toks.len(), 8);
+        let own = app.tiny_step(&toks);
+        assert_eq!(own.len(), 8);
+        assert_eq!(app.decode_frame(&own).len(), FRAME_SAMPLES);
+        app.set_sampling(0.0, 1);
+        let own2 = app.tiny_step(&toks);
+        assert_eq!(own2.len(), 8);
+        app.reset();
+        assert_eq!(app.frames(), 0);
+        let v: serde_json::Value = serde_json::from_str(&app.status_json()).unwrap();
+        assert_eq!(v["moshi_7b_loaded"], false);
     }
 
     #[test]
