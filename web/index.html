@@ -3,43 +3,132 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>moshi-rs demo — tiny synthetic engine (7B not loaded)</title>
+<title>moshi-rs web test — WebGPU / WASM / audio diagnostics</title>
+<meta name="description" content="Browser diagnostics for moshi-rs: WebGPU Q8_0 dequant-matvec benchmark, WASM tiny-engine step timing, microphone frame timing.">
 <style>
-  body { font-family: system-ui, sans-serif; margin: 2rem auto; max-width: 42rem; padding: 0 1rem; line-height: 1.5; }
-  .warn { border: 1px solid #b58900; background: #fff8e1; padding: .75rem 1rem; border-radius: .5rem; }
-  @media (prefers-color-scheme: dark) { .warn { background: #332a00; } }
-  table { border-collapse: collapse; margin: 1rem 0; }
-  td { padding: .25rem 1rem .25rem 0; vertical-align: top; }
-  td:first-child { font-weight: 600; white-space: nowrap; }
-  .meter-track { height: .6rem; background: #8884; border-radius: .3rem; overflow: hidden; width: 16rem; }
-  #meter { height: 100%; width: 0; background: #2e7d32; transition: width .3s; }
-  button { font-size: 1rem; padding: .5rem 1.25rem; }
+  :root {
+    --bg: #0d1117; --panel: #161b22; --panel2: #1c2330; --line: #30363d;
+    --text: #e6edf3; --muted: #8b949e; --accent: #58a6ff;
+    --pass: #3fb950; --warn: #d29922; --fail: #f85149; --idle: #6e7681;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+    font: 16px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+  main { max-width: 56rem; margin: 0 auto; padding: 1.25rem 1rem 4rem; }
+  h1 { font-size: 1.6rem; margin: .2rem 0 .4rem; }
+  h2 { font-size: 1.15rem; margin: 0; display: flex; align-items: center; gap: .6rem; flex-wrap: wrap; }
+  .sub { color: var(--muted); margin-top: 0; }
+  a { color: var(--accent); }
+  code, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .92em; }
+  .banner { border: 1px solid var(--warn); background: #2a2103; border-radius: .6rem;
+    padding: .9rem 1.1rem; margin: 1rem 0; }
+  .banner strong { color: #e3b341; }
+  section { background: var(--panel); border: 1px solid var(--line); border-radius: .8rem;
+    padding: 1.1rem 1.2rem; margin: 1rem 0; }
+  section p { color: var(--muted); }
+  section p strong, section li strong { color: var(--text); }
+  .row { display: flex; gap: .7rem; flex-wrap: wrap; margin: .9rem 0; }
+  button { font-size: 1rem; font-weight: 600; padding: .8rem 1.4rem; min-height: 3.2rem;
+    border-radius: .6rem; border: 1px solid var(--line); background: var(--panel2);
+    color: var(--text); cursor: pointer; }
+  button.primary { background: #1f6feb; border-color: #1f6feb; color: #fff; }
+  button:disabled { opacity: .45; cursor: default; }
+  button:active:not(:disabled) { transform: translateY(1px); }
+  .chip { font-size: .78rem; font-weight: 700; letter-spacing: .04em; text-transform: uppercase;
+    padding: .18rem .6rem; border-radius: 1rem; border: 1px solid var(--idle); color: var(--idle); }
+  .chip.pass { border-color: var(--pass); color: var(--pass); }
+  .chip.warn { border-color: var(--warn); color: var(--warn); }
+  .chip.fail { border-color: var(--fail); color: var(--fail); }
+  .chip.run { border-color: var(--accent); color: var(--accent); }
+  table { border-collapse: collapse; width: 100%; margin: .6rem 0; }
+  td, th { padding: .38rem .8rem .38rem 0; vertical-align: top; text-align: left; }
+  td:first-child { color: var(--muted); white-space: nowrap; width: 38%; }
+  th { color: var(--muted); font-weight: 600; border-bottom: 1px solid var(--line); }
+  .meter-track { height: .8rem; background: #ffffff14; border-radius: .4rem; overflow: hidden; margin: .5rem 0; }
+  #mic-meter { height: 100%; width: 0; background: var(--pass); transition: width .08s linear; }
+  pre { background: #010409; border: 1px solid var(--line); border-radius: .6rem;
+    padding: .9rem 1rem; overflow-x: auto; font-size: .85rem; white-space: pre-wrap; word-break: break-word; }
+  .hidden { display: none; }
+  footer { color: var(--muted); font-size: .92rem; margin-top: 2rem; }
 </style>
 </head>
 <body>
-<h1>moshi-rs demo</h1>
-<p class="warn"><strong>Honest status:</strong> this runs the <em>tiny synthetic</em>
-engine end to end (mic → 80&nbsp;ms frames → worker → speakers). The real 7B
-Moshika/Moshiko weights are <strong>not loaded</strong> and do not run in the
-browser yet — you will not hear speech. See <code>docs/ARCHITECTURE.md</code>.</p>
+<main>
+  <h1>moshi-rs web test</h1>
+  <p class="sub">Browser diagnostics for <a href="https://github.com/zaitrarrio/moshi-rs">zaitrarrio/moshi-rs</a> —
+  our Rust Moshi full-duplex engine (wgpu/WGSL + cudarc, no Burn, no Candle).
+  Run the tests on desktop Chrome/Safari and on your phone, then copy the report back.</p>
 
-<button id="toggle">Start microphone</button>
-<p id="state">stopped</p>
+  <div class="banner">
+    <strong>Honest status (v0.2):</strong> the real 7B Moshika/Moshiko weights do
+    <strong>not</strong> run in the browser yet, and you will not hear speech here.
+    What this page measures is the groundwork: your GPU running our actual
+    Q8<sub>0</sub> dequant-matvec WGSL kernel (extracted verbatim from
+    <code>crates/moshi-backend-wgpu</code>), the WASM tiny-synthetic engine stepping
+    80&nbsp;ms frames, and your microphone delivering 80&nbsp;ms frames on time.
+    The Mimi codec is real in Rust (CPU) but is not in this WASM build.
+    Nothing you say is recorded or sent anywhere — audio never leaves this device.
+  </div>
 
-<table>
-  <tr><td>Backend</td><td id="backend">starting…</td></tr>
-  <tr><td>Model status</td><td id="model-status">—</td></tr>
-  <tr><td>Weights</td><td id="weights">—</td></tr>
-  <tr><td>Config</td><td id="config">—</td></tr>
-  <tr><td>Frames</td><td id="frames">0</td></tr>
-  <tr><td>Frame time</td><td><span id="frame-ms">—</span>
-    <div class="meter-track"><div id="meter"></div></div></td></tr>
-  <tr><td>Inner-monologue token</td><td id="text-token">—</td></tr>
-</table>
+  <div class="row">
+    <button id="run-all" class="primary">Run all tests</button>
+    <button id="copy-report">Copy report</button>
+    <span id="copy-state" class="sub" style="align-self:center"></span>
+  </div>
 
-<p>Topology: capture AudioWorklet → MessageChannel → inference worker
-(wasm) → MessageChannel → playback AudioWorklet. Audio never transits the
-main thread. Echo cancellation is on; headphones still recommended.</p>
-<script type="module" src="./main.js"></script>
+  <section id="sec-env">
+    <h2>1 · Environment <span class="chip" id="chip-env">idle</span></h2>
+    <p>WebGPU adapter, features and limits — the ceilings a 7B Q8/Q4 model
+    (~8.2&nbsp;GB / ~4.4&nbsp;GB of weights) has to fit under.</p>
+    <table id="env-table"><tr><td>status</td><td>not run yet</td></tr></table>
+  </section>
+
+  <section id="sec-gpu">
+    <h2>2 · WebGPU compute — Q8<sub>0</sub> dequant-matvec <span class="chip" id="chip-gpu">idle</span></h2>
+    <p>First verifies the kernel against a JS reference on a small case, then
+    benchmarks Moshi-shaped matvecs (4096×4096 attention projection,
+    11264×4096 feed-forward gate). Decode is memory-bandwidth bound: streaming
+    the Q8 model once per 80&nbsp;ms frame needs roughly
+    <strong>~102&nbsp;GB/s</strong>; Q4_K roughly <strong>~55&nbsp;GB/s</strong>.
+    Your measured GB/s is the headline number.</p>
+    <div class="row"><button id="run-gpu">Run GPU test</button></div>
+    <table id="gpu-table"><tr><td>status</td><td>not run yet</td></tr></table>
+  </section>
+
+  <section id="sec-wasm">
+    <h2>3 · WASM engine — tiny duplex steps <span class="chip" id="chip-wasm">idle</span></h2>
+    <p>Loads <code>crates/moshi-wasm</code> (wasm-bindgen) and steps the tiny
+    synthetic duplex engine through 200 frames of 80&nbsp;ms audio. This proves
+    the frame loop and reports step timing; the model is synthetic, not the 7B.</p>
+    <div class="row"><button id="run-wasm">Run WASM test</button></div>
+    <table id="wasm-table"><tr><td>status</td><td>not run yet</td></tr></table>
+  </section>
+
+  <section id="sec-audio">
+    <h2>4 · Microphone — 80&nbsp;ms frame timing <span class="chip" id="chip-audio">idle</span></h2>
+    <p>Captures with echo cancellation on, resamples to 24&nbsp;kHz in an
+    AudioWorklet, and measures how steadily 80&nbsp;ms frames arrive.
+    Only level numbers reach this page; audio samples stay in the audio
+    thread and never leave the device. Speak for a few seconds, then stop.</p>
+    <div class="row">
+      <button id="audio-toggle">Start microphone</button>
+    </div>
+    <div class="meter-track"><div id="mic-meter"></div></div>
+    <table id="audio-table"><tr><td>status</td><td>not run yet</td></tr></table>
+  </section>
+
+  <section id="sec-report">
+    <h2>Report</h2>
+    <p>Everything above as JSON — copy and paste it back for analysis.</p>
+    <pre id="report-pre">{}</pre>
+  </section>
+
+  <footer>
+    moshi-rs v0.2 · <a href="https://github.com/zaitrarrio/moshi-rs">github.com/zaitrarrio/moshi-rs</a> ·
+    Kernel source: <code>crates/moshi-backend-wgpu/src/shaders.rs</code> ·
+    No external dependencies; this page is self-contained.
+  </footer>
+</main>
+<script type="module" src="./test.js"></script>
 </body>
 </html>

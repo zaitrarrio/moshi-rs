@@ -49,7 +49,7 @@ Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 | `moshi-backend-cuda` | Same kernel set as CUDA C via cudarc (opt-in `cuda` feature, dynamic-loading; compile-checked, not yet hardware-tested) |
 | `moshi-wasm` | wasm-bindgen browser API over the tiny engine, honest status JSON |
 | `moshi-cli` | Desktop CLI: `info`, `benchmark`, `file in.wav out.wav`, `inspect`/`verify-manifest <file.gguf>`, `bench-gpu` (feature `wgpu`) |
-| `web/` | Demo shell: worker + AudioWorklet topology, Cache-API weight-shard loader, status/frame-ms UI |
+| `web/` | Web test page (WebGPU/WASM/mic diagnostics, deployed) + demo shell: worker + AudioWorklet topology, Cache-API weight-shard loader |
 
 ## Backends
 
@@ -78,8 +78,9 @@ cargo check -p moshi-backend-wgpu --features wgpu
 cargo check -p moshi-backend-cuda --features cuda   # no toolkit needed to build
 ```
 
-Web demo: see [web/README.md](web/README.md). It runs the tiny synthetic
-engine (or a labelled silence fallback) — real weights are not loaded.
+Web test page: **https://moshi-rs-test.maximalize.workers.dev** — WebGPU
+Q8_0 kernel benchmark, WASM tiny-engine steps, mic frame timing, copyable
+report. See [web/README.md](web/README.md). Real weights are not loaded.
 
 ## What works / what's stubbed
 

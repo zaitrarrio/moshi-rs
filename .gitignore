@@ -5,3 +5,5 @@ web/pkg/
 weights/
 *.gguf
 *.safetensors
+web/dist/
+web/.wrangler/
