@@ -1,0 +1,867 @@
+//! Hand-written WGSL compute kernels for Moshi decode (batch = 1).
+//!
+//! Design notes / attribution:
+//! - The fused-dequant matvec shape (quantized weights stay packed in a
+//!   storage buffer, dequantized in-register inside the matvec, one
+//!   workgroup per output row, activations f32, no shader-f16 requirement)
+//!   follows the pattern proven by sts-web (idle-intelligence/sts-web, MIT),
+//!   whose Q4_K WGSL matvec + subgroup variant + single-command-buffer
+//!   depth engine are evaluated in `moshi-spike/STS-WEB-EVAL.md`. The WGSL
+//!   here is written fresh for moshi-rs against the moshi-core quant
+//!   contract; no sts-web source is copied.
+//! - The one-shader-per-fused-op, flat-buffer, params-in-uniform layout and
+//!   the RMSNorm workgroup reduction are adapted from the user's
+//!   chatterbox-rs `shaders.rs` (same author). Unlike chatterbox's generic
+//!   matmul/elementwise set, every kernel here is dispatch-shaped for
+//!   single-token Moshi decode: matvec (not matmul), single-query
+//!   attention over a KV ring, multi-stream embedding sum.
+//! - No Burn/Candle/CubeCL anywhere: raw wgpu + these strings.
+//!
+//! Quant contract (shared with moshi-core, ggml layouts):
+//! - Q8_0: block = 32 weights, `f16 scale + 32 x i8` = 34 bytes/block.
+//! - Q4_K: superblock = 256 weights,
+//!   `d f16, dmin f16, scales[12] u8, qs[128] u8` = 144 bytes/superblock.
+//!   Sub-block `j` (0..8, 32 weights each) has 6-bit scale/min packed in
+//!   `scales` exactly as ggml's `get_scale_min_k4`; weight `e` of the
+//!   superblock lives in `qs[(e/64)*32 + (e%32)]`, low nibble for
+//!   `e%64 < 32`, high nibble otherwise, and dequantizes to
+//!   `d*scale_j*nibble - dmin*min_j`.
+//!
+//! Packed weight buffers are bound as `array<u32>` (WebGPU storage buffers
+//! have no u8 type); kernels extract bytes by shifting. Activations and
+//! outputs are f32. Every shader is validated headlessly with naga in the
+//! unit tests at the bottom of this module — that proves parse + type /
+//! uniformity validity, NOT correctness on hardware (this VM has no GPU).
+
+/// One kernel's source + entry point, for pipeline creation and tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KernelShader {
+    /// Stable kernel name (also the pipeline label).
+    pub name: &'static str,
+    /// WGSL entry-point function name.
+    pub entry_point: &'static str,
+    /// Full WGSL source.
+    pub source: &'static str,
+    /// True if the shader needs the wgpu `SUBGROUP` feature
+    /// (`enable subgroups;`). Only select it when the adapter exposes it.
+    pub requires_subgroups: bool,
+}
+
+/// Q8_0 block: weights per block.
+pub const Q8_0_BLOCK_WEIGHTS: u32 = 32;
+/// Q8_0 block: packed bytes (2-byte f16 scale + 32 i8).
+pub const Q8_0_BLOCK_BYTES: u32 = 34;
+/// Q4_K superblock: weights per superblock.
+pub const Q4_K_SUPERBLOCK_WEIGHTS: u32 = 256;
+/// Q4_K superblock: packed bytes (2 + 2 + 12 + 128).
+pub const Q4_K_SUPERBLOCK_BYTES: u32 = 144;
+/// Q4_K sub-blocks per superblock (32 weights each).
+pub const Q4_K_SUBBLOCKS: u32 = 8;
+
+/// Packed bytes for one Q8_0 weight row of `in_dim` weights.
+/// `in_dim` must be a multiple of 32.
+pub const fn q8_0_row_bytes(in_dim: u32) -> u32 {
+    (in_dim / Q8_0_BLOCK_WEIGHTS) * Q8_0_BLOCK_BYTES
+}
+
+/// Packed bytes for one Q4_K weight row of `in_dim` weights.
+/// `in_dim` must be a multiple of 256.
+pub const fn q4_k_row_bytes(in_dim: u32) -> u32 {
+    (in_dim / Q4_K_SUPERBLOCK_WEIGHTS) * Q4_K_SUPERBLOCK_BYTES
+}
+
+// ---------------------------------------------------------------------------
+// 1. Fused Q4_K dequant + matvec (decode, batch = 1)
+// ---------------------------------------------------------------------------
+
+/// `y[row] = sum_k dequant(W[row, k]) * x[k]`, W packed Q4_K.
+///
+/// Bind group 0:
+/// - binding 0: `weights: array<u32>` — packed Q4_K bytes, row-major,
+///   `out_dim` rows of `row_bytes` bytes each (see [`q4_k_row_bytes`]).
+/// - binding 1: `x: array<f32>` — input vector, `in_dim` elements.
+/// - binding 2: `y: array<f32>` (read_write) — output, `out_dim` elements.
+/// - binding 3: `params: { out_dim, in_dim, row_bytes, _pad }` uniform.
+///
+/// Dispatch: one workgroup (128 threads) per output row —
+/// `geometry::matvec_workgroups(out_dim)`. Each thread owns whole 32-weight
+/// sub-blocks (`in_dim/32` of them; 128 for temporal d=4096, 512 for
+/// ff=16384, 32 for depth d=1024) striding by 128, then a shared-memory
+/// tree reduction. `in_dim` must be a multiple of 256.
+pub const DEQUANT_MATVEC_Q4_K_WGSL: &str = r#"
+struct Params { out_dim: u32, in_dim: u32, row_bytes: u32, _pad: u32 };
+
+@group(0) @binding(0) var<storage, read> weights: array<u32>;
+@group(0) @binding(1) var<storage, read> x: array<f32>;
+@group(0) @binding(2) var<storage, read_write> y: array<f32>;
+@group(0) @binding(3) var<uniform> p: Params;
+
+var<workgroup> partial: array<f32, 128>;
+
+fn load_byte(byte_offset: u32) -> u32 {
+    let word = weights[byte_offset / 4u];
+    return (word >> ((byte_offset % 4u) * 8u)) & 0xffu;
+}
+
+// Manual f16 decode: unpack2x16float would require the shader-f16
+// capability in naga/wgpu, which we deliberately do not require.
+fn load_f16(byte_offset: u32) -> f32 {
+    let bits = load_byte(byte_offset) | (load_byte(byte_offset + 1u) << 8u);
+    let sign = select(1.0, -1.0, (bits >> 15u) != 0u);
+    let exp = (bits >> 10u) & 0x1fu;
+    let mant = bits & 0x3ffu;
+    if (exp == 0u) {
+        return sign * f32(mant) * 5.9604645e-8; // subnormal: mant * 2^-24
+    }
+    if (exp == 31u) {
+        return sign * 1.0e30; // inf/nan clamp; quant scales are never inf
+    }
+    return sign * ldexp(1.0 + f32(mant) / 1024.0, i32(exp) - 15);
+}
+
+// ggml get_scale_min_k4: 6-bit scale/min for sub-block j (0..8).
+fn scale_min(sb: u32, j: u32) -> vec2<u32> {
+    let s = sb + 4u; // scales[12] starts after d + dmin
+    if (j < 4u) {
+        return vec2<u32>(load_byte(s + j) & 63u, load_byte(s + j + 4u) & 63u);
+    }
+    let sc = (load_byte(s + j + 4u) & 0xfu) | ((load_byte(s + j - 4u) >> 6u) << 4u);
+    let mn = (load_byte(s + j + 4u) >> 4u) | ((load_byte(s + j) >> 6u) << 4u);
+    return vec2<u32>(sc, mn);
+}
+
+@compute @workgroup_size(128)
+fn dequant_matvec_q4_k(@builtin(workgroup_id) wg: vec3<u32>,
+                       @builtin(local_invocation_id) li: vec3<u32>) {
+    let row = wg.x;
+    if (row >= p.out_dim) { return; }
+    let row_base = row * p.row_bytes;
+    let subblocks = p.in_dim / 32u;
+    var acc: f32 = 0.0;
+    for (var s = li.x; s < subblocks; s = s + 128u) {
+        let sb = row_base + (s / 8u) * 144u;   // superblock byte offset
+        let j = s % 8u;                        // sub-block within superblock
+        let d = load_f16(sb);
+        let dmin = load_f16(sb + 2u);
+        let sm = scale_min(sb, j);
+        let d1 = d * f32(sm.x);
+        let m1 = dmin * f32(sm.y);
+        // qs layout: byte (j/2)*32 + l, low nibble if j even, high if odd.
+        let qs_base = sb + 16u + (j / 2u) * 32u;
+        let x_base = s * 32u;
+        for (var l = 0u; l < 32u; l = l + 1u) {
+            let byte = load_byte(qs_base + l);
+            var nib = byte & 0xfu;
+            if ((j & 1u) == 1u) { nib = byte >> 4u; }
+            acc = acc + (d1 * f32(nib) - m1) * x[x_base + l];
+        }
+    }
+    partial[li.x] = acc;
+    workgroupBarrier();
+    for (var stride = 64u; stride > 0u; stride = stride >> 1u) {
+        if (li.x < stride) { partial[li.x] = partial[li.x] + partial[li.x + stride]; }
+        workgroupBarrier();
+    }
+    if (li.x == 0u) { y[row] = partial[0]; }
+}
+"#;
+
+/// Subgroup variant of [`DEQUANT_MATVEC_Q4_K_WGSL`]: same bindings, params
+/// and dispatch, but the per-row reduction uses `subgroupAdd` first (the
+/// sts-web lesson: subgroup matvec where the adapter exposes it), leaving
+/// only `128 / subgroup_size` partials for the shared-memory finish.
+///
+/// GUARDED: subgroup ops — only create this pipeline when
+/// the adapter reports wgpu `Features::SUBGROUP` (request it in
+/// `required_features`); otherwise use the base kernel. Naga-validated in
+/// tests with `Capabilities::SUBGROUP`; not hardware-tested in this VM.
+pub const DEQUANT_MATVEC_Q4_K_SUBGROUP_WGSL: &str = r#"
+// NOTE: no `enable subgroups;` line — naga 30's WGSL frontend does not
+// implement that directive yet (wgpu#5555), and wgpu-native accepts
+// subgroup ops without it. Browser WebGPU requires the directive; the
+// device layer prepends it on wasm32 (see device::make_pipeline).
+
+struct Params { out_dim: u32, in_dim: u32, row_bytes: u32, _pad: u32 };
+
+@group(0) @binding(0) var<storage, read> weights: array<u32>;
+@group(0) @binding(1) var<storage, read> x: array<f32>;
+@group(0) @binding(2) var<storage, read_write> y: array<f32>;
+@group(0) @binding(3) var<uniform> p: Params;
+
+var<workgroup> partial: array<f32, 128>;
+
+fn load_byte(byte_offset: u32) -> u32 {
+    let word = weights[byte_offset / 4u];
+    return (word >> ((byte_offset % 4u) * 8u)) & 0xffu;
+}
+
+// Manual f16 decode: unpack2x16float would require the shader-f16
+// capability in naga/wgpu, which we deliberately do not require.
+fn load_f16(byte_offset: u32) -> f32 {
+    let bits = load_byte(byte_offset) | (load_byte(byte_offset + 1u) << 8u);
+    let sign = select(1.0, -1.0, (bits >> 15u) != 0u);
+    let exp = (bits >> 10u) & 0x1fu;
+    let mant = bits & 0x3ffu;
+    if (exp == 0u) {
+        return sign * f32(mant) * 5.9604645e-8; // subnormal: mant * 2^-24
+    }
+    if (exp == 31u) {
+        return sign * 1.0e30; // inf/nan clamp; quant scales are never inf
+    }
+    return sign * ldexp(1.0 + f32(mant) / 1024.0, i32(exp) - 15);
+}
+
+fn scale_min(sb: u32, j: u32) -> vec2<u32> {
+    let s = sb + 4u;
+    if (j < 4u) {
+        return vec2<u32>(load_byte(s + j) & 63u, load_byte(s + j + 4u) & 63u);
+    }
+    let sc = (load_byte(s + j + 4u) & 0xfu) | ((load_byte(s + j - 4u) >> 6u) << 4u);
+    let mn = (load_byte(s + j + 4u) >> 4u) | ((load_byte(s + j) >> 6u) << 4u);
+    return vec2<u32>(sc, mn);
+}
+
+@compute @workgroup_size(128)
+fn dequant_matvec_q4_k_subgroup(@builtin(workgroup_id) wg: vec3<u32>,
+                                @builtin(local_invocation_id) li: vec3<u32>,
+                                @builtin(subgroup_invocation_id) sgi: u32,
+                                @builtin(subgroup_size) sgs: u32) {
+    let row = wg.x;
+    if (row >= p.out_dim) { return; }
+    let row_base = row * p.row_bytes;
+    let subblocks = p.in_dim / 32u;
+    var acc: f32 = 0.0;
+    for (var s = li.x; s < subblocks; s = s + 128u) {
+        let sb = row_base + (s / 8u) * 144u;
+        let j = s % 8u;
+        let d = load_f16(sb);
+        let dmin = load_f16(sb + 2u);
+        let sm = scale_min(sb, j);
+        let d1 = d * f32(sm.x);
+        let m1 = dmin * f32(sm.y);
+        let qs_base = sb + 16u + (j / 2u) * 32u;
+        let x_base = s * 32u;
+        for (var l = 0u; l < 32u; l = l + 1u) {
+            let byte = load_byte(qs_base + l);
+            var nib = byte & 0xfu;
+            if ((j & 1u) == 1u) { nib = byte >> 4u; }
+            acc = acc + (d1 * f32(nib) - m1) * x[x_base + l];
+        }
+    }
+    let sg_sum = subgroupAdd(acc);
+    if (sgi == 0u) { partial[li.x / sgs] = sg_sum; }
+    workgroupBarrier();
+    if (li.x == 0u) {
+        var total: f32 = 0.0;
+        for (var i = 0u; i < 128u / sgs; i = i + 1u) {
+            total = total + partial[i];
+        }
+        y[row] = total;
+    }
+}
+"#;
+
+// ---------------------------------------------------------------------------
+// 2. Fused Q8_0 dequant + matvec (decode, batch = 1)
+// ---------------------------------------------------------------------------
+
+/// `y[row] = sum_k dequant(W[row, k]) * x[k]`, W packed Q8_0.
+///
+/// Bind group 0: same layout as [`DEQUANT_MATVEC_Q4_K_WGSL`]
+/// (0 = packed weights `array<u32>`, 1 = `x`, 2 = `y`,
+/// 3 = `{ out_dim, in_dim, row_bytes, _pad }` uniform; `row_bytes` from
+/// [`q8_0_row_bytes`]).
+///
+/// Dispatch: one workgroup (128 threads) per output row. Each thread owns
+/// whole 32-weight blocks striding by 128 (128 blocks for d=4096 — one per
+/// thread; 512 for ff=16384; 32 for depth d=1024), then a shared-memory
+/// tree reduction. `in_dim` must be a multiple of 32.
+pub const DEQUANT_MATVEC_Q8_0_WGSL: &str = r#"
+struct Params { out_dim: u32, in_dim: u32, row_bytes: u32, _pad: u32 };
+
+@group(0) @binding(0) var<storage, read> weights: array<u32>;
+@group(0) @binding(1) var<storage, read> x: array<f32>;
+@group(0) @binding(2) var<storage, read_write> y: array<f32>;
+@group(0) @binding(3) var<uniform> p: Params;
+
+var<workgroup> partial: array<f32, 128>;
+
+fn load_byte(byte_offset: u32) -> u32 {
+    let word = weights[byte_offset / 4u];
+    return (word >> ((byte_offset % 4u) * 8u)) & 0xffu;
+}
+
+// Manual f16 decode: unpack2x16float would require the shader-f16
+// capability in naga/wgpu, which we deliberately do not require.
+fn load_f16(byte_offset: u32) -> f32 {
+    let bits = load_byte(byte_offset) | (load_byte(byte_offset + 1u) << 8u);
+    let sign = select(1.0, -1.0, (bits >> 15u) != 0u);
+    let exp = (bits >> 10u) & 0x1fu;
+    let mant = bits & 0x3ffu;
+    if (exp == 0u) {
+        return sign * f32(mant) * 5.9604645e-8; // subnormal: mant * 2^-24
+    }
+    if (exp == 31u) {
+        return sign * 1.0e30; // inf/nan clamp; quant scales are never inf
+    }
+    return sign * ldexp(1.0 + f32(mant) / 1024.0, i32(exp) - 15);
+}
+
+@compute @workgroup_size(128)
+fn dequant_matvec_q8_0(@builtin(workgroup_id) wg: vec3<u32>,
+                       @builtin(local_invocation_id) li: vec3<u32>) {
+    let row = wg.x;
+    if (row >= p.out_dim) { return; }
+    let row_base = row * p.row_bytes;
+    let blocks = p.in_dim / 32u;
+    var acc: f32 = 0.0;
+    for (var b = li.x; b < blocks; b = b + 128u) {
+        let blk = row_base + b * 34u;
+        let scale = load_f16(blk);
+        let qs_base = blk + 2u;
+        let x_base = b * 32u;
+        for (var l = 0u; l < 32u; l = l + 1u) {
+            var q = i32(load_byte(qs_base + l));
+            if (q >= 128) { q = q - 256; }
+            acc = acc + scale * f32(q) * x[x_base + l];
+        }
+    }
+    partial[li.x] = acc;
+    workgroupBarrier();
+    for (var stride = 64u; stride > 0u; stride = stride >> 1u) {
+        if (li.x < stride) { partial[li.x] = partial[li.x] + partial[li.x + stride]; }
+        workgroupBarrier();
+    }
+    if (li.x == 0u) { y[row] = partial[0]; }
+}
+"#;
+
+// ---------------------------------------------------------------------------
+// 3. RMSNorm
+// ---------------------------------------------------------------------------
+
+/// `y[r, i] = x[r, i] / sqrt(mean(x[r]^2) + eps) * gamma[i]`.
+///
+/// Bind group 0:
+/// - binding 0: `x: array<f32>` — `rows * dim`.
+/// - binding 1: `gamma: array<f32>` — `dim`.
+/// - binding 2: `y: array<f32>` (read_write) — `rows * dim` (may alias
+///   `x`'s buffer only via a separate binding of the same buffer; WebGPU
+///   forbids read+read_write aliasing in one dispatch, so use distinct
+///   buffers or an in-place variant later).
+/// - binding 3: `params: { rows, dim, eps, _pad }` uniform.
+///
+/// Dispatch: one workgroup (256 threads) per row —
+/// `geometry::rms_norm_workgroups(rows)`. Decode uses rows = 1, dim = 4096
+/// (temporal) or 1024 (depth). Adapted from chatterbox-rs `RMSNORM_WGSL`.
+pub const RMS_NORM_WGSL: &str = r#"
+struct Params { rows: u32, dim: u32, eps: f32, _pad: u32 };
+
+@group(0) @binding(0) var<storage, read> x: array<f32>;
+@group(0) @binding(1) var<storage, read> gamma: array<f32>;
+@group(0) @binding(2) var<storage, read_write> y: array<f32>;
+@group(0) @binding(3) var<uniform> p: Params;
+
+var<workgroup> partial: array<f32, 256>;
+
+@compute @workgroup_size(256)
+fn rms_norm(@builtin(workgroup_id) wg: vec3<u32>,
+            @builtin(local_invocation_id) li: vec3<u32>) {
+    let row = wg.x;
+    if (row >= p.rows) { return; }
+    var sum: f32 = 0.0;
+    for (var i = li.x; i < p.dim; i = i + 256u) {
+        let v = x[row * p.dim + i];
+        sum = sum + v * v;
+    }
+    partial[li.x] = sum;
+    workgroupBarrier();
+    for (var s = 128u; s > 0u; s = s >> 1u) {
+        if (li.x < s) { partial[li.x] = partial[li.x] + partial[li.x + s]; }
+        workgroupBarrier();
+    }
+    let inv = inverseSqrt(partial[0] / f32(p.dim) + p.eps);
+    for (var i = li.x; i < p.dim; i = i + 256u) {
+        y[row * p.dim + i] = x[row * p.dim + i] * inv * gamma[i];
+    }
+}
+"#;
+
+// ---------------------------------------------------------------------------
+// 4. RoPE (in-place Q/K rotation)
+// ---------------------------------------------------------------------------
+
+/// In-place rotary embedding over `[num_heads, head_dim]`, interleaved
+/// pairs `(2i, 2i+1)` rotated by `position * theta^(-2i/head_dim)`
+/// (the original LLaMA / Kyutai convention; if a checkpoint was trained
+/// with half-split / NeoX pairing, this kernel must not be used as-is).
+///
+/// Bind group 0:
+/// - binding 0: `x: array<f32>` (read_write) — `num_heads * head_dim`,
+///   rotated in place. Dispatch once for Q and once for K (or once over a
+///   concatenated Q+K buffer with `num_heads` = q_heads + kv_heads).
+/// - binding 1: `params: { num_heads, head_dim, position, theta }`
+///   uniform (`position` = absolute sequence position of this token;
+///   for the depth transformer it is the codebook step index).
+///
+/// Dispatch: `geometry::rope_workgroups(num_heads, head_dim)` —
+/// one thread per pair, 256 threads/workgroup. `head_dim` must be even.
+pub const ROPE_APPLY_WGSL: &str = r#"
+struct Params { num_heads: u32, head_dim: u32, position: u32, theta: f32 };
+
+@group(0) @binding(0) var<storage, read_write> x: array<f32>;
+@group(0) @binding(1) var<uniform> p: Params;
+
+@compute @workgroup_size(256)
+fn rope_apply(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let pairs_per_head = p.head_dim / 2u;
+    let total = p.num_heads * pairs_per_head;
+    if (gid.x >= total) { return; }
+    let head = gid.x / pairs_per_head;
+    let i = gid.x % pairs_per_head;
+    let freq = pow(p.theta, -2.0 * f32(i) / f32(p.head_dim));
+    let angle = f32(p.position) * freq;
+    let c = cos(angle);
+    let s = sin(angle);
+    let base = head * p.head_dim + 2u * i;
+    let x0 = x[base];
+    let x1 = x[base + 1u];
+    x[base] = x0 * c - x1 * s;
+    x[base + 1u] = x0 * s + x1 * c;
+}
+"#;
+
+// ---------------------------------------------------------------------------
+// 5. Single-query decode attention over a KV ring buffer
+// ---------------------------------------------------------------------------
+
+/// One query token attending over the KV ring (online softmax).
+///
+/// Bind group 0:
+/// - binding 0: `q: array<f32>` — `[num_heads, head_dim]`.
+/// - binding 1: `k_cache: array<f32>` — `[num_heads, capacity, head_dim]`
+///   ring; logical position `t` (0 = oldest valid) is stored at ring slot
+///   `(start_pos + t) % capacity`.
+/// - binding 2: `v_cache: array<f32>` — same layout as `k_cache`.
+/// - binding 3: `out: array<f32>` (read_write) — `[num_heads, head_dim]`.
+/// - binding 4: `params: { num_heads, head_dim, capacity, seq_len,
+///   start_pos, scale, _pad0, _pad1 }` uniform. `seq_len` = number of
+///   valid positions (<= capacity; Moshi temporal context up to 3000),
+///   `scale` typically `1/sqrt(head_dim)`.
+///
+/// Dispatch: one workgroup (128 threads) per head —
+/// `geometry::decode_attention_workgroups(num_heads)`. Each thread owns
+/// `ceil(head_dim/128)` output elements (accumulator array caps
+/// `head_dim` at 1024). Scores are reduced through shared memory per
+/// position: correct and simple, but barrier-heavy at seq_len = 3000;
+/// split-K / subgroup score reduction is the v0.2 optimization.
+/// `seq_len = 0` writes zeros.
+pub const DECODE_ATTENTION_WGSL: &str = r#"
+struct Params {
+    num_heads: u32, head_dim: u32, capacity: u32, seq_len: u32,
+    start_pos: u32, scale: f32, _pad0: u32, _pad1: u32,
+};
+
+@group(0) @binding(0) var<storage, read> q: array<f32>;
+@group(0) @binding(1) var<storage, read> k_cache: array<f32>;
+@group(0) @binding(2) var<storage, read> v_cache: array<f32>;
+@group(0) @binding(3) var<storage, read_write> out: array<f32>;
+@group(0) @binding(4) var<uniform> p: Params;
+
+var<workgroup> partial: array<f32, 128>;
+
+@compute @workgroup_size(128)
+fn decode_attention(@builtin(workgroup_id) wg: vec3<u32>,
+                    @builtin(local_invocation_id) li: vec3<u32>) {
+    let head = wg.x;
+    if (head >= p.num_heads) { return; }
+    let q_base = head * p.head_dim;
+    if (p.seq_len == 0u) {
+        for (var d = li.x; d < p.head_dim; d = d + 128u) {
+            out[q_base + d] = 0.0;
+        }
+        return;
+    }
+    // Per-thread output accumulator: element li.x + 128*chunk.
+    var acc: array<f32, 8>;
+    for (var c = 0u; c < 8u; c = c + 1u) { acc[c] = 0.0; }
+    var m: f32 = -1.0e30;  // running max score
+    var l: f32 = 0.0;      // running softmax denominator
+    let kv_head_base = head * p.capacity * p.head_dim;
+    for (var t = 0u; t < p.seq_len; t = t + 1u) {
+        let slot = (p.start_pos + t) % p.capacity;
+        let kv_base = kv_head_base + slot * p.head_dim;
+        var dot: f32 = 0.0;
+        for (var d = li.x; d < p.head_dim; d = d + 128u) {
+            dot = dot + q[q_base + d] * k_cache[kv_base + d];
+        }
+        partial[li.x] = dot * p.scale;
+        workgroupBarrier();
+        for (var s = 64u; s > 0u; s = s >> 1u) {
+            if (li.x < s) { partial[li.x] = partial[li.x] + partial[li.x + s]; }
+            workgroupBarrier();
+        }
+        let score = partial[0];
+        let m_new = max(m, score);
+        let alpha = exp(m - m_new);
+        let prob = exp(score - m_new);
+        l = l * alpha + prob;
+        m = m_new;
+        var chunk = 0u;
+        for (var d = li.x; d < p.head_dim; d = d + 128u) {
+            acc[chunk] = acc[chunk] * alpha + prob * v_cache[kv_base + d];
+            chunk = chunk + 1u;
+        }
+        workgroupBarrier(); // partial[] reuse next iteration
+    }
+    let inv_l = 1.0 / l;
+    var chunk = 0u;
+    for (var d = li.x; d < p.head_dim; d = d + 128u) {
+        out[q_base + d] = acc[chunk] * inv_l;
+        chunk = chunk + 1u;
+    }
+}
+"#;
+
+// ---------------------------------------------------------------------------
+// 6. SiLU-gated FFN multiply (SwiGLU)
+// ---------------------------------------------------------------------------
+
+/// `out[i] = silu(gate[i]) * up[i]` where `silu(v) = v / (1 + exp(-v))`.
+///
+/// Bind group 0:
+/// - binding 0: `gate: array<f32>` — `n` (ff_dim; 16384 temporal).
+/// - binding 1: `up: array<f32>` — `n`.
+/// - binding 2: `out: array<f32>` (read_write) — `n`.
+/// - binding 3: `params: { n, _pad0, _pad1, _pad2 }` uniform.
+///
+/// Dispatch: `geometry::elementwise_workgroups(n)` (256 threads/workgroup).
+/// If gate/up come from one fused matvec output of `2*ff_dim`, bind the
+/// same buffer twice with offsets — wgpu bind groups support buffer
+/// offsets, so no copy is needed.
+pub const SILU_MUL_WGSL: &str = r#"
+struct Params { n: u32, _pad0: u32, _pad1: u32, _pad2: u32 };
+
+@group(0) @binding(0) var<storage, read> gate: array<f32>;
+@group(0) @binding(1) var<storage, read> up: array<f32>;
+@group(0) @binding(2) var<storage, read_write> out: array<f32>;
+@group(0) @binding(3) var<uniform> p: Params;
+
+@compute @workgroup_size(256)
+fn silu_mul(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= p.n) { return; }
+    let g = gate[gid.x];
+    out[gid.x] = (g / (1.0 + exp(-g))) * up[gid.x];
+}
+"#;
+
+// ---------------------------------------------------------------------------
+// 7. Multi-stream embedding sum (the Moshi-specific kernel)
+// ---------------------------------------------------------------------------
+
+/// Sum of per-stream embedding rows -> temporal-transformer input.
+/// Moshi's temporal input at each 80 ms frame is the sum of 17 stream
+/// embeddings: 1 text + 8 user-audio codebooks + 8 own-audio codebooks
+/// (delay pattern applied by the caller when choosing tokens). The depth
+/// transformer reuses the same kernel with 2 streams (projected temporal
+/// state + previous codebook token).
+///
+/// Two entry points, because the two call sites differ:
+///
+/// `embed_sum` (gathered rows — temporal path, host knows the tokens):
+/// - binding 0: `rows: array<f32>` — `[num_streams, dim]` pre-gathered
+///   embedding rows (zero row for a padded/delayed stream).
+/// - binding 1: `out: array<f32>` (read_write) — `dim`.
+/// - binding 2: `params: { dim, num_streams, _pad0, _pad1 }` uniform.
+///
+/// Gather stays outside this kernel so embedding tables can be quantized
+/// or split across buffers (the f32 text table alone is ~0.5 GB, far over
+/// default WebGPU binding limits).
+///
+/// `embed_sum_gather` (table gather — depth path, token produced on GPU
+/// by the previous step's argmax, so the host cannot gather):
+/// - binding 3: `tables: array<f32>` — concatenated embedding tables.
+/// - binding 4: `tokens: array<u32>` — `num_streams` token ids.
+/// - binding 5: `stream_offsets: array<u32>` — `num_streams` element
+///   offsets of each stream's table inside `tables`.
+/// - bindings 1/2 as above. Token ids must be in-vocab for their table
+///   (pad token = a real row, typically zeros).
+///
+/// Dispatch (both): `geometry::elementwise_workgroups(dim)`.
+pub const EMBED_SUM_WGSL: &str = r#"
+struct Params { dim: u32, num_streams: u32, _pad0: u32, _pad1: u32 };
+
+@group(0) @binding(0) var<storage, read> rows: array<f32>;
+@group(0) @binding(1) var<storage, read_write> out: array<f32>;
+@group(0) @binding(2) var<uniform> p: Params;
+@group(0) @binding(3) var<storage, read> tables: array<f32>;
+@group(0) @binding(4) var<storage, read> tokens: array<u32>;
+@group(0) @binding(5) var<storage, read> stream_offsets: array<u32>;
+
+@compute @workgroup_size(256)
+fn embed_sum(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= p.dim) { return; }
+    var acc: f32 = 0.0;
+    for (var s = 0u; s < p.num_streams; s = s + 1u) {
+        acc = acc + rows[s * p.dim + gid.x];
+    }
+    out[gid.x] = acc;
+}
+
+@compute @workgroup_size(256)
+fn embed_sum_gather(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= p.dim) { return; }
+    var acc: f32 = 0.0;
+    for (var s = 0u; s < p.num_streams; s = s + 1u) {
+        let row = stream_offsets[s] + tokens[s] * p.dim;
+        acc = acc + tables[row + gid.x];
+    }
+    out[gid.x] = acc;
+}
+"#;
+
+// ---------------------------------------------------------------------------
+// Extras beyond the required seven, needed for an honest depth plan:
+// residual add and greedy argmax (GPU-side sampling keeps all 8 depth
+// steps inside one command buffer — no readback between steps).
+// ---------------------------------------------------------------------------
+
+/// `out[i] = a[i] + b[i]` (residual stream add).
+/// Bindings: 0 = a, 1 = b, 2 = out (read_write), 3 = `{ n, .. }` uniform.
+/// Dispatch: `geometry::elementwise_workgroups(n)`.
+pub const RESIDUAL_ADD_WGSL: &str = r#"
+struct Params { n: u32, _pad0: u32, _pad1: u32, _pad2: u32 };
+
+@group(0) @binding(0) var<storage, read> a: array<f32>;
+@group(0) @binding(1) var<storage, read> b: array<f32>;
+@group(0) @binding(2) var<storage, read_write> out: array<f32>;
+@group(0) @binding(3) var<uniform> p: Params;
+
+@compute @workgroup_size(256)
+fn residual_add(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= p.n) { return; }
+    out[gid.x] = a[gid.x] + b[gid.x];
+}
+"#;
+
+/// Greedy argmax over `logits[0..n]` -> `out_token[0]` (u32).
+/// Ties resolve to the lowest index. Temperature/top-k sampling is a
+/// later kernel; greedy is what the one-submit depth plan needs in v0.1.
+///
+/// Bind group 0:
+/// - binding 0: `logits: array<f32>` — `n` (codebook vocab, 2048).
+/// - binding 1: `out_token: array<u32>` (read_write) — 1 element
+///   (bind with offset to write step k's slot of a token buffer).
+/// - binding 2: `params: { n, _pad0, _pad1, _pad2 }` uniform.
+///
+/// Dispatch: exactly 1 workgroup (256 threads).
+pub const ARGMAX_WGSL: &str = r#"
+struct Params { n: u32, _pad0: u32, _pad1: u32, _pad2: u32 };
+
+@group(0) @binding(0) var<storage, read> logits: array<f32>;
+@group(0) @binding(1) var<storage, read_write> out_token: array<u32>;
+@group(0) @binding(2) var<uniform> p: Params;
+
+var<workgroup> best_val: array<f32, 256>;
+var<workgroup> best_idx: array<u32, 256>;
+
+@compute @workgroup_size(256)
+fn argmax(@builtin(local_invocation_id) li: vec3<u32>) {
+    var val: f32 = -1.0e30;
+    var idx: u32 = 0u;
+    for (var i = li.x; i < p.n; i = i + 256u) {
+        if (logits[i] > val) {
+            val = logits[i];
+            idx = i;
+        }
+    }
+    best_val[li.x] = val;
+    best_idx[li.x] = idx;
+    workgroupBarrier();
+    for (var s = 128u; s > 0u; s = s >> 1u) {
+        if (li.x < s && best_val[li.x + s] > best_val[li.x]) {
+            best_val[li.x] = best_val[li.x + s];
+            best_idx[li.x] = best_idx[li.x + s];
+        }
+        workgroupBarrier();
+    }
+    if (li.x == 0u) { out_token[0] = best_idx[0]; }
+}
+"#;
+
+/// Every kernel in this module, for pipeline creation and naga tests.
+pub const ALL_KERNELS: &[KernelShader] = &[
+    KernelShader {
+        name: "dequant_matvec_q4_k",
+        entry_point: "dequant_matvec_q4_k",
+        source: DEQUANT_MATVEC_Q4_K_WGSL,
+        requires_subgroups: false,
+    },
+    KernelShader {
+        name: "dequant_matvec_q4_k_subgroup",
+        entry_point: "dequant_matvec_q4_k_subgroup",
+        source: DEQUANT_MATVEC_Q4_K_SUBGROUP_WGSL,
+        requires_subgroups: true,
+    },
+    KernelShader {
+        name: "dequant_matvec_q8_0",
+        entry_point: "dequant_matvec_q8_0",
+        source: DEQUANT_MATVEC_Q8_0_WGSL,
+        requires_subgroups: false,
+    },
+    KernelShader {
+        name: "rms_norm",
+        entry_point: "rms_norm",
+        source: RMS_NORM_WGSL,
+        requires_subgroups: false,
+    },
+    KernelShader {
+        name: "rope_apply",
+        entry_point: "rope_apply",
+        source: ROPE_APPLY_WGSL,
+        requires_subgroups: false,
+    },
+    KernelShader {
+        name: "decode_attention",
+        entry_point: "decode_attention",
+        source: DECODE_ATTENTION_WGSL,
+        requires_subgroups: false,
+    },
+    KernelShader {
+        name: "silu_mul",
+        entry_point: "silu_mul",
+        source: SILU_MUL_WGSL,
+        requires_subgroups: false,
+    },
+    KernelShader {
+        name: "embed_sum",
+        entry_point: "embed_sum",
+        source: EMBED_SUM_WGSL,
+        requires_subgroups: false,
+    },
+    KernelShader {
+        name: "embed_sum_gather",
+        entry_point: "embed_sum_gather",
+        source: EMBED_SUM_WGSL,
+        requires_subgroups: false,
+    },
+    KernelShader {
+        name: "residual_add",
+        entry_point: "residual_add",
+        source: RESIDUAL_ADD_WGSL,
+        requires_subgroups: false,
+    },
+    KernelShader {
+        name: "argmax",
+        entry_point: "argmax",
+        source: ARGMAX_WGSL,
+        requires_subgroups: false,
+    },
+];
+
+/// Parse + validate one WGSL source with naga (headless; no GPU needed).
+/// Subgroup shaders are validated with `Capabilities::SUBGROUP`, all
+/// others with no capabilities — proving they need no extensions.
+pub fn validate_wgsl(kernel: &KernelShader) -> Result<(), String> {
+    let module = naga::front::wgsl::parse_str(kernel.source)
+        .map_err(|e| format!("{}: naga parse error: {e}", kernel.name))?;
+    let caps = if kernel.requires_subgroups {
+        naga::valid::Capabilities::SUBGROUP
+    } else {
+        naga::valid::Capabilities::empty()
+    };
+    let mut validator = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), caps);
+    let info = validator
+        .validate(&module)
+        .map_err(|e| format!("{}: naga validation error: {e:?}", kernel.name))?;
+    // The declared entry point must exist in the module.
+    if !module
+        .entry_points
+        .iter()
+        .any(|ep| ep.name == kernel.entry_point)
+    {
+        return Err(format!(
+            "{}: entry point `{}` not found in module",
+            kernel.name, kernel.entry_point
+        ));
+    }
+    let _ = info;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_shaders_parse_and_validate_with_naga() {
+        // Dedupe by source (embed_sum / embed_sum_gather share a module);
+        // validate_wgsl still checks each entry point exists.
+        for kernel in ALL_KERNELS {
+            validate_wgsl(kernel).unwrap_or_else(|e| panic!("{e}"));
+        }
+    }
+
+    #[test]
+    fn base_shaders_need_no_capabilities() {
+        // Every non-subgroup kernel must validate with empty capabilities
+        // (plain WebGPU). The subgroup variant must NOT.
+        for kernel in ALL_KERNELS.iter().filter(|k| !k.requires_subgroups) {
+            let module = naga::front::wgsl::parse_str(kernel.source).unwrap();
+            let mut v = naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::empty(),
+            );
+            assert!(v.validate(&module).is_ok(), "{}", kernel.name);
+        }
+        let sg = ALL_KERNELS
+            .iter()
+            .find(|k| k.requires_subgroups)
+            .expect("subgroup variant present");
+        let module = naga::front::wgsl::parse_str(sg.source).unwrap();
+        let mut v = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::empty(),
+        );
+        assert!(
+            v.validate(&module).is_err(),
+            "subgroup shader must require the SUBGROUP capability"
+        );
+    }
+
+    #[test]
+    fn quant_block_byte_sizes_match_contract() {
+        assert_eq!(Q8_0_BLOCK_WEIGHTS, 32);
+        assert_eq!(Q8_0_BLOCK_BYTES, 34); // f16 scale + 32 i8
+        assert_eq!(Q4_K_SUPERBLOCK_WEIGHTS, 256);
+        assert_eq!(Q4_K_SUPERBLOCK_BYTES, 144); // d + dmin + scales[12] + qs[128]
+        assert_eq!(2 + 2 + 12 + 128, Q4_K_SUPERBLOCK_BYTES);
+        // Row sizes for Moshi shapes.
+        assert_eq!(q8_0_row_bytes(4096), 128 * 34);
+        assert_eq!(q8_0_row_bytes(1024), 32 * 34);
+        assert_eq!(q4_k_row_bytes(4096), 16 * 144);
+        assert_eq!(q4_k_row_bytes(16384), 64 * 144);
+        assert_eq!(q4_k_row_bytes(1024), 4 * 144);
+    }
+
+    #[test]
+    fn kernel_registry_is_complete_and_unique() {
+        let names: Vec<&str> = ALL_KERNELS.iter().map(|k| k.name).collect();
+        for required in [
+            "dequant_matvec_q4_k",
+            "dequant_matvec_q4_k_subgroup",
+            "dequant_matvec_q8_0",
+            "rms_norm",
+            "rope_apply",
+            "decode_attention",
+            "silu_mul",
+            "embed_sum",
+        ] {
+            assert!(names.contains(&required), "missing kernel {required}");
+        }
+        let mut sorted = names.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), names.len(), "duplicate kernel names");
+    }
+}

@@ -1,0 +1,12 @@
+[package]
+name = "moshi-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Desktop CLI for moshi-rs: info, benchmark, file in/out"
+repository.workspace = true
+
+[dependencies]
+moshi-core = { path = "../moshi-core" }
+moshi-audio = { path = "../moshi-audio" }
+serde_json.workspace = true

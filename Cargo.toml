@@ -1,0 +1,30 @@
+[workspace]
+members = [
+    "crates/moshi-core",
+    "crates/moshi-audio",
+    "crates/moshi-backend-wgpu",
+    "crates/moshi-backend-cuda",
+    "crates/moshi-wasm",
+    "crates/moshi-cli",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+authors = ["zaitrarrio"]
+repository = "https://github.com/zaitrarrio/moshi-rs"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+
+[profile.dev]
+opt-level = 1

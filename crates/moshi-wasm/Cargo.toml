@@ -1,0 +1,23 @@
+[package]
+name = "moshi-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Browser wasm-bindgen API over moshi-core"
+repository.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+moshi-core = { path = "../moshi-core" }
+moshi-audio = { path = "../moshi-audio" }
+serde_json.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2"
+js-sys = "0.3"
+web-sys = { version = "0.3", features = ["console"] }
+
+[package.metadata.wasm-pack.profile.release]
+wasm-opt = false

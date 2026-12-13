@@ -1,0 +1,152 @@
+//! Per-layer KV ring cache for streaming decode.
+//!
+//! Each layer owns a fixed `context`-slot ring of K and V vectors
+//! (`kv_dim` each, typically `num_heads * head_dim`). Pushing past the
+//! context overwrites the oldest slot — a sliding window, which is how
+//! Moshi's 3000-frame (4-minute) temporal context behaves in streaming.
+//! Positions are monotonic per layer and never reused, so RoPE phases
+//! and attention order stay correct after wrap.
+
+/// Ring KV cache for all layers of one transformer stack.
+#[derive(Debug, Clone)]
+pub struct KvRingCache {
+    num_layers: usize,
+    context: usize,
+    kv_dim: usize,
+    /// `[layer][slot * kv_dim ..]` flattened.
+    keys: Vec<Vec<f32>>,
+    values: Vec<Vec<f32>>,
+    /// Total pushes per layer (== next position to assign).
+    pushed: Vec<usize>,
+}
+
+impl KvRingCache {
+    pub fn new(num_layers: usize, context: usize, kv_dim: usize) -> Self {
+        assert!(context > 0 && kv_dim > 0);
+        Self {
+            num_layers,
+            context,
+            kv_dim,
+            keys: vec![vec![0.0; context * kv_dim]; num_layers],
+            values: vec![vec![0.0; context * kv_dim]; num_layers],
+            pushed: vec![0; num_layers],
+        }
+    }
+
+    pub fn num_layers(&self) -> usize {
+        self.num_layers
+    }
+
+    pub fn context(&self) -> usize {
+        self.context
+    }
+
+    pub fn kv_dim(&self) -> usize {
+        self.kv_dim
+    }
+
+    /// Number of live entries in `layer` (<= context).
+    pub fn len(&self, layer: usize) -> usize {
+        self.pushed[layer].min(self.context)
+    }
+
+    pub fn is_empty(&self, layer: usize) -> bool {
+        self.pushed[layer] == 0
+    }
+
+    /// Next position that will be assigned in `layer`.
+    pub fn next_position(&self, layer: usize) -> usize {
+        self.pushed[layer]
+    }
+
+    /// Push one position's K/V into `layer`; returns its position.
+    /// The caller applies RoPE to K (and Q) before pushing.
+    ///
+    /// # Panics
+    /// On layer out of range or wrong vector lengths.
+    pub fn push(&mut self, layer: usize, k: &[f32], v: &[f32]) -> usize {
+        assert_eq!(k.len(), self.kv_dim, "K length");
+        assert_eq!(v.len(), self.kv_dim, "V length");
+        let pos = self.pushed[layer];
+        let slot = pos % self.context;
+        let range = slot * self.kv_dim..(slot + 1) * self.kv_dim;
+        self.keys[layer][range.clone()].copy_from_slice(k);
+        self.values[layer][range].copy_from_slice(v);
+        self.pushed[layer] += 1;
+        pos
+    }
+
+    /// Live entries of `layer` in attention order (oldest to newest):
+    /// `(position, key, value)`. After wrap, positions are the most
+    /// recent `context` values, still ascending.
+    pub fn iter(&self, layer: usize) -> Vec<(usize, &[f32], &[f32])> {
+        let n = self.len(layer);
+        let start = self.pushed[layer] - n;
+        (0..n)
+            .map(|i| {
+                let pos = start + i;
+                let slot = pos % self.context;
+                let range = slot * self.kv_dim..(slot + 1) * self.kv_dim;
+                (
+                    pos,
+                    &self.keys[layer][range.clone()],
+                    &self.values[layer][range],
+                )
+            })
+            .collect()
+    }
+
+    pub fn clear(&mut self) {
+        for p in self.pushed.iter_mut() {
+            *p = 0;
+        }
+        // Slots are fully overwritten before being read again (len gates
+        // reads), so no need to zero the buffers.
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn push_and_iter_order() {
+        let mut kv = KvRingCache::new(2, 4, 2);
+        assert!(kv.is_empty(0));
+        assert_eq!(kv.push(0, &[1.0, 0.0], &[10.0, 0.0]), 0);
+        assert_eq!(kv.push(0, &[0.0, 1.0], &[0.0, 20.0]), 1);
+        let entries = kv.iter(0);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].0, 0);
+        assert_eq!(entries[0].1, &[1.0, 0.0]);
+        assert_eq!(entries[1].2, &[0.0, 20.0]);
+        // Layers are independent.
+        assert!(kv.is_empty(1));
+        assert_eq!(kv.next_position(0), 2);
+    }
+
+    #[test]
+    fn wrap_overwrites_oldest_keeps_order() {
+        let mut kv = KvRingCache::new(1, 3, 1);
+        for i in 0..7 {
+            assert_eq!(kv.push(0, &[i as f32], &[100.0 + i as f32]), i);
+        }
+        assert_eq!(kv.len(0), 3);
+        let entries = kv.iter(0);
+        let positions: Vec<usize> = entries.iter().map(|e| e.0).collect();
+        assert_eq!(positions, vec![4, 5, 6]);
+        assert_eq!(entries[0].1, &[4.0]);
+        assert_eq!(entries[2].2, &[106.0]);
+    }
+
+    #[test]
+    fn clear_resets_positions() {
+        let mut kv = KvRingCache::new(1, 2, 1);
+        kv.push(0, &[1.0], &[1.0]);
+        kv.push(0, &[2.0], &[2.0]);
+        kv.clear();
+        assert!(kv.is_empty(0));
+        assert_eq!(kv.push(0, &[9.0], &[9.0]), 0);
+        assert_eq!(kv.iter(0)[0].1, &[9.0]);
+    }
+}

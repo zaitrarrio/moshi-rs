@@ -1,0 +1,37 @@
+[package]
+name = "moshi-backend-wgpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "wgpu + hand-written WGSL kernels for moshi-rs (browser WebGPU + desktop)"
+repository.workspace = true
+
+[features]
+default = []
+# Real wgpu device/pipeline code. Shader sources + naga validation build without it.
+wgpu = ["dep:wgpu", "dep:pollster"]
+
+[dependencies]
+moshi-core = { path = "../moshi-core" }
+naga = { version = "30", features = ["wgsl-in"] }
+pollster = { version = "1", optional = true }
+thiserror.workspace = true
+
+# wgpu 30 with default-features = false needs explicit std + backend
+# features: native backends on desktop, WebGPU in the browser. Same
+# device.rs code compiles against both.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+wgpu = { version = "30", optional = true, default-features = false, features = [
+    "std",
+    "wgsl",
+    "vulkan",
+    "metal",
+    "dx12",
+] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wgpu = { version = "30", optional = true, default-features = false, features = [
+    "std",
+    "wgsl",
+    "webgpu",
+] }

@@ -1,0 +1,7 @@
+/target
+**/*.rs.bk
+.DS_Store
+web/pkg/
+weights/
+*.gguf
+*.safetensors

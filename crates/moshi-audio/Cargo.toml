@@ -1,0 +1,10 @@
+[package]
+name = "moshi-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "24kHz framing, ring buffers, resampling, Mimi codec interface for moshi-rs"
+repository.workspace = true
+
+[dependencies]
+thiserror.workspace = true

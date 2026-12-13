@@ -1,0 +1,23 @@
+[package]
+name = "moshi-backend-cuda"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "cudarc CUDA backend for moshi-rs desktop (opt-in, no Burn/Candle)"
+repository.workspace = true
+
+[features]
+default = []
+# Native CUDA via cudarc directly. dynamic-loading: no CUDA toolkit needed to
+# build; runtime needs libcuda + an NVIDIA GPU. Compile-checked only in CI/VM.
+cuda = ["dep:cudarc"]
+
+[dependencies]
+moshi-core = { path = "../moshi-core" }
+thiserror.workspace = true
+cudarc = { version = "0.17", optional = true, default-features = false, features = [
+    "driver",
+    "nvrtc",
+    "dynamic-loading",
+    "cuda-12080",
+] }
