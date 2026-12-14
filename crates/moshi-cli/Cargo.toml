@@ -15,4 +15,5 @@ wgpu = ["dep:moshi-backend-wgpu"]
 moshi-core = { path = "../moshi-core" }
 moshi-audio = { path = "../moshi-audio" }
 moshi-backend-wgpu = { path = "../moshi-backend-wgpu", features = ["wgpu"], optional = true }
+moshi-mimi = { path = "../moshi-mimi" }
 serde_json.workspace = true

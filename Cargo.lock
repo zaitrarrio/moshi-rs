@@ -352,6 +352,7 @@ dependencies = [
  "moshi-audio",
  "moshi-backend-wgpu",
  "moshi-core",
+ "moshi-mimi",
  "serde_json",
 ]
 
