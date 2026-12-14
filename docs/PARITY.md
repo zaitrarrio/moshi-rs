@@ -170,32 +170,34 @@ Proven here:
 - Tiny engine delegates to the same step logic; upstream timeline
   unit-tested (`stream::tests`).
 
-Not proven / remaining before & during the Mac full-GGUF run:
-1. **Full 32-layer real-weight step has never run.** First Mac run
-   is the real test: watch frame-0 stage norms for blow-up/NaN
-   (a wrong split/norm would show there), text token sanity
-   (mostly pad 3 early), aligned audio from frame 2.
-2. No comparison against upstream *token streams* — greedy argmax
+The full Moshika Q8 checkpoint passed a five-step CPU smoke run on
+Linux with `moshi-cli infer --greedy`. Three 80 ms input frames plus
+two drain steps produced three aligned Mimi frames and a nonzero
+24 kHz WAV of the expected length. On this run the end-to-end step
+p50 was 12.2 s and p95 was 15.7 s. This checks the integrated audio
+path on real weights. Speech quality and upstream token agreement
+remain unmeasured.
+
+Remaining validation:
+1. No comparison against upstream *token streams* — greedy argmax
    agreement with upstream on identical input codes is the next
    parity gate (needs upstream running on the Mac, Gate 0).
-3. Sampling RNG/top-k differ from candle's LogitsProcessor;
+2. Sampling RNG/top-k differ from candle's LogitsProcessor;
    repetition penalty, `pad_mult`, CFG (`sample_cfg`) not
    implemented. Greedy is exact; sampled streams are plausible,
    not upstream-identical.
-4. Upstream quantized path converts QKV output dtype
+3. Upstream quantized path converts QKV output dtype
    (`matmul_dtype`, `transformer.rs:460`) and runs activations in
    the checkpoint dtype on GPU; we are f32 throughout. Expect
    small numeric drift vs upstream even greedy — argmax flips on
    near-ties are possible.
-5. CPU speed: single-threaded fused Q8 matvec, seconds/frame
-   expected. Realtime needs the wgpu path; note the wgpu crate's
-   CPU oracle + shader still feed the depformer the un-normed
-   hidden and use the old delay semantics — fix there before
-   trusting GPU parity (out of this track's scope).
-6. KV cache is f32, 3.15 GB at full context. f16 KV is the known
+4. CPU speed: single-threaded fused Q8 matvec, seconds/frame
+   expected. Realtime needs the wgpu path; GPU token parity still needs verification, including the startup
+   depth-token forcing and the stream delay alignment.
+5. KV cache is f32, 3.15 GB at full context. f16 KV is the known
    optimization (docs/ARCHITECTURE.md).
-7. Moshiko header still unverified (manifest `verified: false`);
+6. Moshiko header still unverified (manifest `verified: false`);
    `step` checks against the Moshika manifest, which should match
    Moshiko shapes but that is unproven.
-8. No Mimi/text-tokenizer wiring in `step`: user codes in, token
-   ids out. Conversation loop is a separate integration.
+7. No Mimi/text-tokenizer wiring in `step`: user codes in, token
+   ids out. Use `infer` for the offline WAV and Mimi path.

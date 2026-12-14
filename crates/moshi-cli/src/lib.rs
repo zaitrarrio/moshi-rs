@@ -7,14 +7,17 @@
 //! GGUF headers; `step --weights model.q8.gguf` runs the complete
 //! temporal+depth LM step on real weights (CPU reference, mmap +
 //! fused Q8 matvec — seconds/frame, not realtime); `parity` runs
-//! stage-parity fingerprints; `convert-q4k`/`q4k-plan`/`detokenize`
-//! cover the shard pipeline + SentencePiece decode; `bench-gpu`
+//! stage-parity fingerprints; `infer` runs Moshika and Mimi over WAV.
+//! `convert-q4k`/`q4k-plan`/`detokenize` cover the shard pipeline
+//! and SentencePiece decode. `bench-gpu`
 //! (feature `wgpu`) runs the wgpu forward on synthetic weights or,
 //! with `--weights`, streams a real GGUF at stock shape. No number
 //! here is a 7B performance claim until it has run on GPU hardware.
 //! See docs/PARITY.md, docs/Q4K-SHARDS.md, docs/WGPU-FORWARD.md.
 
 use std::path::PathBuf;
+
+pub const DEFAULT_SEED: u64 = 299_792_458;
 
 /// Synthetic dims preset for `bench-gpu` (see moshi-backend-wgpu
 /// `ForwardConfig::{tiny,medium,wide}`).
@@ -69,6 +72,7 @@ pub enum Command {
         output: PathBuf,
         log: Option<PathBuf>,
     },
+    Infer(InferArgs),
     Inspect {
         path: PathBuf,
     },
@@ -109,8 +113,18 @@ pub enum Command {
     Help,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct InferArgs {
+    pub input: PathBuf,
+    pub output: PathBuf,
+    pub weights: PathBuf,
+    pub mimi: PathBuf,
+    pub tokenizer: Option<PathBuf>,
+    pub greedy: bool,
+}
+
 pub const HELP: &str = "\
-moshi-cli — Moshi full-duplex engine, desktop CLI (v0.1, tiny synthetic config)
+moshi-cli — Moshi full-duplex engine, desktop CLI
 
 USAGE:
     moshi-cli <SUBCOMMAND> [OPTIONS]
@@ -134,6 +148,10 @@ SUBCOMMANDS:
     file <in.wav> <out.wav> [--log tokens.txt]
                                   Run the tiny engine over a WAV file frame by frame;
                                   writes output WAV + inner-monologue token log
+    infer <in.wav> <out.wav> --weights <model.q8.gguf> --mimi <codec.safetensors>
+              [--tokenizer <tokenizer.model>] [--greedy]
+                                  Run real Moshika and Mimi offline on the CPU;
+                                  writes 24 kHz mono WAV + token trace
     inspect <file.gguf>           GGUF header: version, metadata, tensor count,
                                   type histogram, data layout (mmap; header only
                                   is enough, tensor data is not read)
@@ -366,6 +384,7 @@ pub fn parse_args(args: &[String]) -> Result<Command, String> {
                 n => Err(format!("file needs <in.wav> <out.wav>, got {n} path(s)")),
             }
         }
+        "infer" => parse_infer(rest).map(Command::Infer),
         "inspect" | "verify-manifest" => {
             let [path] = rest else {
                 return Err(format!("{cmd} needs exactly one <file.gguf> path"));
@@ -593,10 +612,51 @@ pub fn step_stats(mut ms: Vec<f64>) -> (f64, f64, f64, f64) {
     )
 }
 
+fn parse_infer(args: &[String]) -> Result<InferArgs, String> {
+    let mut paths = Vec::new();
+    let (mut weights, mut mimi, mut tokenizer) = (None, None, None);
+    let mut greedy = false;
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        let slot = match arg.as_str() {
+            "--weights" => &mut weights,
+            "--mimi" => &mut mimi,
+            "--tokenizer" => &mut tokenizer,
+            "--greedy" => {
+                greedy = true;
+                continue;
+            }
+            flag if flag.starts_with('-') => return Err(format!("unknown infer option: {flag}")),
+            path => {
+                paths.push(PathBuf::from(path));
+                continue;
+            }
+        };
+        let path = args
+            .next()
+            .filter(|path| !path.starts_with("--"))
+            .ok_or_else(|| format!("{arg} needs a path"))?;
+        if slot.replace(PathBuf::from(path)).is_some() {
+            return Err(format!("duplicate infer option: {arg}"));
+        }
+    }
+    let [input, output] = paths
+        .try_into()
+        .map_err(|_| "infer needs <in.wav> <out.wav>")?;
+    Ok(InferArgs {
+        input,
+        output,
+        weights: weights.ok_or("infer needs --weights <model.q8.gguf>")?,
+        mimi: mimi.ok_or("infer needs --mimi <codec.safetensors>")?,
+        tokenizer,
+        greedy,
+    })
+}
+
 /// Shared option parsing for `step` / `parity`.
 fn parse_step_parity(cmd: &str, rest: &[String]) -> Result<Command, String> {
     let (mut weights, mut pack, mut out) = (None, None, None);
-    let (mut frames, mut seed, mut greedy) = (10usize, 299_792_458u64, false);
+    let (mut frames, mut seed, mut greedy) = (10usize, DEFAULT_SEED, false);
     let mut user_tokens = None;
     let mut i = 0;
     while i < rest.len() {
@@ -675,6 +735,42 @@ mod tests {
 
     fn args(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn infer_requires_both_checkpoints() {
+        assert_eq!(
+            parse_args(&args(&[
+                "infer",
+                "in.wav",
+                "out.wav",
+                "--weights",
+                "lm.gguf",
+                "--mimi",
+                "codec.safetensors",
+                "--tokenizer",
+                "tokenizer.model",
+                "--greedy",
+            ]))
+            .unwrap(),
+            Command::Infer(InferArgs {
+                input: "in.wav".into(),
+                output: "out.wav".into(),
+                weights: "lm.gguf".into(),
+                mimi: "codec.safetensors".into(),
+                tokenizer: Some("tokenizer.model".into()),
+                greedy: true,
+            })
+        );
+        assert!(parse_args(&args(&[
+            "infer",
+            "in.wav",
+            "out.wav",
+            "--weights",
+            "lm.gguf"
+        ]))
+        .is_err());
+        assert!(parse_args(&args(&["infer", "in.wav", "out.wav", "--mimi", "--greedy"])).is_err());
     }
 
     #[test]
