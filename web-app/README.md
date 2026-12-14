@@ -10,8 +10,10 @@ Diagnostics: https://moshi-rs-test.maximalize.workers.dev (`../web/`)
 ## What actually runs in the browser today
 
 - **Real Mimi codec** (encode + decode) in WASM, after explicit-tap
-  download of the 384.6 MB checkpoint from Hugging Face
-  (`kyutai/moshika-candle-q8`), SHA-256 verified, Cache-API persisted.
+  download of the 384.6 MB checkpoint, SHA-256 verified, Cache-API
+  persisted. Download is same-origin via the `/weights/mimi.safetensors`
+  proxy in `cf-worker.js` (Safari fails the direct cross-origin HF
+  redirect chain); direct HF plain GET is the labelled fallback.
   Without it, a clearly labelled stub codec runs instead.
 - **Tiny synthetic duplex brain** at token level (temperature/top-k
   wired). Not speech, not Moshi.

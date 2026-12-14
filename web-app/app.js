@@ -212,7 +212,7 @@ async function refreshMimiStatus() {
   const cached = await mimiCached().catch(() => false);
   $('mimi-status').textContent = cached
     ? 'in browser cache — tap to load (no download)'
-    : 'not downloaded — 384.6 MB from Hugging Face on tap';
+    : 'not downloaded — 384.6 MB on tap (same-origin proxy)';
   $('mimi-btn').textContent = cached ? 'Load from cache' : 'Download & load';
 }
 $('mimi-btn').addEventListener('click', async () => {

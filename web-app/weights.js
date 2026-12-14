@@ -7,11 +7,18 @@
 // No chunks array, no assembly copy, no slice copy for the cache.
 // Cache persistence is best-effort — a QuotaExceededError on put()
 // must never fail a download that already verified.
+//
+// Source: same-origin proxy (/weights/mimi.safetensors, see
+// cf-worker.js). Safari on iPhone fails the direct cross-origin
+// Hugging Face fetch ("TypeError: Load failed" on chunk 0 — the
+// redirect chain to the signed CDN URL with a Range header under
+// COEP). Direct HF is kept only as a last-resort plain-GET fallback.
 export const MIMI = {
   id: 'mimi',
   name: 'Mimi codec checkpoint',
   file: 'tokenizer-e351c8d8-checkpoint125.safetensors',
-  url: 'https://huggingface.co/kyutai/moshika-candle-q8/resolve/main/tokenizer-e351c8d8-checkpoint125.safetensors',
+  url: '/weights/mimi.safetensors',
+  hfUrl: 'https://huggingface.co/kyutai/moshika-candle-q8/resolve/main/tokenizer-e351c8d8-checkpoint125.safetensors',
   size: 384644900,
   sha256: '09b782f0629851a271227fb9d36db65c041790365f11bbe5d3d59369cf863f50',
   cache: 'moshi-rs-weights-v1',
@@ -26,7 +33,8 @@ const hasCaches = () => typeof caches !== 'undefined';
 export async function mimiCached() {
   if (!hasCaches()) return false;
   const cache = await caches.open(MIMI.cache);
-  return !!(await cache.match(MIMI.url));
+  // hfUrl key: entries stored by the pre-proxy build.
+  return !!((await cache.match(MIMI.url)) || (await cache.match(MIMI.hfUrl)));
 }
 
 export async function storageInfo() {
@@ -53,7 +61,7 @@ function stageError(stage, err) {
 
 /// Fetch bytes [start, end] into out at offset start. Retries the chunk
 /// on network failure/stall. Returns bytes written.
-async function fetchChunk(out, start, end, onBytes) {
+async function fetchChunk(out, start, end, onBytes, url = MIMI.url, source = 'same-origin proxy') {
   let lastErr;
   for (let attempt = 1; attempt <= MAX_TRIES; attempt++) {
     const ctl = new AbortController();
@@ -64,7 +72,7 @@ async function fetchChunk(out, start, end, onBytes) {
     };
     try {
       armStall();
-      const res = await fetch(MIMI.url, {
+      const res = await fetch(url, {
         headers: { Range: `bytes=${start}-${end}` },
         signal: ctl.signal,
       });
@@ -104,7 +112,49 @@ async function fetchChunk(out, start, end, onBytes) {
       clearTimeout(stallTimer);
     }
   }
-  throw stageError(`download chunk ${start}-${end}`, lastErr);
+  throw stageError(`download chunk ${start}-${end} [${source}]`, lastErr);
+}
+
+/// Last-resort fallback: plain streaming GET (no Range) straight from
+/// Hugging Face into the same preallocated buffer. No resume — a
+/// failure here is terminal for this attempt.
+async function fetchPlainHF(out, onBytes) {
+  const ctl = new AbortController();
+  let stallTimer = null;
+  const armStall = () => {
+    clearTimeout(stallTimer);
+    stallTimer = setTimeout(
+      () => ctl.abort(new Error(`stalled: no bytes for ${STALL_MS / 1000}s`)), STALL_MS);
+  };
+  try {
+    armStall();
+    const res = await fetch(MIMI.hfUrl, { signal: ctl.signal });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    if (!res.body?.getReader) {
+      const buf = new Uint8Array(await res.arrayBuffer());
+      if (buf.length !== MIMI.size) throw new Error(`size ${buf.length} != ${MIMI.size}`);
+      out.set(buf);
+      onBytes(buf.length);
+      return;
+    }
+    const reader = res.body.getReader();
+    let got = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      armStall();
+      const take = Math.min(value.length, MIMI.size - got);
+      out.set(value.subarray(0, take), got);
+      got += take;
+      onBytes(take);
+      if (got >= MIMI.size) { reader.cancel().catch(() => {}); break; }
+    }
+    if (got < MIMI.size) throw new Error(`short download: ${got} < ${MIMI.size} bytes`);
+  } catch (err) {
+    throw stageError('download [HF direct fallback]', err);
+  } finally {
+    clearTimeout(stallTimer);
+  }
 }
 
 /// Download (or read from cache) the Mimi checkpoint.
@@ -118,7 +168,7 @@ export async function fetchMimi(onProgress) {
   }
   if (cache) {
     try {
-      const hit = await cache.match(MIMI.url);
+      const hit = (await cache.match(MIMI.url)) || (await cache.match(MIMI.hfUrl));
       if (hit) {
         onProgress(0.05, 'reading from cache…');
         const buf = await hit.arrayBuffer();
@@ -130,6 +180,7 @@ export async function fetchMimi(onProgress) {
           }
         }
         await cache.delete(MIMI.url).catch(() => {}); // corrupt entry, refetch
+        await cache.delete(MIMI.hfUrl).catch(() => {});
         onProgress(0, 'cached copy invalid — downloading fresh…');
       }
     } catch (err) {
@@ -157,12 +208,34 @@ export async function fetchMimi(onProgress) {
     onProgress(received / MIMI.size * 0.9,
       note || `downloading ${mb(received)} / ${mb(MIMI.size)} MB`);
   };
-  for (let start = 0; start < MIMI.size; start += CHUNK) {
-    const end = Math.min(start + CHUNK, MIMI.size) - 1;
-    const before = received;
-    await fetchChunk(out, start, end, onBytes);
-    received = before + (end - start + 1); // exact, despite retry double-count
-    onProgress(received / MIMI.size * 0.9, `downloading ${mb(received)} / ${mb(MIMI.size)} MB`);
+  try {
+    for (let start = 0; start < MIMI.size; start += CHUNK) {
+      const end = Math.min(start + CHUNK, MIMI.size) - 1;
+      const before = received;
+      await fetchChunk(out, start, end, onBytes);
+      received = before + (end - start + 1); // exact, despite retry double-count
+      onProgress(received / MIMI.size * 0.9,
+        `downloading ${mb(received)} / ${mb(MIMI.size)} MB (same-origin proxy)`);
+    }
+  } catch (proxyErr) {
+    // Same-origin proxy failed after chunk retries. Last resort:
+    // plain streaming GET direct from Hugging Face, same buffer.
+    received = 0;
+    onProgress(0, `same-origin proxy failed (${proxyErr.message || proxyErr}) — ` +
+      'falling back to direct Hugging Face download…');
+    try {
+      await fetchPlainHF(out, (n) => {
+        received += n;
+        onProgress(received / MIMI.size * 0.9,
+          `downloading ${mb(received)} / ${mb(MIMI.size)} MB (HF direct fallback)`);
+      });
+    } catch (hfErr) {
+      const e = new Error(
+        `same-origin proxy: ${proxyErr.message || proxyErr} | ` +
+        `HF direct fallback: ${hfErr.message || hfErr}`);
+      e.stage = 'download [proxy + HF fallback]';
+      throw e;
+    }
   }
 
   onProgress(0.95, 'verifying SHA-256…');
