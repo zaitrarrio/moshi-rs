@@ -16,10 +16,11 @@
 // Routes (all same-origin, Range passthrough, GET|HEAD only):
 //   /weights/mimi.safetensors   -> HF Mimi checkpoint (real, live)
 //   /weights/tokenizer.model    -> HF SentencePiece tokenizer (real)
-//   /weights/moshi/<shard>      -> Moshi 7B Q4_K shards (NOT yet
-//     published; see MOSHI_SHARD_UPSTREAM_BASE). Shard names are
-//     whitelisted against the exact plan in weights.js plus
-//     manifest.json — this is never an open proxy.
+//   /weights/moshi/<shard>      -> Moshi 7B Q4_K shards from the
+//     moshi-rs-weights R2 bucket (binding MOSHI_WEIGHTS, keys under
+//     moshi/moshika-q4k/). Shard names are whitelisted against the
+//     exact plan in weights.js plus manifest.json — this is never
+//     an open proxy. Pinned sizes/SHA-256: moshi-shards.json.
 
 import { MOSHI_Q4K, TOKENIZER } from './weights.js';
 
@@ -32,13 +33,66 @@ export const TOKENIZER_PATH = '/weights/tokenizer.model';
 export const TOKENIZER_UPSTREAM = TOKENIZER.hfUrl;
 export const TOKENIZER_SIZE = TOKENIZER.size;
 export const MOSHI_SHARD_PREFIX = '/weights/moshi/';
-// TODO(publish): replace with the real shard host once
-// `moshi-cli convert-q4k` output is published (e.g. an HF repo
-// holding moshi-q4k-000.bin..008.bin + manifest.json), and pin the
-// shard SHA-256 values in weights.js MOSHI_Q4K from that manifest.
-// Until then the route answers 503 without fetching anything.
-export const MOSHI_SHARD_UPSTREAM_BASE =
-  'https://huggingface.co/REPLACE-ME/moshi-q4k-shards/resolve/main/';
+/// R2 bucket `moshi-rs-weights` (binding MOSHI_WEIGHTS in
+/// wrangler.toml), keys under `moshi/moshika-q4k/`. Shards exceed
+/// both wrangler's 300 MiB put limit and the Cloudflare API's
+/// request-body limit (413 at 320 MiB, verified 2026-12-14), and no
+/// S3 credentials are available, so each shard is stored as
+/// 256 MiB part objects `<file>.part0`, `<file>.part1`, ... and
+/// this Worker stitches Range reads across parts. manifest.json is
+/// a single small object. Part layout is pinned in
+/// moshi-shards.json.
+export const MOSHI_R2_KEY_PREFIX = 'moshi/moshika-q4k/';
+export const MOSHI_PART_SIZE = 256 * 1024 * 1024;
+
+/// Part objects covering bytes [start, end] of a shard:
+/// [{key, offset, length}] with offset relative to the part.
+export function moshiPartsFor(file, start, end) {
+  const parts = [];
+  let pos = start;
+  while (pos <= end) {
+    const idx = Math.floor(pos / MOSHI_PART_SIZE);
+    const partStart = idx * MOSHI_PART_SIZE;
+    const take = Math.min(end, partStart + MOSHI_PART_SIZE - 1) - pos + 1;
+    parts.push({
+      key: `${MOSHI_R2_KEY_PREFIX}${file}.part${idx}`,
+      offset: pos - partStart,
+      length: take,
+    });
+    pos += take;
+  }
+  return parts;
+}
+
+/// Concatenate R2 part slices into one stream, fetching each part
+/// only when the previous one is drained.
+function stitchParts(bucket, parts) {
+  let i = 0;
+  let reader = null;
+  return new ReadableStream({
+    async pull(controller) {
+      for (;;) {
+        if (!reader) {
+          if (i >= parts.length) { controller.close(); return; }
+          const part = parts[i++];
+          const object = await bucket.get(part.key, {
+            range: { offset: part.offset, length: part.length },
+          });
+          if (!object) {
+            controller.error(new Error(`missing R2 part ${part.key}`));
+            return;
+          }
+          reader = object.body.getReader();
+        }
+        const { done, value } = await reader.read();
+        if (done) { reader = null; continue; }
+        controller.enqueue(value);
+        return;
+      }
+    },
+    cancel() { return reader?.cancel().catch(() => {}); },
+  });
+}
 
 const ISOLATION_HEADERS = {
   'Cross-Origin-Opener-Policy': 'same-origin',
@@ -210,11 +264,11 @@ export function moshiShardFor(pathname) {
   return MOSHI_Q4K.shards.find((s) => s.file === name) || null;
 }
 
-/// GET|HEAD /weights/moshi/<shard>. 503 until shards are published
-/// (placeholder upstream base), 404 for non-whitelisted names.
-export async function handleMoshiShard(
-  request, fetchImpl = fetch, ctx = null, upstreamBase = MOSHI_SHARD_UPSTREAM_BASE,
-) {
+/// GET|HEAD /weights/moshi/<shard> served from R2 (`bucket` is the
+/// MOSHI_WEIGHTS binding; injectable for Node unit tests). 404 for
+/// non-whitelisted names, 503 if the binding is missing, 416 for
+/// unsatisfiable ranges, 206 with Content-Range for ranged reads.
+export async function handleMoshiShard(request, bucket) {
   const url = new URL(request.url);
   const shard = moshiShardFor(url.pathname);
   if (!shard) {
@@ -223,19 +277,86 @@ export async function handleMoshiShard(
       headers: withIsolation(new Headers({ 'Content-Type': 'text/plain' })),
     });
   }
-  if (upstreamBase.includes('REPLACE-ME')) {
-    return new Response(
-      'Moshi Q4_K shards are not published yet (see docs/Q4K-SHARDS.md)', {
-        status: 503,
+  if (!bucket) {
+    return new Response('MOSHI_WEIGHTS R2 binding not configured', {
+      status: 503,
+      headers: withIsolation(new Headers({ 'Content-Type': 'text/plain' })),
+    });
+  }
+  const key = MOSHI_R2_KEY_PREFIX + shard.file;
+  const isManifest = shard.file === 'manifest.json';
+
+  // Manifest size is not pinned in weights.js; learn it from R2.
+  let size = shard.size;
+  if (size == null) {
+    const head = await bucket.head(key).catch(() => null);
+    if (!head) {
+      return new Response('shard not found in R2', {
+        status: 404,
         headers: withIsolation(new Headers({ 'Content-Type': 'text/plain' })),
       });
+    }
+    size = head.size;
   }
-  return handleProxy(request, {
-    upstream: upstreamBase + shard.file,
-    size: shard.size,
-    path: url.pathname,
-    fetchImpl, ctx, edgeCacheFullGet: false,
-  });
+
+  const rangeHeader = request.headers.get('Range');
+  const range = rangeHeader ? parseRange(rangeHeader, size) : null;
+  if (rangeHeader && !range) {
+    return new Response('range not satisfiable', {
+      status: 416,
+      headers: withIsolation(new Headers({
+        'Content-Range': `bytes */${size}`,
+        'Accept-Ranges': 'bytes',
+      })),
+    });
+  }
+
+  const headers = withIsolation(new Headers({
+    'Content-Type': isManifest ? 'application/json' : 'application/octet-stream',
+    'Accept-Ranges': 'bytes',
+    'Cache-Control': 'public, max-age=86400, immutable',
+    'X-Weights-Source': 'r2',
+  }));
+
+  if (request.method === 'HEAD') {
+    headers.set('Content-Length', String(size));
+    return new Response(null, { status: 200, headers });
+  }
+
+  const start = range ? range.start : 0;
+  const end = range ? range.end : size - 1;
+  let body;
+  if (isManifest) {
+    let object;
+    try {
+      object = await bucket.get(key, {
+        range: { offset: start, length: end - start + 1 },
+      });
+    } catch (err) {
+      return new Response(`R2 get failed: ${err.message || err}`, {
+        status: 502,
+        headers: withIsolation(new Headers({ 'Content-Type': 'text/plain' })),
+      });
+    }
+    if (!object) {
+      return new Response('shard not found in R2', {
+        status: 404,
+        headers: withIsolation(new Headers({ 'Content-Type': 'text/plain' })),
+      });
+    }
+    if (object.httpEtag) headers.set('ETag', object.httpEtag);
+    body = object.body;
+  } else {
+    body = stitchParts(bucket, moshiPartsFor(shard.file, start, end));
+  }
+
+  if (range) {
+    headers.set('Content-Range', `bytes ${range.start}-${range.end}/${size}`);
+    headers.set('Content-Length', String(range.end - range.start + 1));
+    return new Response(body, { status: 206, headers });
+  }
+  headers.set('Content-Length', String(size));
+  return new Response(body, { status: 200, headers });
 }
 
 export default {
@@ -250,7 +371,7 @@ export default {
       }
       if (url.pathname === WEIGHTS_PATH) return handleWeights(request, fetch, ctx);
       if (url.pathname === TOKENIZER_PATH) return handleTokenizer(request, fetch, ctx);
-      return handleMoshiShard(request, fetch, ctx);
+      return handleMoshiShard(request, env.MOSHI_WEIGHTS);
     }
     // Static assets. With run_worker_first limited to /weights/* this
     // is only a fallback, but keep isolation headers correct anyway.

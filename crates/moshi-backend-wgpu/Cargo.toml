@@ -9,7 +9,7 @@ repository.workspace = true
 [features]
 default = []
 # Real wgpu device/pipeline code. Shader sources + naga validation build without it.
-wgpu = ["dep:wgpu", "dep:pollster"]
+wgpu = ["dep:wgpu", "dep:pollster", "dep:js-sys"]
 
 [dependencies]
 moshi-core = { path = "../moshi-core" }
@@ -35,3 +35,6 @@ wgpu = { version = "30", optional = true, default-features = false, features = [
     "wgsl",
     "webgpu",
 ] }
+# navigator.gpu presence check: wgpu's Instance::new panics when
+# WebGPU is absent, so capability probing must check first.
+js-sys = { version = "0.3", optional = true }

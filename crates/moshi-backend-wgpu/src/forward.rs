@@ -82,6 +82,15 @@ pub struct ForwardConfig {
     /// Text output vocabulary (argmax range; must be `<= text_in_vocab`
     /// so the sampled token can seed depth slice 0's embedding).
     pub text_out_vocab: usize,
+    /// Matrix quant (transformer/projection matrices, depformer
+    /// `linear_in`). Embeddings and output heads (text head,
+    /// depformer `linear_out`) are **always Q8_0** and norms f32 —
+    /// the mixed-quant shard policy (docs/Q4K-SHARDS.md): embedding
+    /// rows add directly into the residual stream and head rows
+    /// produce logits directly, so neither gets dot-product error
+    /// averaging. `quant = Q4_K` therefore means the browser shard
+    /// layout (Q4_K matrices + Q8_0 embeddings/heads + f32 norms),
+    /// not all-Q4_K.
     pub quant: QuantKind,
 }
 
@@ -221,6 +230,11 @@ impl ForwardConfig {
         }
     }
 
+    /// Output-head quant: always Q8_0 (see `quant`).
+    pub const fn head_quant(&self) -> QuantKind {
+        QuantKind::Q8_0
+    }
+
     /// Structural validation. Every failure names the offending dim so
     /// CLI/config errors are actionable without a debugger.
     pub fn validate(&self) -> Result<(), String> {
@@ -328,7 +342,11 @@ impl ForwardConfig {
     }
 
     fn quant_matrix_bytes(&self, rows: usize, cols: usize) -> u64 {
-        let per_row = match self.quant {
+        Self::matrix_bytes(self.quant, rows, cols)
+    }
+
+    fn matrix_bytes(quant: QuantKind, rows: usize, cols: usize) -> u64 {
+        let per_row = match quant {
             QuantKind::Q8_0 => (cols / 32) * 34,
             QuantKind::Q4_K => (cols / 256) * 144,
         };
@@ -357,8 +375,8 @@ impl ForwardConfig {
         total += emb_rows as u64 * emb_row_bytes(d) as u64;
         total += self.temporal.num_layers as u64 * self.block_weight_bytes(&self.temporal);
         total += (d as u64) * 4; // out_norm
-        total += self.quant_matrix_bytes(self.text_out_vocab, d);
-        // Depth slices (per-codebook weight sets).
+        total += Self::matrix_bytes(self.head_quant(), self.text_out_vocab, d); // Q8 head
+                                                                                // Depth slices (per-codebook weight sets).
         for s in 0..self.codebooks {
             let in_vocab = if s == 0 {
                 self.text_in_vocab
@@ -368,7 +386,8 @@ impl ForwardConfig {
             total += in_vocab as u64 * emb_row_bytes(dd) as u64;
             total += self.quant_matrix_bytes(dd, d); // linear_in
             total += self.depth.num_layers as u64 * self.block_weight_bytes(&self.depth);
-            total += self.quant_matrix_bytes(self.audio_vocab - 1, dd); // linear_out
+            total += Self::matrix_bytes(self.head_quant(), self.audio_vocab - 1, dd);
+            // linear_out Q8 head
         }
         total
     }
@@ -589,7 +608,7 @@ impl ForwardWeights {
         let temporal_blocks = (0..config.temporal.num_layers)
             .map(|_| synth_block(&mut rng, &config.temporal, config.quant))
             .collect();
-        let text_head = synth_quant(&mut rng, config.text_out_vocab, d, config.quant);
+        let text_head = synth_quant(&mut rng, config.text_out_vocab, d, config.head_quant());
 
         let depth_slices = (0..cb)
             .map(|s| {
@@ -605,7 +624,12 @@ impl ForwardWeights {
                     blocks: (0..config.depth.num_layers)
                         .map(|_| synth_block(&mut rng, &config.depth, config.quant))
                         .collect(),
-                    linear_out: synth_quant(&mut rng, config.audio_vocab - 1, dd, config.quant),
+                    linear_out: synth_quant(
+                        &mut rng,
+                        config.audio_vocab - 1,
+                        dd,
+                        config.head_quant(),
+                    ),
                 }
             })
             .collect();
@@ -786,7 +810,7 @@ impl CpuForward {
                 .map(|b| dequant_block(b, &cfg.temporal, cfg.quant))
                 .collect(),
             out_norm: weights.out_norm.clone(),
-            text_head: weights.text_head.dequantized(cfg.quant),
+            text_head: weights.text_head.dequantized(cfg.head_quant()),
             depth_slices: weights
                 .depth_slices
                 .iter()
@@ -798,7 +822,7 @@ impl CpuForward {
                         .iter()
                         .map(|b| dequant_block(b, &cfg.depth, cfg.quant))
                         .collect(),
-                    linear_out: s.linear_out.dequantized(cfg.quant),
+                    linear_out: s.linear_out.dequantized(cfg.head_quant()),
                 })
                 .collect(),
             temporal_kv: KvRingCache::with_f16_storage(

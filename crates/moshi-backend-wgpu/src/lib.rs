@@ -11,7 +11,9 @@
 //! forward definition with a CPU correctness oracle ([`forward`]),
 //! upload planning with binding-cap sharding + f16 KV ([`plan`]),
 //! GPU temperature/top-k/top-p sampling ([`gpu_sampling`]), real
-//! GGUF weight streaming ([`weights`]), and behind the `wgpu`
+//! GGUF weight streaming ([`weights`]), mixed-quant shard upload
+//! planning + capability assessment ([`shard_upload`]), full-step
+//! delay/forced-pad semantics ([`full_step`]), and behind the `wgpu`
 //! feature the real GPU step ([`gpu_forward`]): weight upload, KV
 //! rings on device, one command-buffer submission per frame,
 //! token/logit readback. The VM this was written in has no GPU
@@ -21,9 +23,11 @@
 
 pub mod depth;
 pub mod forward;
+pub mod full_step;
 pub mod gpu_sampling;
 pub mod plan;
 pub mod shaders;
+pub mod shard_upload;
 pub mod weights;
 
 #[cfg(feature = "wgpu")]
@@ -36,9 +40,14 @@ pub use forward::{
     CpuForward, ForwardConfig, ForwardWeights, FrameInput, FrameOutput, StepOptions, StepStats,
     SyntheticWeights,
 };
+pub use full_step::{upstream_sampling, FullStepInput, FullStepState};
 pub use gpu_sampling::FrameSampling;
 pub use plan::{GpuForwardOptions, UploadPlan, DEFAULT_BINDING_CAP};
 pub use shaders::KernelShader;
+pub use shard_upload::{
+    assess_capability, CapabilityLimits, CapabilityReport, ShardUploadPlan, ShardUploadState,
+    ShardWrite,
+};
 pub use weights::{GgufProvider, WeightProvider};
 
 /// Moshi temporal transformer width.

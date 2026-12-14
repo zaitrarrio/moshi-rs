@@ -204,8 +204,14 @@ impl Planner {
 
     /// Add a quantized matrix, sharded by rows; returns its dispatch
     /// count (one matvec per shard).
-    fn matrix(&mut self, label: &str, rows: usize, cols: usize) -> Result<usize, String> {
-        let row_bytes = quant_row_bytes(self.config.quant, cols);
+    fn matrix(
+        &mut self,
+        label: &str,
+        rows: usize,
+        cols: usize,
+        quant: QuantKind,
+    ) -> Result<usize, String> {
+        let row_bytes = quant_row_bytes(quant, cols);
         let shards = plan_row_shards(rows, row_bytes, self.options.binding_cap)
             .map_err(|e| format!("{label}: {e}"))?;
         for (i, shard) in shards.iter().enumerate() {
@@ -260,15 +266,15 @@ impl Planner {
             BufferKind::Norms,
             (d * 4) as u64,
         )?;
-        let mut matvecs = self.matrix(&format!("{prefix}.qkv"), 3 * d, d)?;
-        matvecs += self.matrix(&format!("{prefix}.wo"), d, d)?;
+        let mut matvecs = self.matrix(&format!("{prefix}.qkv"), 3 * d, d, self.config.quant)?;
+        matvecs += self.matrix(&format!("{prefix}.wo"), d, d, self.config.quant)?;
         self.buffer(
             format!("{prefix}.ffn_norm"),
             BufferKind::Norms,
             (d * 4) as u64,
         )?;
-        matvecs += self.matrix(&format!("{prefix}.gate_up"), 2 * ff, d)?;
-        matvecs += self.matrix(&format!("{prefix}.down"), d, ff)?;
+        matvecs += self.matrix(&format!("{prefix}.gate_up"), 2 * ff, d, self.config.quant)?;
+        matvecs += self.matrix(&format!("{prefix}.down"), d, ff, self.config.quant)?;
         Ok(matvecs)
     }
 }
@@ -397,7 +403,8 @@ impl UploadPlan {
         }
         p.buffer("out_norm".into(), BufferKind::Norms, (d * 4) as u64)?;
         temporal_dispatches += 1; // out_norm rms
-        temporal_dispatches += p.matrix("text_head", config.text_out_vocab, d)?;
+        temporal_dispatches +=
+            p.matrix("text_head", config.text_out_vocab, d, config.head_quant())?;
         temporal_dispatches += 1; // sample
 
         // Depth stage: per slice linear_in shards + embed_gather +
@@ -410,15 +417,19 @@ impl UploadPlan {
             } else {
                 config.audio_vocab
             };
-            depth_dispatches += p.matrix(&format!("depth.{s}.linear_in"), dd, d)?;
+            depth_dispatches += p.matrix(&format!("depth.{s}.linear_in"), dd, d, config.quant)?;
             depth_emb_shards.push(p.emb_table(&format!("depth.{s}.emb"), in_vocab, dd)?);
             depth_dispatches += 1; // embed gather-add
             for layer in 0..config.depth.num_layers {
                 let matvecs = p.block_weights(&format!("depth.{s}.{layer}"), &config.depth)?;
                 depth_dispatches += 7 + matvecs;
             }
-            depth_dispatches +=
-                p.matrix(&format!("depth.{s}.linear_out"), config.audio_vocab - 1, dd)?;
+            depth_dispatches += p.matrix(
+                &format!("depth.{s}.linear_out"),
+                config.audio_vocab - 1,
+                dd,
+                config.head_quant(),
+            )?;
             depth_dispatches += 1; // sample
         }
 
@@ -613,17 +624,23 @@ mod tests {
         assert_eq!(f32_plan.kv_bytes(), 2 * f16_plan.kv_bytes());
         assert_eq!(f32_plan.kv_bytes(), 3_146_121_216);
         assert!(f32_plan.storage_within_cap());
-        // Q4_K matrices: text head row 2304 B x 32000 = 73.7 MB fits
-        // one shard, so dispatches return to the 948 base; embeddings
-        // stay Q8 (3 shards).
-        let q4 = UploadPlan::new(
-            ForwardConfig::moshi_shape(QuantKind::Q4_K),
-            GpuForwardOptions::default(),
-        )
-        .unwrap();
-        assert_eq!(q4.dispatches, 948);
+        // Mixed quant (browser shards): Q4_K matrices, Q8_0
+        // embeddings AND heads, f32 norms. The Q8 text head
+        // (139.3 MB) still row-shards in two, so dispatches stay
+        // 949; embeddings stay Q8 (3 shards). Weight bytes equal
+        // the shard plan total exactly — the mixed-quant
+        // no-tensor-missing invariant (docs/Q4K-SHARDS.md).
+        let q4_cfg = ForwardConfig::moshi_shape(QuantKind::Q4_K);
+        let q4 = UploadPlan::new(q4_cfg, GpuForwardOptions::default()).unwrap();
+        assert_eq!(q4.dispatches, 949);
         assert_eq!(q4.temporal_emb_shards.len(), 3);
         assert!(q4.storage_within_cap());
+        assert_eq!(q4.weight_bytes(), 4_555_981_568);
+        assert_eq!(
+            q4.weight_bytes(),
+            moshi_core::shard::moshika_q4k_plan().total_bytes
+        );
+        assert_eq!(q4_cfg.weight_bytes(), q4.weight_bytes());
         assert!(q4.weight_bytes() < f16_plan.weight_bytes());
     }
 

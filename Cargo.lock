@@ -320,14 +320,14 @@ dependencies = [
 
 [[package]]
 name = "moshi-audio"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "thiserror",
 ]
 
 [[package]]
 name = "moshi-backend-cuda"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "cudarc",
  "moshi-core",
@@ -336,8 +336,9 @@ dependencies = [
 
 [[package]]
 name = "moshi-backend-wgpu"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
+ "js-sys",
  "moshi-core",
  "naga",
  "pollster",
@@ -347,7 +348,7 @@ dependencies = [
 
 [[package]]
 name = "moshi-cli"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "moshi-audio",
  "moshi-backend-wgpu",
@@ -357,7 +358,7 @@ dependencies = [
 
 [[package]]
 name = "moshi-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "memmap2",
  "serde",
@@ -367,7 +368,7 @@ dependencies = [
 
 [[package]]
 name = "moshi-mimi"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "moshi-audio",
  "serde_json",
@@ -376,14 +377,16 @@ dependencies = [
 
 [[package]]
 name = "moshi-wasm"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "js-sys",
  "moshi-audio",
+ "moshi-backend-wgpu",
  "moshi-core",
  "moshi-mimi",
  "serde_json",
  "wasm-bindgen",
+ "wasm-bindgen-futures",
  "web-sys",
 ]
 

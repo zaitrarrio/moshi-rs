@@ -12,12 +12,17 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 moshi-core = { path = "../moshi-core" }
 moshi-audio = { path = "../moshi-audio" }
+# Pure-data backend (config/plan/shard/full-step) on every target;
+# the real wgpu device code only joins the wasm32 browser build.
+moshi-backend-wgpu = { path = "../moshi-backend-wgpu" }
 serde_json.workspace = true
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
 js-sys = "0.3"
-web-sys = { version = "0.3", features = ["console"] }
+web-sys = { version = "0.3", features = ["console", "Performance", "Window"] }
+moshi-backend-wgpu = { path = "../moshi-backend-wgpu", features = ["wgpu"] }
 
 [package.metadata.wasm-pack.profile.release]
 wasm-opt = false

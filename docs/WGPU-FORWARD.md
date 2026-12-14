@@ -361,3 +361,168 @@ printed, NOT RUN, exit 0.
    realtime claim until `bench-gpu --weights` runs on hardware.
 5. **Mimi + duplex loop** remain other tracks: `bench-gpu` feeds
    pad user tokens; there is no audio in/out in this path yet.
+
+## Browser shard forward: mixed quant + streamed upload (Track 1)
+
+The browser path now consumes the Q4_K shard layout directly
+(docs/Q4K-SHARDS.md): **Q4_K matrices + Q8_0 embeddings/heads +
+f32 norms**, 9 shards, 4,555,981,568 bytes, uploaded shard by
+shard into preallocated GPU buffers and stepped on WebGPU.
+**Still never run on GPU hardware** — the dev VM has no adapter,
+every GPU test skips there, and the Node smoke test below only
+proves the no-WebGPU path fails closed. No frame-time or
+realtime claim is made; `last_step_ms()` is measured on device,
+never promised.
+
+### Mixed-quant semantics
+
+`ForwardConfig.quant` is now the **matrix** quant; embeddings
+and output heads (text head, depformer `linear_out`) are always
+Q8_0 and norms f32, in every path (synthetic, GGUF provider,
+shards, CPU oracle, upload plan). Consequences at stock shape:
+
+- Q4_K config weight bytes = **4,555,981,568**, exactly the shard
+  plan total (asserted against `moshika_q4k_plan()` in tests) —
+  the mixed-quant no-tensor-missing invariant.
+- The Q8 text head (139.3 MB) row-shards in two at the 128 MiB
+  cap, so mixed-quant dispatches are **949/frame, 1 submission**
+  (same as all-Q8; the earlier all-Q4_K 948 figure assumed a Q4
+  head and is superseded).
+- Matvec pipeline selection is per matrix: Q4_K kernel (subgroup
+  variant when exposed) for matrices, Q8_0 kernel for heads, in
+  the same frame. No new kernels were needed.
+- A Q8 GGUF into a Q4_K config now converts only the matrices;
+  embeddings/heads upload raw (converted-tensor count reflects
+  exactly that).
+
+### Shard-streamed upload
+
+`shard_upload::ShardUploadPlan` validates the manifest against
+the config **before any allocation** (format/version, exact
+523-tensor set, shapes, per-role types — a Q4_K head is rejected
+by name — byte lengths, shard bounds/overlaps, 4-byte alignment)
+and produces per-shard write lists: 526 segments at stock shape
+(523 tensors; text head and straddling embedding tables split
+across row-shard buffers). Every destination buffer is in the
+upload plan and ≤128 MiB; total write bytes equal total tensor
+bytes (asserted headlessly against the real shard plan).
+
+`GpuForward::with_backend_shards` allocates the same buffers as
+the provider path but empty, registers them by upload-plan
+label, and `add_shard(index, bytes)` writes each tensor segment
+directly into its buffer. Shards may arrive in any order, each
+exactly once (duplicate / wrong-length / out-of-range rejected);
+`step_async` errors until `ready()`. The host never holds more
+than the shard it is handing over, and the wasm layer copies
+segments out of the JS `Uint8Array` in ≤16 MiB chunks, so wasm
+linear memory never holds a whole 512 MiB shard either.
+Per-shard SHA-256 verification stays the loader's job
+(`weights.js` already verifies before handoff); `add_shard`
+validates index/length/placement, not hashes.
+
+Resident allocation at stock shape: **6,130,137,780 B** total
+(weights 4.556 GB + f16 KV 1.573 GB + scratch/logits/uniforms/
+staging), allocated at `init`, before shards arrive.
+
+### Capability check (fails closed)
+
+`moshi7b_capability()` probes the adapter without allocating
+and returns `{supported, reason, maxBufferSize,
+maxStorageBufferBindingSize, adapter}`. Requirements: adapter
+present, `maxStorageBufferBindingSize ≥ 128 MiB`,
+`maxBufferSize ≥` largest buffer, ≥8 storage buffers per shader
+stage (sharded embedding gather), workgroups/dimension ≥ widest
+matvec dispatch (30,840 for a text-head shard), workgroup size
+≥256. Every failure is named in `reason`; `init` re-checks and
+rejects before allocating. `supported: true` means the limits
+allow the layout — WebGPU cannot pre-check the 6.13 GB resident
+allocation against device memory, and the reason says so.
+Phone browsers will usually fail (binding limit / no WebGPU);
+desktop WebGPU is the target.
+
+One trap found by testing: wgpu's `Instance::new` **panics**
+when `navigator.gpu` is absent (Node smoke: `RuntimeError:
+unreachable` from the wgpu dispatch layer). All entry points
+now check `navigator.gpu` first (`device::webgpu_available`)
+and fail closed with a reason instead of trapping.
+
+### Wasm API + step semantics
+
+Exact contract in `crates/moshi-wasm/src/lib.rs` (`Moshi7B`):
+`init(manifestJson)`, `add_shard(index, Uint8Array)`, `ready()`,
+`step(Uint32Array[8]) -> Uint32Array[9]`, `last_step_ms()`,
+`resident_bytes()`, `reset()`, plus `moshi7b_capability()`.
+Async methods reject while another operation is in flight
+(await each call). `resident_bytes` is 0 before `init`;
+`last_step_ms` is submit+readback wall time, 0 before the first
+step.
+
+Step semantics match the CPU full step (`MoshiModel::step`,
+docs/PARITY.md), via `full_step::FullStepState`:
+
+- Delay timeline (acoustic delay 2, `StreamAligner`): semantic
+  streams embed the previous frame, acoustic lag delay+1.
+- Text feedback: step 0 embeds start token 32000; later steps
+  embed the previously sampled text token (pad = **3** is a
+  sampled value, never the cold-start input).
+- Forced pad: first 2 steps, depformer slices 1.. embed audio
+  pad 2048 instead of the previous sampled token (embed-gather
+  `forced_token` uniform; slice 0 always embeds the text token).
+- Depformer input is the out-normed temporal hidden (existing
+  wiring, unchanged).
+- Sampling: upstream defaults text 0.8/top-k 25, audio
+  0.8/top-k 250, GPU-side, fixed seed reseeded on `reset`
+  (deterministic replay for identical user tokens).
+- Returned `[text, audio0..7]` are the tokens **sampled at this
+  step**, not the delay-aligned emittable frame. Callers feeding
+  Mimi decode must apply delay alignment (first complete frame
+  is emittable after step 2); the contract has no slot for the
+  aligned frame's initial `None`.
+
+### Verified headlessly (this track)
+
+- Stock manifest → write plan: 9 shards, 523 tensors, 526
+  writes, every byte covered exactly once, every buffer
+  ≤128 MiB, 949 dispatches.
+- Synthetic medium mixed-quant shard roundtrip through a CPU
+  simulation of the GPU buffers (out-of-order upload, sharded
+  embeddings/matrices, byte-identical reconstruction per role),
+  plus mixed GGUF roundtrip with zero conversions.
+- Full-step timeline unit test (start/pad/delay/forced-pad/
+  reset) against the aligner semantics.
+- Capability assessment: no-adapter, phone-class (64 MiB
+  binding) and desktop-class limit sets.
+- Naga validation of every kernel (incl. the forced-token
+  embed-gather change); GPU tests skip without an adapter and
+  assert on hardware, including a new shard-mode medium test
+  vs the CPU oracle.
+- `wasm32-unknown-unknown` build with the web-app flags
+  (`+simd128`, `mimi` feature) via wasm-pack to a scratch dir
+  (web-app/pkg untouched; coordinator rebuilds), generated
+  `.d.ts` checked against the contract, and a Node smoke run:
+  capability resolves `supported:false` with reason, `step` /
+  `add_shard` reject before init, `reset` is safe.
+
+### Remaining device-gated items (exact)
+
+1. **First real WebGPU run** (desktop browser): pipeline
+   creation, bind-group validation (8 storage bindings in the
+   embedding gather), subgroup Q4_K variant where exposed,
+   staging map readback — none has executed anywhere yet.
+2. **Allocation reality**: 6.13 GB resident may fail or swap on
+   integrated-GPU / low-memory desktops despite passing limits;
+   capability cannot pre-check this.
+3. **Frame time vs the 80 ms budget**: unmeasured. 949
+   dispatches, ~4.6 GB of weights read per frame at batch 1 —
+   memory-bandwidth-bound; whether desktop WebGPU sustains
+   12.5 fps is an empirical question for the first hardware run.
+4. **Token correctness vs upstream** with real shards (fused row
+   order, RoPE pairing, sampling distribution) and the Q4_K
+   end-to-end quality gate — needs converted/published shards
+   (docs/Q4K-SHARDS.md blockers 1 and 7, other tracks).
+5. **Shard download/cache path** in the UI (Track 3): 4.56 GB
+   through Cache API quotas, hash pinning, resume; this track
+   only defines the `add_shard` boundary it feeds.
+6. **Mimi codec** remains CPU f32 and above frame budget on most
+   hardware; a realtime conversation needs that work too, plus
+   delay-aligned decode wiring in the app.

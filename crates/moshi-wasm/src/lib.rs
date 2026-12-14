@@ -1,9 +1,12 @@
 //! moshi-wasm — browser wasm-bindgen API over moshi-core.
 //!
-//! Honest status (v0.1): this wraps [`TinyDuplexEngine`], a tiny synthetic
-//! config used to exercise the full-duplex frame loop end to end. The real
-//! 7B Moshika/Moshiko weights are **not** loaded and do not run here yet.
-//! `status()` says so in machine-readable form; the web demo surfaces it.
+//! Honest status: [`MoshiEngine`]/[`MoshiApp`] wrap
+//! [`TinyDuplexEngine`], a tiny synthetic config; their `status()`
+//! says so in machine-readable form. [`Moshi7B`] (wasm32) is the
+//! real-weights path: mixed-quant shards streamed into WebGPU
+//! buffers and stepped on device — implemented and headlessly
+//! tested, but never yet run on GPU hardware (no adapter in the
+//! dev VM), so no frame-time or realtime claim attaches to it.
 //!
 //! Frame contract is Moshi's: 24 kHz mono, one 80 ms frame (1920 samples)
 //! in, one 80 ms frame out, plus inner-monologue text token and agent
@@ -417,6 +420,326 @@ mod wasm_api {
 #[cfg(target_arch = "wasm32")]
 pub use wasm_api::{moshi_config_info, MoshiApp, MoshiEngine};
 
+// ------------------------------------------------------------ Moshi 7B
+//
+// Browser WebGPU forward over the mixed-quant shards (Q4_K
+// matrices + Q8_0 embeddings/heads + f32 norms, 9 shards,
+// 4,555,981,568 bytes; docs/Q4K-SHARDS.md + docs/WGPU-FORWARD.md).
+// The JS contract (Track 3 builds the UI against exactly this):
+//
+//   moshi7b_capability() -> Promise<string>
+//     JSON {supported, reason, maxBufferSize,
+//           maxStorageBufferBindingSize, adapter}
+//   class Moshi7B {
+//     constructor()
+//     async init(manifestJson: string)
+//     async add_shard(index: number, bytes: Uint8Array)
+//     ready(): boolean
+//     async step(userTokens: Uint32Array /*8*/)
+//       -> Uint32Array /*[text, audio0..7], sampled this step*/
+//     last_step_ms(): number
+//     resident_bytes(): number
+//     reset()
+//   }
+//
+// Honest status: this code path has never run on GPU hardware
+// (dev VM has no adapter). Capability probing fails closed with a
+// named reason when WebGPU or the required limits are absent
+// (most phone browsers today); desktop WebGPU is the target.
+// No realtime claim: last_step_ms is measured, never promised.
+
+/// Stock Moshi shape, mixed quant (Q4_K matrices, Q8 heads/emb).
+pub fn moshi7b_config() -> moshi_backend_wgpu::forward::ForwardConfig {
+    moshi_backend_wgpu::forward::ForwardConfig::moshi_shape(
+        moshi_backend_wgpu::depth::QuantKind::Q4_K,
+    )
+}
+
+/// Forward options for the 7B browser path: 128 MiB binding cap,
+/// f16 KV, upstream sampling (text 0.8/top-k 25, audio 0.8/250).
+pub fn moshi7b_options() -> moshi_backend_wgpu::plan::GpuForwardOptions {
+    moshi_backend_wgpu::plan::GpuForwardOptions {
+        sampling: moshi_backend_wgpu::upstream_sampling(),
+        ..Default::default()
+    }
+}
+
+/// Capability report as the contract JSON (exact keys).
+pub fn capability_json(report: &moshi_backend_wgpu::CapabilityReport) -> String {
+    serde_json::json!({
+        "supported": report.supported,
+        "reason": report.reason,
+        "maxBufferSize": report.max_buffer_size,
+        "maxStorageBufferBindingSize": report.max_storage_buffer_binding_size,
+        "adapter": report.adapter,
+    })
+    .to_string()
+}
+
+#[cfg(target_arch = "wasm32")]
+mod moshi7b {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use js_sys::{Promise, Uint32Array, Uint8Array};
+    use moshi_backend_wgpu::device::probe_capability;
+    use moshi_backend_wgpu::forward::StepOptions;
+    use moshi_backend_wgpu::gpu_forward::GpuForward;
+    use moshi_backend_wgpu::FullStepState;
+    use wasm_bindgen::prelude::*;
+    use wasm_bindgen_futures::future_to_promise;
+
+    use super::{capability_json, moshi7b_config, moshi7b_options};
+
+    fn now_ms() -> f64 {
+        web_sys::window()
+            .and_then(|w| w.performance())
+            .map(|p| p.now())
+            .unwrap_or_else(js_sys::Date::now)
+    }
+
+    fn err(msg: impl std::fmt::Display) -> JsValue {
+        JsValue::from_str(&msg.to_string())
+    }
+
+    struct Inner {
+        gpu: Option<GpuForward>,
+        full: FullStepState,
+        last_step_ms: f64,
+        busy: bool,
+    }
+
+    /// Probe WebGPU capability for the 7B forward without
+    /// allocating anything. Resolves to the contract JSON string;
+    /// `supported: false` always carries the named reason.
+    #[wasm_bindgen]
+    pub fn moshi7b_capability() -> Promise {
+        future_to_promise(async {
+            let report = probe_capability(&moshi7b_config(), moshi7b_options()).await;
+            Ok(JsValue::from_str(&capability_json(&report)))
+        })
+    }
+
+    /// Real Moshi 7B LM step on WebGPU, fed shard by shard.
+    /// One instance per conversation; methods reject while another
+    /// async operation is in flight (await each call).
+    #[wasm_bindgen]
+    pub struct Moshi7B {
+        inner: Rc<RefCell<Inner>>,
+    }
+
+    #[wasm_bindgen]
+    impl Moshi7B {
+        #[wasm_bindgen(constructor)]
+        #[allow(clippy::new_without_default)] // JS constructor, like MoshiEngine/MoshiApp
+        pub fn new() -> Moshi7B {
+            Moshi7B {
+                inner: Rc::new(RefCell::new(Inner {
+                    gpu: None,
+                    full: FullStepState::moshi7b(),
+                    last_step_ms: 0.0,
+                    busy: false,
+                })),
+            }
+        }
+
+        /// Parse the shard manifest, probe capability (fails closed
+        /// with the reason before allocating), allocate all GPU
+        /// buffers empty, and prepare for `add_shard` calls in any
+        /// order. Re-init drops the previous engine first.
+        pub fn init(&self, manifest_json: String) -> Promise {
+            let inner = self.inner.clone();
+            future_to_promise(async move {
+                {
+                    let mut state = inner.borrow_mut();
+                    if state.busy {
+                        return Err(err("Moshi7B: another operation is in flight"));
+                    }
+                    state.busy = true;
+                    state.gpu = None; // free previous allocation first
+                    state.full.reset();
+                    state.last_step_ms = 0.0;
+                }
+                let result = async {
+                    let manifest: moshi_core::shard::ShardManifest =
+                        serde_json::from_str(&manifest_json)
+                            .map_err(|e| err(format!("manifest parse failed: {e}")))?;
+                    let report = probe_capability(&moshi7b_config(), moshi7b_options()).await;
+                    if !report.supported {
+                        return Err(err(format!(
+                            "WebGPU capability check failed: {}",
+                            report.reason
+                        )));
+                    }
+                    GpuForward::new_shard_async(&manifest, moshi7b_config(), moshi7b_options())
+                        .await
+                        .map_err(err)
+                }
+                .await;
+                let mut state = inner.borrow_mut();
+                state.busy = false;
+                match result {
+                    Ok(gpu) => {
+                        state.gpu = Some(gpu);
+                        Ok(JsValue::UNDEFINED)
+                    }
+                    Err(e) => Err(e),
+                }
+            })
+        }
+
+        /// Upload one shard (any order, each exactly once). Tensor
+        /// segments are copied out of the JS buffer in ≤16 MiB
+        /// chunks straight into their GPU buffers, so wasm linear
+        /// memory never holds a whole 512 MiB shard; the caller may
+        /// drop `bytes` as soon as the promise resolves.
+        pub fn add_shard(&self, index: u32, bytes: Uint8Array) -> Promise {
+            let inner = self.inner.clone();
+            future_to_promise(async move {
+                let mut state = inner.borrow_mut();
+                if state.busy {
+                    return Err(err("Moshi7B: another operation is in flight"));
+                }
+                let gpu = state
+                    .gpu
+                    .as_mut()
+                    .ok_or_else(|| err("Moshi7B: init() has not completed"))?;
+                let writes = gpu
+                    .begin_shard(index as usize, bytes.length() as u64)
+                    .map_err(err)?;
+                const CHUNK: u64 = 16 * 1024 * 1024;
+                let mut since_flush = 0u64;
+                for w in &writes {
+                    let mut done = 0u64;
+                    while done < w.len {
+                        let n = CHUNK.min(w.len - done);
+                        let start = u32::try_from(w.src_offset + done)
+                            .map_err(|_| err("shard offset exceeds 4 GiB"))?;
+                        let end = u32::try_from(w.src_offset + done + n)
+                            .map_err(|_| err("shard offset exceeds 4 GiB"))?;
+                        let chunk = bytes.subarray(start, end).to_vec();
+                        gpu.write_shard_segment(&w.buffer, w.dst_offset + done, &chunk)
+                            .map_err(err)?;
+                        done += n;
+                        since_flush += n;
+                        if since_flush >= 64 * 1024 * 1024 {
+                            gpu.flush_uploads();
+                            since_flush = 0;
+                        }
+                    }
+                }
+                gpu.finish_shard(index as usize);
+                Ok(JsValue::UNDEFINED)
+            })
+        }
+
+        /// True once init completed and every shard has arrived.
+        pub fn ready(&self) -> bool {
+            self.inner
+                .try_borrow()
+                .map(|s| s.gpu.as_ref().is_some_and(|g| g.ready()))
+                .unwrap_or(false)
+        }
+
+        /// One 80 ms frame: user Mimi codes (8) in, sampled
+        /// `[text, audio0..7]` out. Full-step semantics match the
+        /// CPU model (delay timeline, text start/pad, forced-pad
+        /// warmup, depformer on the out-normed hidden); returned
+        /// audio is sampled at this step, not delay-aligned for
+        /// Mimi decode (see docs/WGPU-FORWARD.md).
+        pub fn step(&self, user_tokens: Uint32Array) -> Promise {
+            let inner = self.inner.clone();
+            let user: Vec<u32> = user_tokens.to_vec();
+            future_to_promise(async move {
+                // Take the engine out so no RefCell borrow is held
+                // across the GPU await; busy flag rejects reentry.
+                let (mut gpu, input) = {
+                    let mut state = inner.borrow_mut();
+                    if state.busy {
+                        return Err(err("Moshi7B: another operation is in flight"));
+                    }
+                    let gpu = state
+                        .gpu
+                        .take()
+                        .ok_or_else(|| err("Moshi7B: init() has not completed"))?;
+                    if !gpu.ready() {
+                        let (got, total) = gpu.shard_progress().unwrap_or((0, 0));
+                        state.gpu = Some(gpu);
+                        return Err(err(format!(
+                            "Moshi7B: shard upload incomplete ({got}/{total}); \
+                             step() needs ready() == true"
+                        )));
+                    }
+                    let input = match state.full.begin(&user) {
+                        Ok(input) => input,
+                        Err(e) => {
+                            state.gpu = Some(gpu);
+                            return Err(err(e));
+                        }
+                    };
+                    state.busy = true;
+                    (gpu, input)
+                };
+                gpu.set_depth_forced_pad(input.forced_depth_pad);
+                let t0 = now_ms();
+                let result = gpu.step_async(&input.frame, StepOptions::default()).await;
+                let elapsed = now_ms() - t0;
+                let mut state = inner.borrow_mut();
+                state.busy = false;
+                state.gpu = Some(gpu);
+                match result {
+                    Ok(out) => {
+                        state.last_step_ms = elapsed;
+                        state.full.finish(&out);
+                        let mut tokens = Vec::with_capacity(1 + out.audio_tokens.len());
+                        tokens.push(out.text_token);
+                        tokens.extend_from_slice(&out.audio_tokens);
+                        Ok(Uint32Array::from(tokens.as_slice()).into())
+                    }
+                    // Timeline state has advanced past this frame;
+                    // caller should reset() before stepping again.
+                    Err(e) => Err(err(format!(
+                        "Moshi7B step failed ({e}); call reset() before stepping again"
+                    ))),
+                }
+            })
+        }
+
+        /// Wall time of the last step (submit + readback), ms.
+        /// 0 before the first step / after reset.
+        pub fn last_step_ms(&self) -> f64 {
+            self.inner
+                .try_borrow()
+                .map(|s| s.last_step_ms)
+                .unwrap_or(0.0)
+        }
+
+        /// GPU-resident bytes allocated (weights + KV + scratch +
+        /// staging); 0 before init.
+        pub fn resident_bytes(&self) -> f64 {
+            self.inner
+                .try_borrow()
+                .map(|s| s.gpu.as_ref().map(|g| g.resident_bytes()).unwrap_or(0))
+                .unwrap_or(0) as f64
+        }
+
+        /// Reset conversation state (KV position, delay timeline,
+        /// text feedback, sampler seed). Weights stay resident.
+        pub fn reset(&self) {
+            if let Ok(mut state) = self.inner.try_borrow_mut() {
+                if let Some(gpu) = &mut state.gpu {
+                    gpu.reset();
+                }
+                state.full.reset();
+                state.last_step_ms = 0.0;
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub use moshi7b::{moshi7b_capability, Moshi7B};
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -489,6 +812,36 @@ mod tests {
         app.reset();
         assert_eq!(app.last_text_piece(), "");
         assert!(app.load_tokenizer(b"garbage").is_err());
+    }
+
+    #[test]
+    fn moshi7b_contract_helpers() {
+        let cfg = moshi7b_config();
+        assert_eq!(cfg.text_pad_token, 3);
+        assert_eq!(cfg.weight_bytes(), 4_555_981_568);
+        let opts = moshi7b_options();
+        assert_eq!(opts.binding_cap, 128 * 1024 * 1024);
+        assert!(opts.kv_f16);
+        assert_eq!(opts.sampling.text.top_k, 25);
+        assert_eq!(opts.sampling.depth.top_k, 250);
+        // Capability JSON has exactly the contract keys.
+        let report = moshi_backend_wgpu::assess_capability(&cfg, opts, None);
+        let v: serde_json::Value = serde_json::from_str(&capability_json(&report)).unwrap();
+        let keys: std::collections::BTreeSet<&str> =
+            v.as_object().unwrap().keys().map(|k| k.as_str()).collect();
+        assert_eq!(
+            keys,
+            [
+                "adapter",
+                "maxBufferSize",
+                "maxStorageBufferBindingSize",
+                "reason",
+                "supported"
+            ]
+            .into_iter()
+            .collect()
+        );
+        assert_eq!(v["supported"], false);
     }
 
     #[test]

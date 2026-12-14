@@ -10,7 +10,7 @@ export RUSTFLAGS="-C target-feature=+simd128"
 wasm-pack build ../crates/moshi-wasm --target web --out-dir ../../web-app/pkg -- --features mimi
 rm -rf dist
 mkdir -p dist/pkg
-cp index.html app.js worker.js worklet.js weights.js _headers dist/
+cp index.html app.js worker.js worklet.js weights.js moshi-shards.json _headers dist/
 cp pkg/moshi_wasm.js pkg/moshi_wasm_bg.wasm dist/pkg/
 echo "dist assembled:"
 find dist -type f -exec ls -la {} \;

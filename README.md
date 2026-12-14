@@ -52,7 +52,7 @@ Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 | `moshi-wasm` | wasm-bindgen browser API over the tiny engine, honest status JSON |
 | `moshi-cli` | Desktop CLI: `info`, `benchmark`, `file in.wav out.wav`, `inspect`/`verify-manifest <file.gguf>`, `convert-q4k`/`q4k-plan`, `detokenize`, `bench-gpu` (feature `wgpu`) |
 | `web/` | Web test page (WebGPU/WASM/mic diagnostics, deployed) + demo shell: worker + AudioWorklet topology, Cache-API weight-shard loader |
-| `web-app/` | Conversation app page (deployed): real Mimi codec in WASM after explicit checkpoint download, tiny synthetic brain, frame trace, weights manager; 7B slot labelled blocked |
+| `web-app/` | Conversation app page (deployed): real Mimi codec in WASM after explicit checkpoint download, tiny synthetic brain, frame trace, weights manager, capability-gated 7B WebGPU mode (tap-only 4.556 GB shard download, device-unverified) |
 
 ## Backends
 
@@ -91,8 +91,17 @@ report. See [web/README.md](web/README.md). Real weights are not loaded.
 Conversation app: **https://moshi-rs-app.maximalize.workers.dev** — real
 Mimi encode/decode in the browser (384.6 MB checkpoint on explicit tap,
 SHA-256 verified, cached), codec loopback + tiny synthetic duplex modes,
-frame trace with honest lag/drop counts. The 7B brain does not run yet.
-See [web-app/README.md](web-app/README.md).
+frame trace with honest lag/drop counts, and a capability-gated Moshi 7B
+mode: WebGPU verdict on load (adapter/limits/exact reason), tap-only
+4.556 GB Q4_K shard download with per-shard SHA-256 against the pinned
+manifest streamed shard-by-shard into `Moshi7B`, enabled only when
+capability + Mimi + loaded shards all pass — never fake-enabled.
+Exact remaining blockers: device verification on a real GPU (step ms vs
+the 80 ms budget unmeasured), phone likely cannot hold ~6.1GB GPU resident
+(desktop Chrome/Edge with discrete/Apple-Silicon GPU target), and
+converter/shard provenance (shards must come from `convert-q4k` on the
+real Q8 checkpoint, published with pinned hashes; unpublished = download
+disabled). See [web-app/README.md](web-app/README.md).
 
 ## What works / what's stubbed
 
@@ -181,12 +190,14 @@ Leveraged where honest, kept out where it would break duplex:
    (`bench-gpu --weights` on Mac) + frame-time vs 80 ms budget.
 4. ~~Real Mimi encode/decode~~ **done in v0.2** (CPU); next is wgpu Mimi
    and cross-implementation token parity vs upstream fixtures.
-5. Browser: Q4_K shard pipeline + loader scaffold + detokenizer done
-   (docs/Q4K-SHARDS.md); next is converting/publishing shards,
-   mixed-quant GPU forward with embedding buffer sharding, and the
-   AudioWorklet duplex loop with AEC. Desktop discrete GPU / Apple
-   Silicon first; phone browser needs a distilled model that
-   doesn't exist yet.
+5. Browser: Q4_K shard pipeline + detokenizer done
+   (docs/Q4K-SHARDS.md); web-app 7B mode wired behind the capability
+   gate (manifest/shard download, `Moshi7B` frame loop, lag/drop/
+   resident trace). Next is converting/publishing shards with pinned
+   hashes, device verification on a real desktop GPU, and AEC.
+   Desktop discrete GPU / Apple Silicon first; phone likely cannot
+   hold ~6.1GB GPU resident and needs a distilled model that doesn't
+   exist yet.
 6. cudarc path hardware verification on NVIDIA.
 
 ## Attribution & licence

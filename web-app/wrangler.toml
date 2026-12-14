@@ -9,3 +9,11 @@ binding = "ASSETS"
 # Only the weights proxy route runs Worker code; everything else is
 # served straight from static assets (with _headers applied).
 run_worker_first = ["/weights/*"]
+
+# Moshi 7B Q4_K shards: keys moshi/moshika-q4k/moshi-q4k-000.bin
+# ..008.bin + manifest.json (see moshi-shards.json for pinned
+# sizes/SHA-256). Served same-origin at /weights/moshi/<shard>
+# with Range support by cf-worker.js.
+[[r2_buckets]]
+binding = "MOSHI_WEIGHTS"
+bucket_name = "moshi-rs-weights"

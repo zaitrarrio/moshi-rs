@@ -21,12 +21,21 @@
 //! one-submit lesson (their framework path created ~150 command
 //! buffers per frame; see `docs/WGPU-FORWARD.md`).
 //!
+//! Shard mode ([`GpuForward::with_backend_shards`]) allocates the
+//! same buffers empty and fills them incrementally via
+//! [`GpuForward::add_shard`] — mixed-quant browser shards (Q4_K
+//! matrices, Q8_0 embeddings/heads, f32 norms) uploaded tensor by
+//! tensor into their row-sharded buffers, never holding all shards
+//! on the host. `step_async` refuses to run until every shard has
+//! arrived ([`GpuForward::ready`]).
+//!
 //! Same code on desktop (Metal/Vulkan/DX12) and browser (WebGPU):
 //! [`GpuForward::step_async`] is the portable entry point;
 //! `step_blocking` exists only off-wasm. Nothing here has run on GPU
 //! hardware in the dev VM (no adapter); correctness tests skip
 //! gracefully there and run for real on GPU machines.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::task::{Poll, Waker};
 
@@ -43,6 +52,7 @@ use crate::plan::{
     emb_row_bytes, padded4, plan_row_shards, quant_row_bytes, GpuForwardOptions, RowShard,
     UploadPlan,
 };
+use crate::shard_upload::{ShardUploadPlan, ShardUploadState, ShardWrite};
 use crate::weights::{QuantMatrixRef, WeightProvider};
 use crate::{geometry, Result, WgpuError};
 
@@ -112,7 +122,19 @@ struct Builder<'a> {
     static_next: usize,
     dynamic_cpu: Vec<u8>,
     stride: usize,
-    matvec_pipeline: &'static str,
+    /// Weight buffers by upload-plan label, for shard-mode writes.
+    registry: HashMap<String, wgpu::Buffer>,
+    /// Static-arena slots of depth embed-gather sites (slices >= 1)
+    /// whose forced-token word the forced-pad warmup rewrites.
+    forced_embed_slots: Vec<(usize, [u32; 12])>,
+}
+
+fn shard_label(base: &str, index: usize, count: usize) -> String {
+    if count > 1 {
+        format!("{base}#{index}")
+    } else {
+        base.to_string()
+    }
 }
 
 impl<'a> Builder<'a> {
@@ -142,11 +164,6 @@ impl<'a> Builder<'a> {
                 mapped_at_creation: false,
             })
         };
-        let matvec_pipeline = match (config.quant, backend.subgroups) {
-            (QuantKind::Q8_0, _) => "dequant_matvec_q8_0",
-            (QuantKind::Q4_K, true) => "dequant_matvec_q4_k_subgroup",
-            (QuantKind::Q4_K, false) => "dequant_matvec_q4_k",
-        };
         Ok(Self {
             backend,
             config,
@@ -160,7 +177,8 @@ impl<'a> Builder<'a> {
             static_next: 0,
             dynamic_cpu: vec![0u8; dynamic_sites * stride],
             stride,
-            matvec_pipeline,
+            registry: HashMap::new(),
+            forced_embed_slots: Vec::new(),
         })
     }
 
@@ -234,26 +252,52 @@ impl<'a> Builder<'a> {
         self.buffer(label, padded4(bytes), wgpu::BufferUsages::STORAGE, None)
     }
 
-    /// Upload a quantized matrix as row shards under the binding
-    /// cap (one buffer when it fits). Returns `(buffer, shard)` per
-    /// shard in row order.
+    /// Matvec pipeline for a quant kind (mixed quant: Q4_K
+    /// matrices and Q8_0 heads coexist in one frame).
+    fn matvec_pipeline(&self, quant: QuantKind) -> &'static str {
+        match (quant, self.backend.subgroups) {
+            (QuantKind::Q8_0, _) => "dequant_matvec_q8_0",
+            (QuantKind::Q4_K, true) => "dequant_matvec_q4_k_subgroup",
+            (QuantKind::Q4_K, false) => "dequant_matvec_q4_k",
+        }
+    }
+
+    /// Allocate a quantized matrix as row shards under the binding
+    /// cap (one buffer when it fits), uploading `bytes` when given
+    /// or leaving the buffers empty for shard-mode writes.
+    /// Registers each shard buffer under its upload-plan label.
     fn quant_buffers(
         &mut self,
         label: &str,
         rows: usize,
         cols: usize,
-        bytes: &[u8],
+        quant: QuantKind,
+        bytes: Option<&[u8]>,
     ) -> Result<Vec<(wgpu::Buffer, RowShard)>> {
-        let row_bytes = quant_row_bytes(self.config.quant, cols);
-        debug_assert_eq!(bytes.len(), rows * row_bytes, "{label} byte length");
+        let row_bytes = quant_row_bytes(quant, cols);
+        if let Some(bytes) = bytes {
+            debug_assert_eq!(bytes.len(), rows * row_bytes, "{label} byte length");
+        }
         let shards = plan_row_shards(rows, row_bytes, self.options.binding_cap)
             .map_err(WgpuError::InvalidConfig)?;
         let mut out = Vec::with_capacity(shards.len());
-        for shard in shards {
-            let slice =
-                &bytes[shard.byte_offset as usize..(shard.byte_offset + shard.bytes) as usize];
-            let buf = self.storage(label, &pad4(slice.to_vec()))?;
-            out.push((buf, shard));
+        for (i, shard) in shards.iter().enumerate() {
+            let name = shard_label(label, i, shards.len());
+            let buf = match bytes {
+                Some(bytes) => {
+                    let slice = &bytes
+                        [shard.byte_offset as usize..(shard.byte_offset + shard.bytes) as usize];
+                    self.storage(&name, &pad4(slice.to_vec()))?
+                }
+                None => self.buffer(
+                    &name,
+                    padded4(shard.bytes),
+                    wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    None,
+                )?,
+            };
+            self.registry.insert(name, buf.clone());
+            out.push((buf, *shard));
         }
         Ok(out)
     }
@@ -261,9 +305,36 @@ impl<'a> Builder<'a> {
     fn quant_matrix_buffers(
         &mut self,
         label: &str,
-        m: &QuantMatrix,
+        m: Option<&QuantMatrix>,
+        rows: usize,
+        cols: usize,
+        quant: QuantKind,
     ) -> Result<Vec<(wgpu::Buffer, RowShard)>> {
-        self.quant_buffers(label, m.rows, m.cols, &m.bytes)
+        self.quant_buffers(label, rows, cols, quant, m.map(|m| m.bytes.as_slice()))
+    }
+
+    /// Allocate an f32 norm buffer, uploading when given; registers
+    /// it under `label` for shard-mode writes.
+    fn norm_buffer(
+        &mut self,
+        label: &str,
+        len: usize,
+        values: Option<&[f32]>,
+    ) -> Result<wgpu::Buffer> {
+        let buf = match values {
+            Some(values) => {
+                debug_assert_eq!(values.len(), len, "{label} length");
+                self.storage(label, &f32_bytes(values))?
+            }
+            None => self.buffer(
+                label,
+                (len * 4) as u64,
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                None,
+            )?,
+        };
+        self.registry.insert(label.to_string(), buf.clone());
+        Ok(buf)
     }
 
     /// Upload Q8_0 embedding tables (concatenated row space) into
@@ -278,22 +349,25 @@ impl<'a> Builder<'a> {
     fn emb_shard_buffers(
         &mut self,
         label: &str,
-        tables: &[QuantMatrixRef<'_>],
+        dim: usize,
+        tables: Option<&[QuantMatrixRef<'_>]>,
         shards: &[RowShard],
     ) -> Result<Vec<wgpu::Buffer>> {
-        let dim = tables.first().map(|t| t.cols).unwrap_or(0);
         let row_bytes = emb_row_bytes(dim);
         let mut bufs = Vec::with_capacity(shards.len());
-        for shard in shards {
-            bufs.push(self.buffer(
-                label,
+        for (i, shard) in shards.iter().enumerate() {
+            let name = shard_label(label, i, shards.len());
+            let buf = self.buffer(
+                &name,
                 padded4(shard.bytes),
                 wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 None,
-            )?);
+            )?;
+            self.registry.insert(name, buf.clone());
+            bufs.push(buf);
         }
         let mut table_row_start = 0usize;
-        for table in tables {
+        for table in tables.unwrap_or(&[]) {
             debug_assert_eq!(table.bytes.len(), table.rows * row_bytes);
             for (buf, shard) in bufs.iter().zip(shards) {
                 let lo = table_row_start.max(shard.row_start);
@@ -383,6 +457,7 @@ impl<'a> Builder<'a> {
         label: &'static str,
         shards: &[(wgpu::Buffer, RowShard)],
         cols: usize,
+        quant: QuantKind,
         x: &wgpu::Buffer,
         y: &wgpu::Buffer,
         x_off: u32,
@@ -392,7 +467,7 @@ impl<'a> Builder<'a> {
             let params = self.static_params(&[
                 shard.row_count as u32,
                 cols as u32,
-                quant_row_bytes(self.config.quant, cols) as u32,
+                quant_row_bytes(quant, cols) as u32,
                 x_off,
                 y_off + shard.row_start as u32,
                 0,
@@ -400,7 +475,7 @@ impl<'a> Builder<'a> {
                 0,
             ]);
             self.site(
-                self.matvec_pipeline,
+                self.matvec_pipeline(quant),
                 label,
                 geometry::matvec_workgroups(shard.row_count as u32),
                 vec![
@@ -431,6 +506,7 @@ impl<'a> Builder<'a> {
         proj: &wgpu::Buffer,
         out: &wgpu::Buffer,
         add_proj: bool,
+        record_forced: bool,
     ) {
         let end = |i: usize| -> u32 {
             shards
@@ -438,7 +514,9 @@ impl<'a> Builder<'a> {
                 .map(|s| s.row_end() as u32)
                 .unwrap_or(total_rows as u32)
         };
-        let params = self.static_params(&[
+        // Word 10 is forced_token_plus1 (0 = read the token buffer;
+        // rewritten by set_depth_forced_pad for depth slices >= 1).
+        let words: [u32; 12] = [
             dim as u32,
             num_streams as u32,
             emb_row_bytes(dim) as u32,
@@ -451,7 +529,11 @@ impl<'a> Builder<'a> {
             0,
             0,
             0,
-        ]);
+        ];
+        let params = self.static_params(&words);
+        if record_forced {
+            self.forced_embed_slots.push((params.1 as usize, words));
+        }
         let shard_buf = |i: usize| {
             let b = shard_bufs.get(i).unwrap_or(&shard_bufs[0]);
             b.clone()
@@ -564,7 +646,8 @@ impl<'a> Builder<'a> {
     #[allow(clippy::too_many_arguments)]
     fn block_sites(
         &mut self,
-        block: &BlockWeightsQ,
+        buffer_prefix: &str,
+        block: Option<&BlockWeightsQ>,
         t: &moshi_core::TransformerConfig,
         x: &wgpu::Buffer,
         x_tmp: &wgpu::Buffer,
@@ -580,15 +663,48 @@ impl<'a> Builder<'a> {
         depth_slot: u32,
     ) -> Result<()> {
         let (d, ff) = (t.d_model, t.dim_feedforward);
-        let attn_norm = self.storage("attn_norm", &f32_bytes(&block.attn_norm))?;
-        let ffn_norm = self.storage("ffn_norm", &f32_bytes(&block.ffn_norm))?;
-        let qkv_w = self.quant_matrix_buffers("qkv", &block.qkv)?;
-        let wo_w = self.quant_matrix_buffers("wo", &block.wo)?;
-        let gate_up_w = self.quant_matrix_buffers("gate_up", &block.gate_up)?;
-        let down_w = self.quant_matrix_buffers("down", &block.down)?;
+        let quant = self.config.quant;
+        let attn_norm = self.norm_buffer(
+            &format!("{buffer_prefix}.attn_norm"),
+            d,
+            block.map(|b| b.attn_norm.as_slice()),
+        )?;
+        let ffn_norm = self.norm_buffer(
+            &format!("{buffer_prefix}.ffn_norm"),
+            d,
+            block.map(|b| b.ffn_norm.as_slice()),
+        )?;
+        let qkv_w = self.quant_matrix_buffers(
+            &format!("{buffer_prefix}.qkv"),
+            block.map(|b| &b.qkv),
+            3 * d,
+            d,
+            quant,
+        )?;
+        let wo_w = self.quant_matrix_buffers(
+            &format!("{buffer_prefix}.wo"),
+            block.map(|b| &b.wo),
+            d,
+            d,
+            quant,
+        )?;
+        let gate_up_w = self.quant_matrix_buffers(
+            &format!("{buffer_prefix}.gate_up"),
+            block.map(|b| &b.gate_up),
+            2 * ff,
+            d,
+            quant,
+        )?;
+        let down_w = self.quant_matrix_buffers(
+            &format!("{buffer_prefix}.down"),
+            block.map(|b| &b.down),
+            d,
+            ff,
+            quant,
+        )?;
 
         self.rms_site("attn_norm", x, &attn_norm, normed, d);
-        self.matvec_sites("qkv", &qkv_w, block.qkv.cols, normed, qkv, 0, 0);
+        self.matvec_sites("qkv", &qkv_w, d, quant, normed, qkv, 0, 0);
 
         let head_dim = t.head_dim() as u32;
         match dynamic {
@@ -695,18 +811,10 @@ impl<'a> Builder<'a> {
             }
         }
 
-        self.matvec_sites("attn_out", &wo_w, block.wo.cols, attn, proj, 0, 0);
+        self.matvec_sites("attn_out", &wo_w, d, quant, attn, proj, 0, 0);
         self.residual_site("residual_attn", x, proj, x_tmp, d);
         self.rms_site("ffn_norm", x_tmp, &ffn_norm, normed, d);
-        self.matvec_sites(
-            "gate_up",
-            &gate_up_w,
-            block.gate_up.cols,
-            normed,
-            gate_up,
-            0,
-            0,
-        );
+        self.matvec_sites("gate_up", &gate_up_w, d, quant, normed, gate_up, 0, 0);
         let silu_params = self.static_params(&[ff as u32, 0, ff as u32, 0]);
         self.site(
             "silu_mul",
@@ -719,7 +827,7 @@ impl<'a> Builder<'a> {
                 (3, silu_params.0, silu_params.1, silu_params.2),
             ],
         );
-        self.matvec_sites("down", &down_w, block.down.cols, hidden, proj, 0, 0);
+        self.matvec_sites("down", &down_w, ff, quant, hidden, proj, 0, 0);
         self.residual_site("residual_ffn", x_tmp, proj, x, d);
         Ok(())
     }
@@ -737,9 +845,15 @@ pub struct GpuForward {
     _buffers: Vec<wgpu::Buffer>,
     sites: Vec<Site>,
     temporal_site_count: usize,
-    // Static uniform arena: bind groups reference it; kept explicitly
-    // so its lifetime does not rely on bind-group retention.
-    _static_arena: wgpu::Buffer,
+    // Static uniform arena: bind groups reference it; also rewritten
+    // in place by set_depth_forced_pad (forced-token word only).
+    static_arena: wgpu::Buffer,
+    /// Weight buffers by upload-plan label (shard-mode writes).
+    registry: HashMap<String, wgpu::Buffer>,
+    /// `Some` in shard mode until/unless all shards arrive.
+    shard_state: Option<ShardUploadState>,
+    forced_embed_slots: Vec<(usize, [u32; 12])>,
+    forced_depth_pad: Option<u32>,
     dynamic_arena: wgpu::Buffer,
     dynamic_cpu: Vec<u8>,
     dynamic_slots: Vec<DynamicSlots>,
@@ -803,7 +917,53 @@ impl GpuForward {
         provider: &dyn WeightProvider,
         options: GpuForwardOptions,
     ) -> Result<Self> {
-        let config = provider.config();
+        Self::build(backend, provider.config(), options, Some(provider), None)
+    }
+
+    /// Shard mode: allocate every buffer empty (mixed-quant layout
+    /// for `config`) and fill them incrementally with
+    /// [`Self::add_shard`]. The manifest is validated against the
+    /// config and the effective binding cap (clamped to the adapter
+    /// limit) before any allocation; a manifest that does not match
+    /// the config exactly is rejected by name. No shard bytes are
+    /// held by this constructor.
+    pub fn with_backend_shards(
+        backend: WgpuBackend,
+        manifest: &moshi_core::shard::ShardManifest,
+        config: ForwardConfig,
+        mut options: GpuForwardOptions,
+    ) -> Result<Self> {
+        options.binding_cap = options
+            .binding_cap
+            .min(backend.limits.max_storage_buffer_binding_size);
+        let plan =
+            ShardUploadPlan::new(manifest, config, options).map_err(WgpuError::InvalidConfig)?;
+        Self::build(
+            backend,
+            config,
+            options,
+            None,
+            Some(ShardUploadState::new(plan)),
+        )
+    }
+
+    /// Async shard-mode constructor (browser entry point).
+    pub async fn new_shard_async(
+        manifest: &moshi_core::shard::ShardManifest,
+        config: ForwardConfig,
+        options: GpuForwardOptions,
+    ) -> Result<Self> {
+        let backend = WgpuBackend::new_async().await?;
+        Self::with_backend_shards(backend, manifest, config, options)
+    }
+
+    fn build(
+        backend: WgpuBackend,
+        config: ForwardConfig,
+        options: GpuForwardOptions,
+        provider: Option<&dyn WeightProvider>,
+        shard_state: Option<ShardUploadState>,
+    ) -> Result<Self> {
         config.validate().map_err(WgpuError::InvalidConfig)?;
         let (d, dd) = (config.temporal.d_model, config.depth.d_model);
         let (ff, dff) = (
@@ -817,18 +977,31 @@ impl GpuForward {
         let plan = b.plan.clone();
 
         // ---- temporal embedding shards + token buffers ----
-        let emb_tables: Vec<QuantMatrixRef<'_>> = (0..config.num_streams())
-            .map(|s| provider.temporal_emb_table(s).map_err(load))
-            .collect::<Result<Vec<_>>>()?;
-        let mut emb_offsets = Vec::with_capacity(emb_tables.len());
+        let emb_tables: Option<Vec<QuantMatrixRef<'_>>> = match provider {
+            Some(provider) => Some(
+                (0..config.num_streams())
+                    .map(|s| provider.temporal_emb_table(s).map_err(load))
+                    .collect::<Result<Vec<_>>>()?,
+            ),
+            None => None,
+        };
+        let mut emb_offsets = Vec::with_capacity(config.num_streams());
         let mut row_acc = 0u32;
-        for t in &emb_tables {
+        for stream in 0..config.num_streams() {
             emb_offsets.push(row_acc);
-            row_acc += t.rows as u32;
+            row_acc += if stream == 0 {
+                config.text_in_vocab
+            } else {
+                config.audio_vocab
+            } as u32;
         }
         let temporal_emb_rows = row_acc as usize;
-        let emb_shard_bufs =
-            b.emb_shard_buffers("temporal_emb", &emb_tables, &plan.temporal_emb_shards)?;
+        let emb_shard_bufs = b.emb_shard_buffers(
+            "temporal_emb",
+            d,
+            emb_tables.as_deref(),
+            &plan.temporal_emb_shards,
+        )?;
         drop(emb_tables);
         b.flush_writes();
         let emb_offsets_buf = b.storage("temporal_emb_offsets", &u32_bytes(&emb_offsets))?;
@@ -932,12 +1105,17 @@ impl GpuForward {
             // alias `out` with conflicting read/read_write usage)
             &x,
             false,
+            false,
         );
         for layer in 0..config.temporal.num_layers {
-            let block = provider.temporal_block(layer).map_err(load)?;
+            let block = match provider {
+                Some(provider) => Some(provider.temporal_block(layer).map_err(load)?),
+                None => None,
+            };
             let (k_cache, v_cache) = &temporal_kv[layer];
             b.block_sites(
-                &block,
+                &format!("temporal.{layer}"),
+                block.as_ref(),
                 &config.temporal,
                 &x,
                 &x_tmp,
@@ -954,18 +1132,34 @@ impl GpuForward {
             )?;
             b.flush_writes();
         }
-        let out_norm_values = provider.out_norm().map_err(load)?;
-        let out_norm = b.storage("out_norm", &f32_bytes(&out_norm_values))?;
+        let out_norm_values = match provider {
+            Some(provider) => Some(provider.out_norm().map_err(load)?),
+            None => None,
+        };
+        let out_norm = b.norm_buffer("out_norm", d, out_norm_values.as_deref())?;
         b.rms_site("out_norm", &x, &out_norm, &normed, d);
-        let text_head = provider.text_head().map_err(load)?;
+        let text_head = match provider {
+            Some(provider) => Some(provider.text_head().map_err(load)?),
+            None => None,
+        };
         let text_head_w = b.quant_buffers(
             "text_head",
-            text_head.rows,
-            text_head.cols,
-            &text_head.bytes,
+            config.text_out_vocab,
+            d,
+            config.head_quant(),
+            text_head.as_ref().map(|t| t.bytes.as_ref()),
         )?;
         drop(text_head);
-        b.matvec_sites("text_head", &text_head_w, d, &normed, &text_logits, 0, 0);
+        b.matvec_sites(
+            "text_head",
+            &text_head_w,
+            d,
+            config.head_quant(),
+            &normed,
+            &text_logits,
+            0,
+            0,
+        );
         b.sample_site(
             "text_sample",
             &text_logits,
@@ -986,32 +1180,48 @@ impl GpuForward {
 
         // ---- depth sites (the DepthScheduler plan, encoded) ----
         for s in 0..cb {
-            let slice = provider.depth_slice(s).map_err(load)?;
-            let linear_in_w = b.quant_matrix_buffers("depth_linear_in", &slice.linear_in)?;
+            let slice = match provider {
+                Some(provider) => Some(provider.depth_slice(s).map_err(load)?),
+                None => None,
+            };
+            let in_vocab = if s == 0 {
+                config.text_in_vocab
+            } else {
+                config.audio_vocab
+            };
+            let linear_in_w = b.quant_matrix_buffers(
+                &format!("depth.{s}.linear_in"),
+                slice.as_ref().map(|sl| &sl.linear_in),
+                dd,
+                d,
+                config.quant,
+            )?;
             b.matvec_sites(
                 "linear_in",
                 &linear_in_w,
-                slice.linear_in.cols,
+                d,
+                config.quant,
                 &normed,
                 &d_proj,
                 0,
                 0,
             );
-            let emb_ref = QuantMatrixRef {
-                rows: slice.emb.rows,
-                cols: slice.emb.cols,
-                bytes: std::borrow::Cow::Borrowed(&slice.emb.bytes),
-            };
+            let emb_ref = slice.as_ref().map(|sl| QuantMatrixRef {
+                rows: sl.emb.rows,
+                cols: sl.emb.cols,
+                bytes: std::borrow::Cow::Borrowed(&sl.emb.bytes),
+            });
             let emb_bufs = b.emb_shard_buffers(
-                "depth_emb",
-                std::slice::from_ref(&emb_ref),
+                &format!("depth.{s}.emb"),
+                dd,
+                emb_ref.as_ref().map(std::slice::from_ref),
                 &plan.depth_emb_shards[s],
             )?;
             b.embed_gather_site(
                 "embed_add",
                 &emb_bufs,
                 &plan.depth_emb_shards[s],
-                slice.emb.rows,
+                in_vocab,
                 dd,
                 1,
                 s as u32,
@@ -1020,11 +1230,12 @@ impl GpuForward {
                 &d_proj,
                 &h,
                 true,
+                s >= 1, // forced-pad warmup rewrites slices 1..
             );
-            for (layer, block) in slice.blocks.iter().enumerate() {
-                let (k_cache, v_cache) = &depth_kv[layer];
+            for (layer, (k_cache, v_cache)) in depth_kv.iter().enumerate() {
                 b.block_sites(
-                    block,
+                    &format!("depth.{s}.{layer}"),
+                    slice.as_ref().map(|sl| &sl.blocks[layer]),
                     &config.depth,
                     &h,
                     &h_tmp,
@@ -1040,11 +1251,18 @@ impl GpuForward {
                     s as u32,
                 )?;
             }
-            let linear_out_w = b.quant_matrix_buffers("depth_linear_out", &slice.linear_out)?;
+            let linear_out_w = b.quant_matrix_buffers(
+                &format!("depth.{s}.linear_out"),
+                slice.as_ref().map(|sl| &sl.linear_out),
+                config.audio_vocab - 1,
+                dd,
+                config.head_quant(),
+            )?;
             b.matvec_sites(
                 "output_head",
                 &linear_out_w,
-                slice.linear_out.cols,
+                dd,
+                config.head_quant(),
                 &h,
                 &depth_logits,
                 0,
@@ -1072,6 +1290,26 @@ impl GpuForward {
             b.static_next * b.stride,
             b.static_cpu.len(),
             "static uniform arena must be exactly filled"
+        );
+        // Every weight/embedding/norm buffer in the plan is
+        // registered exactly once under its plan label (shard-mode
+        // writes address buffers by these labels).
+        let weight_buffers = plan
+            .buffers
+            .iter()
+            .filter(|buf| {
+                matches!(
+                    buf.kind,
+                    crate::plan::BufferKind::Weights
+                        | crate::plan::BufferKind::Embeddings
+                        | crate::plan::BufferKind::Norms
+                )
+            })
+            .count();
+        assert_eq!(
+            b.registry.len(),
+            weight_buffers,
+            "weight buffer registry must cover the upload plan exactly"
         );
 
         // Upload static uniforms once.
@@ -1124,6 +1362,8 @@ impl GpuForward {
             dynamic_arena,
             dynamic_cpu,
             options: effective_options,
+            registry,
+            forced_embed_slots,
             ..
         } = b;
         Ok(Self {
@@ -1134,7 +1374,11 @@ impl GpuForward {
             _buffers: buffers,
             sites,
             temporal_site_count,
-            _static_arena: static_arena,
+            static_arena,
+            registry,
+            shard_state,
+            forced_embed_slots,
+            forced_depth_pad: None,
             dynamic_arena,
             dynamic_cpu,
             dynamic_slots,
@@ -1174,11 +1418,141 @@ impl GpuForward {
         self.position
     }
 
+    /// True when every weight buffer is filled: always in provider
+    /// mode, after the last shard in shard mode. `step_async`
+    /// errors while this is false instead of running on
+    /// uninitialized buffers.
+    pub fn ready(&self) -> bool {
+        self.shard_state.as_ref().is_none_or(|s| s.ready())
+    }
+
+    /// GPU-resident bytes allocated by this engine (upload-plan
+    /// total: weights + KV + scratch + logits + uniforms +
+    /// staging). In shard mode this is allocated at construction,
+    /// before any shard arrives.
+    pub fn resident_bytes(&self) -> u64 {
+        self.plan.total_bytes()
+    }
+
+    /// Shards received / total in shard mode (`None` in provider
+    /// mode).
+    pub fn shard_progress(&self) -> Option<(usize, usize)> {
+        self.shard_state
+            .as_ref()
+            .map(|s| (s.received_count(), s.plan().shard_count()))
+    }
+
+    /// Validate shard `index` (length `len`) and return its write
+    /// list without marking it received. Browser callers copy each
+    /// segment out of the JS buffer in bounded chunks via
+    /// [`Self::write_shard_segment`], then [`Self::finish_shard`].
+    pub fn begin_shard(&self, index: usize, len: u64) -> Result<Vec<ShardWrite>> {
+        let state = self.shard_state.as_ref().ok_or_else(|| {
+            WgpuError::InvalidConfig("add_shard called on a non-shard GpuForward".into())
+        })?;
+        state
+            .begin(index, len)
+            .map(|w| w.to_vec())
+            .map_err(WgpuError::InvalidConfig)
+    }
+
+    /// Queue one shard segment into its destination buffer.
+    /// Offsets/lengths must be 4-aligned (plan segments are; chunk
+    /// boundaries chosen by the caller must preserve that).
+    pub fn write_shard_segment(&self, buffer: &str, dst_offset: u64, bytes: &[u8]) -> Result<()> {
+        if !dst_offset.is_multiple_of(4) || !bytes.len().is_multiple_of(4) {
+            return Err(WgpuError::InvalidConfig(format!(
+                "shard segment to {buffer} at {dst_offset} len {} is not 4-aligned",
+                bytes.len()
+            )));
+        }
+        let buf = self
+            .registry
+            .get(buffer)
+            .ok_or_else(|| WgpuError::InvalidConfig(format!("unknown weight buffer {buffer}")))?;
+        if dst_offset + bytes.len() as u64 > buf.size() {
+            return Err(WgpuError::BufferTooLarge(format!(
+                "shard segment to {buffer} [{dst_offset}, {}) exceeds buffer {} B",
+                dst_offset + bytes.len() as u64,
+                buf.size()
+            )));
+        }
+        self.backend.queue.write_buffer(buf, dst_offset, bytes);
+        Ok(())
+    }
+
+    /// Mark shard `index` received and flush the queued writes so
+    /// staging copies do not accumulate across shards.
+    pub fn finish_shard(&mut self, index: usize) {
+        if let Some(state) = &mut self.shard_state {
+            state.finish(index);
+        }
+        self.flush_writes();
+    }
+
+    /// Upload one whole shard: every tensor segment in it is
+    /// written directly into its (row-sharded) GPU buffer. The
+    /// caller may drop `bytes` immediately after; shards may arrive
+    /// in any order, each exactly once.
+    pub fn add_shard(&mut self, index: usize, bytes: &[u8]) -> Result<()> {
+        let writes = self.begin_shard(index, bytes.len() as u64)?;
+        for w in &writes {
+            self.write_shard_segment(
+                &w.buffer,
+                w.dst_offset,
+                &bytes[w.src_offset as usize..(w.src_offset + w.len) as usize],
+            )?;
+        }
+        self.finish_shard(index);
+        Ok(())
+    }
+
+    /// Flush queued shard writes (submit + native wait) without
+    /// marking anything received. Browser callers invoke this
+    /// periodically during a large shard so `write_buffer` staging
+    /// copies do not accumulate to a whole shard before submit.
+    pub fn flush_uploads(&self) {
+        self.flush_writes();
+    }
+
+    fn flush_writes(&self) {
+        self.backend.queue.submit([]);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = self.backend.device.poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            });
+        }
+    }
+
+    /// Forced-pad warmup: `Some(pad)` makes depformer slices >= 1
+    /// embed `pad` instead of the previous slice's sampled token
+    /// (upstream `ForcedAudioTokens` during the first
+    /// acoustic-delay steps); `None` restores normal chaining.
+    /// Slice 0 (text token) is never forced. Rewrites only the
+    /// forced-token word of those slices' embed-gather uniforms;
+    /// no-op when unchanged.
+    pub fn set_depth_forced_pad(&mut self, pad: Option<u32>) {
+        if self.forced_depth_pad == pad {
+            return;
+        }
+        self.forced_depth_pad = pad;
+        for (offset, words) in &self.forced_embed_slots {
+            let mut words = *words;
+            words[10] = pad.map(|t| t + 1).unwrap_or(0);
+            self.backend
+                .queue
+                .write_buffer(&self.static_arena, *offset as u64, &u32_bytes(&words));
+        }
+    }
+
     /// Reset streaming state. KV buffers need no clearing: the
     /// attention window (`seq_len`) gates reads and every slot is
     /// overwritten before it can be read again.
     pub fn reset(&mut self) {
         self.position = 0;
+        self.set_depth_forced_pad(None);
         self.backend.queue.write_buffer(
             &self.rng_state,
             0,
@@ -1249,6 +1623,12 @@ impl GpuForward {
     ) -> Result<FrameOutput> {
         let cfg = self.config;
         input.validate(&cfg).map_err(WgpuError::InvalidConfig)?;
+        if !self.ready() {
+            let (got, total) = self.shard_progress().unwrap_or((0, 0));
+            return Err(WgpuError::InvalidConfig(format!(
+                "shard upload incomplete: {got}/{total} shards received;                  refusing to step on uninitialized weights"
+            )));
+        }
 
         // Host uploads: stream tokens + dynamic uniforms (2 writes).
         let tokens = u32_bytes(&input.stream_tokens());
@@ -1597,6 +1977,67 @@ mod tests {
         let c = cpu.step(&input, opts).unwrap();
         assert_eq!(g.text_token, c.text_token);
         assert_eq!(g.audio_tokens, c.audio_tokens);
+    }
+
+    /// Shard mode on hardware: synthetic medium mixed-quant shards
+    /// uploaded out of order into empty buffers must step
+    /// identically to the CPU oracle over the same weights, and
+    /// stepping before all shards arrive must error. Skips without
+    /// an adapter (the VM); runs for real on GPU machines.
+    #[test]
+    fn gpu_shard_mode_medium_mixed_matches_cpu() {
+        let backend = match WgpuBackend::new_blocking() {
+            Ok(b) => b,
+            Err(WgpuError::NoAdapter(e)) => {
+                eprintln!("SKIP gpu shard test: no wgpu adapter ({e})");
+                return;
+            }
+            Err(e) => panic!("backend init failed: {e}"),
+        };
+        let (cfg, weights, manifest, shards) = crate::shard_upload::synthetic_medium_shards();
+        let options = GpuForwardOptions {
+            kv_f16: false,
+            ..Default::default()
+        };
+        let mut gpu = GpuForward::with_backend_shards(backend, &manifest, cfg, options).unwrap();
+        assert!(!gpu.ready());
+        assert!(gpu.resident_bytes() > 0);
+        let input = FrameInput::pad(&cfg);
+        assert!(
+            gpu.step_blocking(&input, StepOptions::default()).is_err(),
+            "step before shards complete must error"
+        );
+        for i in (0..shards.len()).rev() {
+            gpu.add_shard(i, &shards[i]).unwrap();
+        }
+        assert!(gpu.ready());
+        assert!(gpu.add_shard(0, &shards[0]).is_err(), "duplicate shard");
+        let mut cpu = CpuForward::new(&weights);
+        let opts = StepOptions { read_logits: true };
+        let g = gpu.step_blocking(&input, opts).unwrap();
+        let c = cpu.step(&input, opts).unwrap();
+        assert_eq!(g.stats.submissions, 1);
+        let diff = max_abs_diff(
+            g.text_logits.as_ref().unwrap(),
+            c.text_logits.as_ref().unwrap(),
+        );
+        assert!(diff < 5e-3, "shard-mode text logits diff {diff}");
+        assert_token(c.text_logits.as_ref().unwrap(), g.text_token, 5e-3, "text");
+        for s in 0..cfg.codebooks {
+            let diff = max_abs_diff(
+                &g.depth_logits.as_ref().unwrap()[s],
+                &c.depth_logits.as_ref().unwrap()[s],
+            );
+            assert!(diff < 5e-3, "slice {s} diff {diff}");
+        }
+        // Forced-pad warmup path executes (slices 1.. embed pad).
+        gpu.reset();
+        gpu.set_depth_forced_pad(Some((cfg.audio_vocab - 1) as u32));
+        let forced = gpu
+            .step_blocking(&input, StepOptions { read_logits: true })
+            .unwrap();
+        assert!(forced.text_logits.unwrap().iter().all(|v| v.is_finite()));
+        gpu.set_depth_forced_pad(None);
     }
 
     #[test]

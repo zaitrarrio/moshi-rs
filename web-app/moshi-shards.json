@@ -1,0 +1,171 @@
+{
+  "format": "moshi-q4k-shards-pinned",
+  "version": 1,
+  "source": {
+    "repo": "kyutai/moshika-candle-q8",
+    "file": "model.q8.gguf",
+    "bytes": 8169420704,
+    "sha256": "4ff7a871cf427da6e1dca0298c9347ac00860d527b7a60319f62ee6d05810106"
+  },
+  "tensor_count": 523,
+  "total_bytes": 4555981568,
+  "route_prefix": "/weights/moshi/",
+  "r2": {
+    "bucket": "moshi-rs-weights",
+    "binding": "MOSHI_WEIGHTS",
+    "key_prefix": "moshi/moshika-q4k/",
+    "part_size_bytes": 268435456,
+    "note": "Each shard stored as <file>.part0/.part1 (256 MiB parts; wrangler 300 MiB put limit + CF API 413). Worker stitches Range reads. manifest.json is a single object."
+  },
+  "manifest": {
+    "file": "manifest.json",
+    "bytes": 190347,
+    "sha256": "9f08db81a58663e804d481190b3861a3af636f54d2fa9c5debd4e508bd931913"
+  },
+  "shards": [
+    {
+      "file": "moshi-q4k-000.bin",
+      "bytes": 513237248,
+      "tensors": 30,
+      "sha256": "45c89472cb36e341c48a692ad0a2a58f2b1eb115208970cc4860b40174ea20ac",
+      "parts": [
+        {
+          "key": "moshi/moshika-q4k/moshi-q4k-000.bin.part0",
+          "bytes": 268435456
+        },
+        {
+          "key": "moshi/moshika-q4k/moshi-q4k-000.bin.part1",
+          "bytes": 244801792
+        }
+      ]
+    },
+    {
+      "file": "moshi-q4k-001.bin",
+      "bytes": 500318208,
+      "tensors": 27,
+      "sha256": "169629db70b536045b4e04fb23e0ae83072a0d4b11843a52bf2bb43331aa7aa9",
+      "parts": [
+        {
+          "key": "moshi/moshika-q4k/moshi-q4k-001.bin.part0",
+          "bytes": 268435456
+        },
+        {
+          "key": "moshi/moshika-q4k/moshi-q4k-001.bin.part1",
+          "bytes": 231882752
+        }
+      ]
+    },
+    {
+      "file": "moshi-q4k-002.bin",
+      "bytes": 514457600,
+      "tensors": 25,
+      "sha256": "883a3e86f7e27834c16f28388afb331355ab32a269c557d3521dc04f18d5c773",
+      "parts": [
+        {
+          "key": "moshi/moshika-q4k/moshi-q4k-002.bin.part0",
+          "bytes": 268435456
+        },
+        {
+          "key": "moshi/moshika-q4k/moshi-q4k-002.bin.part1",
+          "bytes": 246022144
+        }
+      ]
+    },
+    {
+      "file": "moshi-q4k-003.bin",
+      "bytes": 526286848,
+      "tensors": 29,
+      "sha256": "1b373da860c304ece63c4ad9f27309304794d114b039b7e2d58fada1c16fa4fb",
+      "parts": [
+        {
+          "key": "moshi/moshika-q4k/moshi-q4k-003.bin.part0",
+          "bytes": 268435456
+        },
+        {
+          "key": "moshi/moshika-q4k/moshi-q4k-003.bin.part1",
+          "bytes": 257851392
+        }
+      ]
+    },
+    {
+      "file": "moshi-q4k-004.bin",
+      "bytes": 514457600,
+      "tensors": 25,
+      "sha256": "4ecd4998a13eb8683b605d1f44b92c6d08360ed399d264b39dc1202ed8c210cc",
+      "parts": [
+        {
+          "key": "moshi/moshika-q4k/moshi-q4k-004.bin.part0",
+          "bytes": 268435456
+        },
+        {
+          "key": "moshi/moshika-q4k/moshi-q4k-004.bin.part1",
+          "bytes": 246022144
+        }
+      ]
+    },
+    {
+      "file": "moshi-q4k-005.bin",
+      "bytes": 526286848,
+      "tensors": 29,
+      "sha256": "215226b882e926dc5bca9aa25eb0c78e0f94bec5cee4147bd4df9fd539f14d8a",
+      "parts": [
+        {
+          "key": "moshi/moshika-q4k/moshi-q4k-005.bin.part0",
+          "bytes": 268435456
+        },
+        {
+          "key": "moshi/moshika-q4k/moshi-q4k-005.bin.part1",
+          "bytes": 257851392
+        }
+      ]
+    },
+    {
+      "file": "moshi-q4k-006.bin",
+      "bytes": 514457600,
+      "tensors": 25,
+      "sha256": "25cab6dd147ee4498be4f54019cd2180a9ab3ab658f32eb1f30fbf46075e0486",
+      "parts": [
+        {
+          "key": "moshi/moshika-q4k/moshi-q4k-006.bin.part0",
+          "bytes": 268435456
+        },
+        {
+          "key": "moshi/moshika-q4k/moshi-q4k-006.bin.part1",
+          "bytes": 246022144
+        }
+      ]
+    },
+    {
+      "file": "moshi-q4k-007.bin",
+      "bytes": 512147456,
+      "tensors": 21,
+      "sha256": "c3142612d52773d096adc97c001213003e38e7ca47b1dc18190fe1a6d24423ce",
+      "parts": [
+        {
+          "key": "moshi/moshika-q4k/moshi-q4k-007.bin.part0",
+          "bytes": 268435456
+        },
+        {
+          "key": "moshi/moshika-q4k/moshi-q4k-007.bin.part1",
+          "bytes": 243712000
+        }
+      ]
+    },
+    {
+      "file": "moshi-q4k-008.bin",
+      "bytes": 434332160,
+      "tensors": 312,
+      "sha256": "70b5e5ab2de9e8724f3ad2c0433d09c903b8d80cb2b9ff55927cd8c7c686238d",
+      "parts": [
+        {
+          "key": "moshi/moshika-q4k/moshi-q4k-008.bin.part0",
+          "bytes": 268435456
+        },
+        {
+          "key": "moshi/moshika-q4k/moshi-q4k-008.bin.part1",
+          "bytes": 165896704
+        }
+      ]
+    }
+  ]
+}

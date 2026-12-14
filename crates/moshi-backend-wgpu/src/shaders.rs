@@ -797,8 +797,12 @@ fn embed_add(@builtin(global_invocation_id) gid: vec3<u32>) {
 /// 6 = proj `array<f32>`, 7 = out `array<f32>` (read_write),
 /// 8 = params uniform `{ dim, num_streams, row_bytes, token_off,
 /// shard_end0, shard_end1, shard_end2, add_proj, proj_off, out_off,
-/// _pad0, _pad1 }`. 8 storage bindings = the WebGPU default
-/// `max_storage_buffers_per_shader_stage`.
+/// forced_token_plus1, _pad1 }`. 8 storage bindings = the WebGPU
+/// default `max_storage_buffers_per_shader_stage`.
+/// `forced_token_plus1 != 0` overrides the token read for every
+/// stream with `forced_token_plus1 - 1`: the depformer forced-pad
+/// warmup (slices 1.. embed audio pad during the first
+/// acoustic-delay steps) without a host sync mid-frame.
 ///
 /// Dispatch: `geometry::elementwise_workgroups(dim)`. Each thread
 /// dequantizes element `gid.x` of every stream's row (block
@@ -808,7 +812,7 @@ pub const EMBED_GATHER_Q8_SHARDED_WGSL: &str = r#"
 struct Params {
     dim: u32, num_streams: u32, row_bytes: u32, token_off: u32,
     shard_end0: u32, shard_end1: u32, shard_end2: u32, add_proj: u32,
-    proj_off: u32, out_off: u32, _pad0: u32, _pad1: u32,
+    proj_off: u32, out_off: u32, forced_token_plus1: u32, _pad1: u32,
 };
 
 @group(0) @binding(0) var<storage, read> shard0: array<u32>;
@@ -843,7 +847,9 @@ fn embed_gather_q8_sharded(@builtin(global_invocation_id) gid: vec3<u32>) {
     let block = gid.x / 32u;
     let within = gid.x % 32u;
     for (var s = 0u; s < p.num_streams; s = s + 1u) {
-        let global_row = stream_offsets[s] + tokens[p.token_off + s];
+        var token = tokens[p.token_off + s];
+        if (p.forced_token_plus1 != 0u) { token = p.forced_token_plus1 - 1u; }
+        let global_row = stream_offsets[s] + token;
         var shard = 3u;
         var local_row = global_row - p.shard_end2;
         if (global_row < p.shard_end0) {

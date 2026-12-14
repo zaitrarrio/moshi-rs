@@ -12,8 +12,36 @@
 //! [`smoke`] returning [`WgpuError::NoAdapter`] gracefully is the path
 //! exercised there; the same code runs for real on GPU hardware.
 
+use crate::forward::ForwardConfig;
+use crate::plan::GpuForwardOptions;
 use crate::shaders::{KernelShader, ALL_KERNELS};
+use crate::shard_upload::{assess_capability, CapabilityLimits, CapabilityReport};
 use crate::{Result, WgpuError};
+
+/// True when this environment can create a wgpu instance at all.
+/// On wasm32, wgpu's WebGPU backend **panics** inside
+/// `Instance::new` when `navigator.gpu` is absent (verified in
+/// Node: `RuntimeError: unreachable` from the wgpu dispatch
+/// layer), so every entry point checks first and fails closed
+/// with a named reason instead of trapping the tab/worker.
+pub fn webgpu_available() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let global = js_sys::global();
+        let navigator = match js_sys::Reflect::get(&global, &"navigator".into()) {
+            Ok(n) if !n.is_undefined() && !n.is_null() => n,
+            _ => return false,
+        };
+        match js_sys::Reflect::get(&navigator, &"gpu".into()) {
+            Ok(gpu) => !gpu.is_undefined() && !gpu.is_null(),
+            Err(_) => false,
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        true
+    }
+}
 
 /// What [`smoke`] / [`WgpuBackend::new_async`] found and built.
 #[derive(Debug, Clone)]
@@ -50,6 +78,11 @@ impl WgpuBackend {
     /// Async constructor (browser + desktop). On native targets callers
     /// may block with [`Self::new_blocking`]; on wasm32 await from JS.
     pub async fn new_async() -> Result<Self> {
+        if !webgpu_available() {
+            return Err(WgpuError::NoAdapter(
+                "navigator.gpu is absent (WebGPU not available in this browser)".into(),
+            ));
+        }
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::all(),
             flags: wgpu::InstanceFlags::default(),
@@ -161,6 +194,64 @@ fn make_pipeline(device: &wgpu::Device, kernel: &KernelShader) -> wgpu::ComputeP
         compilation_options: wgpu::PipelineCompilationOptions::default(),
         cache: None,
     })
+}
+
+impl From<&wgpu::Limits> for CapabilityLimits {
+    fn from(l: &wgpu::Limits) -> Self {
+        Self {
+            max_buffer_size: l.max_buffer_size,
+            max_storage_buffer_binding_size: l.max_storage_buffer_binding_size,
+            max_storage_buffers_per_shader_stage: l.max_storage_buffers_per_shader_stage,
+            max_compute_workgroups_per_dimension: l.max_compute_workgroups_per_dimension,
+            max_compute_workgroup_size_x: l.max_compute_workgroup_size_x,
+            max_uniform_buffer_binding_size: l.max_uniform_buffer_binding_size,
+        }
+    }
+}
+
+/// Probe adapter capability for `config` without creating a device
+/// or allocating anything: request an adapter (WebGPU in the
+/// browser, native backends on desktop) and assess its limits.
+/// Never errors — no adapter is a `supported: false` report with
+/// the reason, which is what the browser UI displays.
+pub async fn probe_capability(
+    config: &ForwardConfig,
+    options: GpuForwardOptions,
+) -> CapabilityReport {
+    if !webgpu_available() {
+        return assess_capability(config, options, None);
+    }
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::all(),
+        flags: wgpu::InstanceFlags::default(),
+        memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
+        backend_options: wgpu::BackendOptions::default(),
+        display: None,
+    });
+    match instance
+        .request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+            apply_limit_buckets: false,
+        })
+        .await
+    {
+        Ok(adapter) => {
+            let info = adapter.get_info();
+            let name = if info.name.is_empty() {
+                format!("{:?}", info.backend)
+            } else {
+                info.name
+            };
+            assess_capability(
+                config,
+                options,
+                Some((&name, CapabilityLimits::from(&adapter.limits()))),
+            )
+        }
+        Err(_) => assess_capability(config, options, None),
+    }
 }
 
 /// Headless smoke check: init a device and create every pipeline the

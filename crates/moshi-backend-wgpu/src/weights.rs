@@ -22,7 +22,10 @@
 //!   `gating.linear_out.weight`
 //!
 //! Raw-block policy: a tensor already in the wanted quant format
-//! (Q8_0 embeddings always; matrices in `config.quant`) is uploaded
+//! (Q8_0 embeddings and output heads always; matrices in
+//! `config.quant` — so a Q8 checkpoint into a Q4_K config converts
+//! only the matrices and keeps embeddings/heads raw, exactly the
+//! shard policy) is uploaded
 //! as its raw ggml blocks — no dequantize/requantize roundtrip, so
 //! GPU values are bit-identical to the checkpoint. A tensor in any
 //! other supported type (F32/F16/BF16/Q8_0/Q4_K) is dequantized
@@ -387,7 +390,7 @@ impl<S: TensorSource> WeightProvider for GgufProvider<'_, S> {
             "text_linear.weight",
             self.config.text_out_vocab,
             self.config.temporal.d_model,
-            self.config.quant,
+            self.config.head_quant(),
         )
     }
 
@@ -414,7 +417,7 @@ impl<S: TensorSource> WeightProvider for GgufProvider<'_, S> {
                 &format!("{p}.linear_out.weight"),
                 cfg.audio_vocab - 1,
                 dd,
-                cfg.quant,
+                cfg.head_quant(),
             )?,
         })
     }
@@ -549,7 +552,7 @@ mod tests {
             &mut owned,
             "text_linear.weight".into(),
             &w.text_head,
-            quant_ty,
+            GgufType::Q8_0, // heads always Q8 (mixed policy)
         );
         for (s, slice) in w.depth_slices.iter().enumerate() {
             push_matrix(
@@ -571,7 +574,7 @@ mod tests {
                 &mut owned,
                 format!("depformer.{s}.linear_out.weight"),
                 &slice.linear_out,
-                quant_ty,
+                GgufType::Q8_0, // heads always Q8 (mixed policy)
             );
         }
         let tensors: Vec<TensorData<'_>> = owned
@@ -625,6 +628,47 @@ mod tests {
             weights.temporal_blocks[0].gate_up.bytes
         );
         assert_eq!(provider.converted_tensors(), 0);
+    }
+
+    #[test]
+    fn gguf_roundtrip_medium_mixed_q4_matrices_q8_heads() {
+        // The browser shard layout through the GGUF path: Q4_K
+        // matrices, Q8_0 embeddings/heads, f32 norms. Raw blocks
+        // everywhere -> zero conversions, byte-identical tensors,
+        // identical CPU step.
+        let cfg = ForwardConfig::medium(QuantKind::Q4_K);
+        let weights = ForwardWeights::generate(cfg, 23).unwrap();
+        // Head byte lengths prove Q8 (34 B/32), not Q4_K (144 B/256).
+        assert_eq!(
+            weights.text_head.bytes.len(),
+            cfg.text_out_vocab * (cfg.temporal.d_model / 32) * 34
+        );
+        assert_eq!(
+            weights.depth_slices[0].linear_out.bytes.len(),
+            (cfg.audio_vocab - 1) * (cfg.depth.d_model / 32) * 34
+        );
+        assert_eq!(
+            weights.temporal_blocks[0].qkv.bytes.len(),
+            3 * cfg.temporal.d_model * (cfg.temporal.d_model / 256) * 144
+        );
+        let bytes = weights_to_gguf(&weights);
+        let file = GgufFile::parse(&bytes).unwrap();
+        let (loaded, report) = load_forward_weights(&file, cfg).unwrap();
+        assert_eq!(report.converted, 0, "mixed raw path must not convert");
+        assert_eq!(loaded.text_head, weights.text_head);
+        assert_eq!(
+            loaded.depth_slices[3].linear_out,
+            weights.depth_slices[3].linear_out
+        );
+        assert_eq!(
+            loaded.temporal_blocks[1].gate_up.bytes,
+            weights.temporal_blocks[1].gate_up.bytes
+        );
+        let mut a = CpuForward::new(&weights);
+        let mut b = CpuForward::new(&loaded);
+        let input = FrameInput::pad(&cfg);
+        let opts = StepOptions { read_logits: true };
+        assert_eq!(a.step(&input, opts).unwrap(), b.step(&input, opts).unwrap());
     }
 
     #[test]

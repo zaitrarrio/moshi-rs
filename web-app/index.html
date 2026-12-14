@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>moshi-rs — conversation</title>
-<meta name="description" content="moshi-rs full implementation app: real Mimi codec in the browser, tiny synthetic duplex brain, Moshi 7B slot. No Burn, no Candle.">
+<meta name="description" content="moshi-rs full implementation app: real Mimi codec in the browser, tiny synthetic duplex brain, capability-gated Moshi 7B WebGPU mode. No Burn, no Candle.">
 <style>
 :root{
   --bg:#0b0e14; --panel:#131824; --panel2:#1a2132; --line:#26304a;
@@ -100,10 +100,15 @@ footer{color:var(--muted);font-size:13px;text-align:center;margin-top:24px}
 </header>
 
 <div class="banner"><b>Honest status:</b> the <b>Mimi codec is real</b> and runs in your browser
-once you download its 385&nbsp;MB checkpoint below. The brain is still the <b>tiny synthetic
-engine</b> — the 7B Moshi model does not run in the browser yet (see its slot below for exact
-blockers). Codec CPU cost is above the 80&nbsp;ms frame budget on most hardware, so expect
-lag and dropped frames; the trace shows it rather than hiding it. Headphones recommended.</div>
+once you download its 385&nbsp;MB checkpoint below. The <b>7B mode is capability-gated</b>:
+it enables only if this browser's WebGPU adapter/limits pass, Mimi is loaded, and the
+4.556&nbsp;GB Q4_K shards are published, downloaded on your tap, SHA-256 verified, and loaded
+into the GPU — otherwise it stays disabled with the exact reason below, never fake-enabled.
+Until then the brain is the <b>tiny synthetic engine</b>. The 7B path is
+<b>device-verification pending</b> (not yet run on a real GPU): desktop Chrome/Edge with
+discrete/Apple-Silicon GPU target; phone likely cannot hold ~6.1GB GPU resident. Codec CPU cost
+is above the 80&nbsp;ms frame budget on most hardware, so expect lag and dropped frames;
+the trace shows it rather than hiding it. Headphones recommended.</div>
 
 <section class="card" aria-label="Mode">
   <div class="modes">
@@ -117,10 +122,10 @@ lag and dropped frames; the trace shows it rather than hiding it. Headphones rec
       <h3>Tiny duplex</h3>
       <p>Mimi tokens → tiny synthetic engine → Mimi decode. Full loop shape, noise brain.</p>
     </button>
-    <button class="mode" id="mode-7b" disabled>
-      <span class="tag blocked">Blocked</span>
+    <button class="mode" id="mode-7b" aria-pressed="false" disabled>
+      <span class="tag blocked" id="mode-7b-tag">Checking…</span>
       <h3>Moshi 7B</h3>
-      <p>Real conversation. Disabled — Q4_K shards unpublished, mixed-quant GPU forward unwired/unverified (exact blockers below).</p>
+      <p id="mode-7b-desc">Real conversation. Checking WebGPU capability and shard manifest…</p>
     </button>
   </div>
 
@@ -140,6 +145,10 @@ lag and dropped frames; the trace shows it rather than hiding it. Headphones rec
       <span>lag <b id="st-lag">0 ms</b></span>
       <span>last frame <b id="st-last">—</b></span>
       <span>underruns <b id="st-under">0</b></span>
+      <span>7B step <b id="st-step">—</b></span>
+      <span>GPU resident <b id="st-resident">—</b></span>
+      <span>adapter <b id="st-adapter">—</b></span>
+      <span>shards <b id="st-shards">—</b></span>
     </div>
   </div>
 </section>
@@ -151,12 +160,13 @@ lag and dropped frames; the trace shows it rather than hiding it. Headphones rec
     <i style="background:#5eead4"></i>encode
     <i style="background:#818cf8"></i>engine
     <i style="background:#fbbf24"></i>decode
-    <i style="background:#f87171"></i>barge-in</div>
+    <i style="background:#f87171"></i>barge-in
+    <span style="margin-left:12px">engine segment = tiny step, or Moshi7B.step in 7B mode; frames over 80 ms drop stale queued frames (counted above)</span></div>
 </section>
 
 <section class="card" aria-label="Transcript">
   <h2>Inner monologue <span style="color:var(--muted);font-weight:400" id="transcript-note">— synthetic text tokens (download the tokenizer below to detokenize)</span></h2>
-  <div id="transcript"><span style="color:var(--muted)">Start Tiny duplex and talk — sampled text tokens stream here.</span></div>
+  <div id="transcript"><span style="color:var(--muted)">Start Tiny duplex (or Moshi 7B, when enabled) and talk — inner-monologue text tokens stream here.</span></div>
   <div id="tokens" style="margin-top:10px">user tokens: —<br>own tokens: —</div>
 </section>
 
@@ -181,12 +191,23 @@ lag and dropped frames; the trace shows it rather than hiding it. Headphones rec
     <button class="btn" disabled>Unavailable</button>
   </div>
   <div class="row">
-    <div><b>Moshi 7B Q4_K shards</b> <span class="meta">4.556 GB · 9 shards ≤512 MiB · embeddings/heads Q8_0, matrices Q4_K</span>
-      <div class="meta" id="moshi-status">checking shard plan…</div>
-      <div class="meta">Exact blockers for browser 7B:</div>
-      <ul class="meta" id="moshi-blockers" style="margin:4px 0 0;padding-left:18px"></ul></div>
-    <button class="btn" id="moshi-btn" disabled title="Shards not published; 7B start blocked — see blockers">Blocked</button>
+    <div><b>WebGPU capability (7B gate)</b>
+      <div class="meta" id="cap-status">checking adapter + limits…</div>
+      <div class="meta">Desktop Chrome/Edge with discrete/Apple-Silicon GPU target; phone likely cannot hold ~6.1GB GPU resident.</div></div>
   </div>
+  <div class="row">
+    <div><b>Moshi 7B Q4_K shards</b> <span class="meta" id="moshi-plan">4.556 GB · 9 shards ≤512 MiB · embeddings/heads Q8_0, matrices Q4_K</span>
+      <div class="meta" id="moshi-status">checking shard manifest…</div>
+      <div class="meta">Tap-only download (4.556 GB warning on tap), per-shard SHA-256 against the pinned manifest,
+        streamed shard-by-shard into the GPU and released from JS heap. Cache API persistence is best-effort:
+        quota/eviction failures are shown, and cached shards are reused on retry (resume is shard-granular).</div>
+      <ul class="meta" id="moshi-shard-list" style="margin:4px 0 0;padding-left:18px"></ul>
+      <div class="meta">Exact blockers / gate reasons:</div>
+      <ul class="meta" id="moshi-blockers" style="margin:4px 0 0;padding-left:18px"></ul></div>
+    <button class="btn" id="moshi-btn" disabled>Checking…</button>
+  </div>
+  <progress id="moshi-progress" value="0" max="1" hidden></progress>
+  <div class="meta" id="moshi-error" style="color:var(--bad);white-space:pre-wrap;word-break:break-word"></div>
   <div class="row">
     <div class="meta">Cached weights live in your browser's Cache API. Nothing downloads automatically.</div>
     <button class="btn" id="clear-cache">Clear cache</button>
@@ -204,7 +225,7 @@ lag and dropped frames; the trace shows it rather than hiding it. Headphones rec
     <div><label>Top-k <output id="topk-out">off</output></label>
       <input type="range" id="topk" min="0" max="100" step="1" value="0"></div>
   </div>
-  <p class="meta" style="font-size:13px;color:var(--muted)">Temperature/top-k wire into the tiny engine's sampler today, and into Moshi sampling when the 7B path lands.</p>
+  <p class="meta" style="font-size:13px;color:var(--muted)">Temperature/top-k wire into the tiny engine's sampler today. They are <b>not</b> wired to 7B sampling — the Moshi7B WASM contract exposes no sampling setter yet.</p>
 </section>
 
 <footer>moshi-rs v0.3 · audio never leaves your device · <a href="https://moshi-rs-test.maximalize.workers.dev" style="color:var(--accent)">diagnostics page</a></footer>
