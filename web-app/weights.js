@@ -1,5 +1,12 @@
-// Weights manager: explicit-tap downloads only, Cache API persistence,
-// size + SHA-256 verification. Nothing downloads automatically.
+// Weights manager: explicit-tap downloads only, size + SHA-256
+// verification, best-effort Cache API persistence. Nothing downloads
+// automatically.
+//
+// Memory discipline (iPhone tabs die otherwise): the checkpoint is
+// streamed in 32 MiB Range chunks into ONE preallocated Uint8Array.
+// No chunks array, no assembly copy, no slice copy for the cache.
+// Cache persistence is best-effort — a QuotaExceededError on put()
+// must never fail a download that already verified.
 export const MIMI = {
   id: 'mimi',
   name: 'Mimi codec checkpoint',
@@ -10,10 +17,26 @@ export const MIMI = {
   cache: 'moshi-rs-weights-v1',
 };
 
+const CHUNK = 32 * 1024 * 1024;
+const STALL_MS = 30000;   // no bytes for this long -> abort + retry chunk
+const MAX_TRIES = 4;
+
+const hasCaches = () => typeof caches !== 'undefined';
+
 export async function mimiCached() {
-  if (!('caches' in window)) return false;
+  if (!hasCaches()) return false;
   const cache = await caches.open(MIMI.cache);
   return !!(await cache.match(MIMI.url));
+}
+
+export async function storageInfo() {
+  try {
+    const s = globalThis.navigator?.storage;
+    if (!s?.estimate) return null;
+    const { usage = 0, quota = 0 } = await s.estimate();
+    const persisted = s.persisted ? await s.persisted().catch(() => false) : false;
+    return { usage, quota, persisted };
+  } catch { return null; }
 }
 
 async function sha256Hex(buf) {
@@ -21,50 +44,156 @@ async function sha256Hex(buf) {
   return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
 }
 
-/// Download (or read from cache) the Mimi checkpoint. onProgress(frac, label).
-/// Returns ArrayBuffer verified by size + SHA-256.
-export async function fetchMimi(onProgress) {
-  const cache = 'caches' in window ? await caches.open(MIMI.cache) : null;
-  if (cache) {
-    const hit = await cache.match(MIMI.url);
-    if (hit) {
-      onProgress(0.9, 'reading from cache…');
-      const buf = await hit.arrayBuffer();
-      if (buf.byteLength === MIMI.size) return buf;
-      await cache.delete(MIMI.url); // corrupt entry, refetch
+function stageError(stage, err) {
+  const e = new Error(`${stage}: ${err?.name ? err.name + ': ' : ''}${err?.message || err}`);
+  e.stage = stage;
+  e.cause = err;
+  return e;
+}
+
+/// Fetch bytes [start, end] into out at offset start. Retries the chunk
+/// on network failure/stall. Returns bytes written.
+async function fetchChunk(out, start, end, onBytes) {
+  let lastErr;
+  for (let attempt = 1; attempt <= MAX_TRIES; attempt++) {
+    const ctl = new AbortController();
+    let stallTimer = null;
+    const armStall = () => {
+      clearTimeout(stallTimer);
+      stallTimer = setTimeout(() => ctl.abort(new Error(`stalled: no bytes for ${STALL_MS / 1000}s`)), STALL_MS);
+    };
+    try {
+      armStall();
+      const res = await fetch(MIMI.url, {
+        headers: { Range: `bytes=${start}-${end}` },
+        signal: ctl.signal,
+      });
+      if (res.status !== 206 && !(res.status === 200 && start === 0)) {
+        throw new Error(`HTTP ${res.status} for range ${start}-${end}`);
+      }
+      const want = end - start + 1;
+      if (!res.body?.getReader) {
+        // Older Safari: no readable stream. Buffer the chunk whole.
+        const buf = new Uint8Array(await res.arrayBuffer());
+        if (buf.length < want) throw new Error(`short chunk: ${buf.length} < ${want}`);
+        out.set(buf.subarray(0, want), start);
+        onBytes(want);
+        return want;
+      }
+      const reader = res.body.getReader();
+      let got = 0;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        armStall();
+        const take = Math.min(value.length, want - got);
+        out.set(value.subarray(0, take), start + got);
+        got += take;
+        onBytes(take);
+        if (got >= want) { reader.cancel().catch(() => {}); break; }
+      }
+      if (got < want) throw new Error(`short chunk: ${got} < ${want} bytes`);
+      return got;
+    } catch (err) {
+      lastErr = err;
+      if (attempt < MAX_TRIES) {
+        onBytes(0, `chunk ${start}-${end} attempt ${attempt} failed (${err.message || err}) — retrying…`);
+        await new Promise((r) => setTimeout(r, 1000 * attempt));
+      }
+    } finally {
+      clearTimeout(stallTimer);
     }
   }
-  const res = await fetch(MIMI.url);
-  if (!res.ok) throw new Error(`download failed: HTTP ${res.status}`);
-  const reader = res.body.getReader();
-  const chunks = [];
-  let received = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    chunks.push(value);
-    received += value.length;
-    onProgress(received / MIMI.size * 0.9,
-      `downloading ${(received / 1048576).toFixed(0)} / ${(MIMI.size / 1048576).toFixed(0)} MB`);
+  throw stageError(`download chunk ${start}-${end}`, lastErr);
+}
+
+/// Download (or read from cache) the Mimi checkpoint.
+/// onProgress(frac, label). Returns ArrayBuffer verified by size +
+/// SHA-256. Cache write failure is reported in the label, never fatal.
+export async function fetchMimi(onProgress) {
+  const mb = (n) => (n / 1048576).toFixed(0);
+  let cache = null;
+  if (hasCaches()) {
+    try { cache = await caches.open(MIMI.cache); } catch { cache = null; }
   }
-  const buf = new Uint8Array(received);
-  let off = 0;
-  for (const c of chunks) { buf.set(c, off); off += c.length; }
-  if (buf.byteLength !== MIMI.size) {
-    throw new Error(`size mismatch: got ${buf.byteLength}, expected ${MIMI.size}`);
-  }
-  onProgress(0.95, 'verifying SHA-256…');
-  const hash = await sha256Hex(buf.buffer);
-  if (hash !== MIMI.sha256) throw new Error(`SHA-256 mismatch: ${hash}`);
   if (cache) {
-    await cache.put(MIMI.url, new Response(buf.buffer.slice(0), {
-      headers: { 'Content-Type': 'application/octet-stream' },
-    }));
+    try {
+      const hit = await cache.match(MIMI.url);
+      if (hit) {
+        onProgress(0.05, 'reading from cache…');
+        const buf = await hit.arrayBuffer();
+        if (buf.byteLength === MIMI.size) {
+          onProgress(0.9, 'verifying cached SHA-256…');
+          if (await sha256Hex(buf) === MIMI.sha256) {
+            onProgress(1, 'verified (from cache)');
+            return buf;
+          }
+        }
+        await cache.delete(MIMI.url).catch(() => {}); // corrupt entry, refetch
+        onProgress(0, 'cached copy invalid — downloading fresh…');
+      }
+    } catch (err) {
+      onProgress(0, `cache read failed (${err.message || err}) — downloading…`);
+    }
   }
-  onProgress(1, 'verified');
-  return buf.buffer;
+
+  // Best-effort: ask for persistent storage + check quota headroom so
+  // we can skip a doomed 385 MB cache.put instead of dying on it.
+  let cacheWorthTrying = !!cache;
+  try {
+    const s = globalThis.navigator?.storage;
+    if (s?.persist) await s.persist().catch(() => false);
+    const info = await storageInfo();
+    if (info && info.quota > 0 && info.quota - info.usage < MIMI.size * 1.1) {
+      cacheWorthTrying = false;
+      onProgress(0, `storage quota ${mb(info.quota)} MB too small to cache — download will load without caching`);
+    }
+  } catch { /* best-effort only */ }
+
+  const out = new Uint8Array(MIMI.size);
+  let received = 0;
+  const onBytes = (n, note) => {
+    received += n;
+    onProgress(received / MIMI.size * 0.9,
+      note || `downloading ${mb(received)} / ${mb(MIMI.size)} MB`);
+  };
+  for (let start = 0; start < MIMI.size; start += CHUNK) {
+    const end = Math.min(start + CHUNK, MIMI.size) - 1;
+    const before = received;
+    await fetchChunk(out, start, end, onBytes);
+    received = before + (end - start + 1); // exact, despite retry double-count
+    onProgress(received / MIMI.size * 0.9, `downloading ${mb(received)} / ${mb(MIMI.size)} MB`);
+  }
+
+  onProgress(0.95, 'verifying SHA-256…');
+  let hash;
+  try {
+    hash = await sha256Hex(out.buffer);
+  } catch (err) {
+    throw stageError('SHA-256 verify', err);
+  }
+  if (hash !== MIMI.sha256) {
+    throw new Error(`SHA-256 mismatch: got ${hash}, expected ${MIMI.sha256}`);
+  }
+
+  if (cache && cacheWorthTrying) {
+    onProgress(0.98, 'verified — caching for next time…');
+    try {
+      await cache.put(MIMI.url, new Response(out, {
+        headers: { 'Content-Type': 'application/octet-stream' },
+      }));
+      onProgress(1, 'verified + cached');
+    } catch (err) {
+      // Quota on iOS is the expected case. The bytes are verified and
+      // in memory — load proceeds; only persistence is lost.
+      onProgress(1, `verified — caching failed (${err.name || 'Error'}: ${err.message || err}); loading anyway, will re-download next visit`);
+    }
+  } else {
+    onProgress(1, 'verified');
+  }
+  return out.buffer;
 }
 
 export async function clearWeights() {
-  if ('caches' in window) await caches.delete(MIMI.cache);
+  if (hasCaches()) await caches.delete(MIMI.cache);
 }

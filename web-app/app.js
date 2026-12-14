@@ -2,7 +2,7 @@
 // Backpressure: at most 2 frames queued for the worker; older frames are
 // dropped and counted, lag is shown. Codec CPU cost exceeds the 80 ms
 // budget on most hardware today — the UI says so instead of hiding it.
-import { MIMI, mimiCached, fetchMimi, clearWeights } from './weights.js';
+import { MIMI, mimiCached, fetchMimi, clearWeights, storageInfo } from './weights.js';
 
 const $ = (id) => document.getElementById(id);
 const stateEl = $('state'), talkBtn = $('talk');
@@ -52,7 +52,12 @@ function startWorker() {
       inFlight = false;
       setState(`error (${m.for}): ${m.message}`);
       $('mimi-progress').hidden = true;
-      if (m.for === 'load-mimi') { $('mimi-btn').disabled = false; $('mimi-btn').textContent = 'Retry download & load'; }
+      if (m.for === 'load-mimi') {
+        $('mimi-btn').disabled = false;
+        $('mimi-btn').textContent = 'Retry download & load';
+        $('mimi-status').textContent = 'download verified but WASM load failed';
+        $('mimi-error').textContent = `last error [wasm load-mimi]: ${m.message}`;
+      }
       pump();
     }
   };
@@ -197,6 +202,12 @@ $('topk').addEventListener('input', sendSampling);
 
 // ---------- weights ----------
 async function refreshMimiStatus() {
+  const info = await storageInfo().catch(() => null);
+  if (info) {
+    const mb = (n) => (n / 1048576).toFixed(0);
+    $('storage-info').textContent =
+      `browser storage: ${mb(info.usage)} MB used / ${mb(info.quota)} MB quota${info.persisted ? ' · persistent' : ''}`;
+  }
   if (mimiLoaded) return;
   const cached = await mimiCached().catch(() => false);
   $('mimi-status').textContent = cached
@@ -207,17 +218,24 @@ async function refreshMimiStatus() {
 $('mimi-btn').addEventListener('click', async () => {
   const btn = $('mimi-btn'), prog = $('mimi-progress');
   btn.disabled = true;
+  btn.textContent = 'Downloading…';
   prog.hidden = false; prog.value = 0;
+  $('mimi-error').textContent = '';
+  let lastLabel = 'starting…';
   try {
     const buf = await fetchMimi((frac, label) => {
       prog.value = frac;
+      lastLabel = label;
       $('mimi-status').textContent = label;
     });
-    $('mimi-status').textContent = 'verified — loading into WASM…';
+    $('mimi-status').textContent = `${lastLabel} — loading into WASM…`;
     worker.postMessage({ type: 'load-mimi', bytes: buf }, [buf]);
   } catch (err) {
-    $('mimi-status').textContent = `failed: ${err.message || err}`;
+    $('mimi-status').textContent = 'download failed — tap retry';
+    $('mimi-error').textContent =
+      `last error [${err.stage || 'download'}]: ${err.name || 'Error'}: ${err.message || err}`;
     btn.disabled = false;
+    btn.textContent = 'Retry download & load';
     prog.hidden = true;
   }
 });

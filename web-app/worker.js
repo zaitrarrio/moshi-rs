@@ -16,7 +16,11 @@ onmessage = async (e) => {
   try {
     if (msg.type === 'load-mimi') {
       const t0 = performance.now();
-      app.load_mimi(new Uint8Array(msg.bytes));
+      const bytes = new Uint8Array(msg.bytes);
+      if (bytes.length !== 384644900) {
+        throw new Error(`checkpoint bytes ${bytes.length}, expected 384644900`);
+      }
+      app.load_mimi(bytes);
       postMessage({ type: 'mimi-loaded', ms: performance.now() - t0,
         status: JSON.parse(app.status()) });
     } else if (msg.type === 'sampling') {
