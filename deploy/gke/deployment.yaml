@@ -1,0 +1,130 @@
+# Moshi session pods on GKE Autopilot, NVIDIA L4, GKE Sandbox (gVisor)
+# so Pod snapshots can checkpoint CPU+GPU memory after weights are
+# resident and a warmup frame has run. See README.md in this directory.
+#
+# One pod = one session. A session is stateful for its whole life
+# (KV cache, depformer state, Mimi streaming state), so pods are never
+# shared between sessions and never rescheduled mid-session: scale-out
+# adds pods, scale-in must drain (see preStop / grace period below).
+#
+# HONEST STATE (2026-12-14): moshi-rs has no CUDA session-server binary
+# yet. The image (Dockerfile in this directory) currently packages
+# moshi-cli as a placeholder so the manifests can be validated; the
+# /readyz contract below is what the real server must implement.
+# Do not apply this expecting a working voice endpoint. Blockers are
+# listed in README.md.
+#
+# Before applying for real: replace IMAGE, create the auth secret, and
+# set MODEL_URL (or bake weights into the image / mount at /models).
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: moshi
+  labels: { app: moshi }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: moshi
+  labels: { app: moshi }
+spec:
+  # Start at 1: warm this replica (weights loaded, warmup frame run,
+  # NO session attached), take the Pod snapshot, confirm it is Ready,
+  # THEN let the autoscaler scale. Replicas created before the
+  # snapshot exists cold-start (image pull + ~8.6 GB weight load)
+  # instead of restoring.
+  #
+  # Scale-to-zero: there is no honest HPA metric for "sessions
+  # waiting" until the session server / a session broker exists.
+  # Planned: KEDA ScaledObject (minReplicaCount: 0) on a broker queue
+  # depth or external metric, maxReplicaCount bounded by L4 quota.
+  # Until then scale manually:
+  #   kubectl scale deployment/moshi --replicas=N
+  # Idle cost at 0 replicas is the cluster fee only (see README.md).
+  replicas: 1
+  selector:
+    matchLabels: { app: moshi }
+  template:
+    metadata:
+      labels: { app: moshi }
+    spec:
+      serviceAccountName: moshi
+      # Required for Pod snapshots. On Autopilot, L4 is one of the
+      # GPUs supported under GKE Sandbox.
+      runtimeClassName: gvisor
+      nodeSelector:
+        cloud.google.com/gke-accelerator: nvidia-l4
+        cloud.google.com/gke-accelerator-count: "1"
+      # A session may run 30 min (MOSHI_MAX_SESSION_SECS below).
+      # Grace must cover draining the live session, or scale-in /
+      # node upgrade kills a call mid-sentence. Trade-off: a draining
+      # pod holds its L4 node (and its ~$0.77/hr) for up to the grace
+      # period. Lower this if sessions get shorter.
+      terminationGracePeriodSeconds: 1860
+      containers:
+        - name: moshi
+          # Build/publish deploy/gke/Dockerfile first; placeholder
+          # until the CUDA session server lands (see header).
+          image: ghcr.io/zaitrarrio/moshi-rs:cuda
+          ports:
+            - containerPort: 8998
+          env:
+            - { name: MOSHI_PORT, value: "8998" }
+            - { name: MOSHI_MODEL_DIR, value: "/models" }
+            # Session length cap. Upstream Kyutai caps a session at
+            # 4500 steps = 360 s; our target product session is
+            # 30 min = 1800 s = 22500 steps at 12.5 Hz. KV cache must
+            # be sized/windowed for this (see README.md blockers);
+            # raising the cap without the KV work just OOMs later.
+            - { name: MOSHI_MAX_SESSION_SECS, value: "1800" }
+            - name: AUTH_TOKEN
+              valueFrom:
+                secretKeyRef: { name: moshi, key: auth-token }
+            # - { name: MODEL_URL, value: "https://.../moshika-q8.tar" }
+          resources:
+            limits:
+              nvidia.com/gpu: 1
+            requests:
+              # g2-standard-4 class: 4 vCPU / 16 GiB / 1x L4 (24 GB).
+              cpu: "4"
+              memory: "16Gi"
+              # Weights land in emptyDir on first start (Q8 GGUF
+              # 8.17 GB + Mimi 0.39 GB); the snapshot also captures
+              # rootfs/emptyDir, so restored replicas skip the
+              # download. Size for weights + snapshot restore.
+              ephemeral-storage: "32Gi"
+          # /readyz must only pass after weights are resident on GPU
+          # AND a warmup frame has run — a pod that is merely
+          # listening would take a session and stall it on first
+          # frame. Restored replicas should pass in seconds; the
+          # generous threshold only matters for the first
+          # (snapshot-source) pod's cold start.
+          readinessProbe:
+            httpGet: { path: /readyz, port: 8998 }
+            periodSeconds: 5
+            failureThreshold: 60
+          # Liveness is process-only (/healthz): never kill a pod
+          # mid-session because a frame ran long.
+          livenessProbe:
+            httpGet: { path: /healthz, port: 8998 }
+            periodSeconds: 30
+          lifecycle:
+            preStop:
+              exec:
+                # Ask the server to stop accepting new sessions and
+                # let the live one finish (or hand the client a
+                # clean close at the session cap), then wait out
+                # the grace period. Endpoint is part of the server
+                # contract still to implement; `|| true` keeps the
+                # placeholder image from wedging termination.
+                command:
+                  - /bin/sh
+                  - -c
+                  - >-
+                    curl -sf -X POST http://127.0.0.1:8998/admin/drain
+                    || true; sleep 5
+          volumeMounts:
+            - { name: models, mountPath: /models }
+      volumes:
+        - name: models
+          emptyDir: {}

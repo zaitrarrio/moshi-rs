@@ -1,0 +1,56 @@
+# GKE Pod snapshot storage + policy for Moshi session pods.
+# Substitute SNAPSHOT_BUCKET (setup.sh does this with envsubst), then:
+#   kubectl apply -f snapshot.yaml
+# The bucket must be in the cluster's region, with hierarchical
+# namespace + uniform bucket-level access and soft delete disabled
+# (setup.sh creates it that way). The moshi ServiceAccount needs
+# bucketViewer + objectUser on it (setup.sh grants both).
+#
+# Caveats that bite (see README.md for detail):
+# - Snapshot an IDLE pod: weights resident, warmup frame run, NO
+#   session attached. A snapshot taken mid-session would restore
+#   every replica into that session's KV/state, and external
+#   connections close on restore anyway.
+# - gVisor kernel + GPU driver versions must match the snapshot, or
+#   replicas silently cold-start instead of restoring. Whole-pod
+#   matching also hashes the pod spec: any image/weights/spec change
+#   means re-snapshot, or scale-out quietly gets slow again.
+# - The snapshot contains process memory, including AUTH_TOKEN.
+#   Treat the bucket as a secret store; do not widen its IAM.
+apiVersion: podsnapshot.gke.io/v1
+kind: PodSnapshotStorageConfig
+metadata:
+  name: moshi-snapshots
+spec:
+  snapshotStorageConfig:
+    gcs:
+      bucket: "${SNAPSHOT_BUCKET}"
+      path: "moshi"
+      tokenSource: podKSA
+---
+apiVersion: podsnapshot.gke.io/v1
+kind: PodSnapshotPolicy
+metadata:
+  name: moshi
+spec:
+  storageConfigName: moshi-snapshots
+  selector:
+    matchLabels:
+      app: moshi
+  triggerConfig:
+    # The server does not signal snapshot-readiness itself yet, so
+    # snapshots are triggered on demand once a replica is warm and
+    # idle (no session attached):
+    #   kubectl apply -f - <<EOF
+    #   apiVersion: podsnapshot.gke.io/v1
+    #   kind: PodSnapshotManualTrigger
+    #   metadata: { name: moshi-warm, namespace: default }
+    #   spec: { targetPod: <warm-pod-name> }
+    #   EOF
+    type: manual
+    postCheckpoint: resume
+  retentionConfig:
+    # Age out snapshots nobody restored from in a week; a fresh one
+    # is one manual trigger away. Re-snapshot after every image,
+    # weights, or pod-spec change (see header).
+    lastAccessTimeout: 7d

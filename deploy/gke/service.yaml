@@ -1,0 +1,51 @@
+# Session endpoint for Moshi pods.
+#
+# A session is one long-lived WebSocket pinned to one pod for its
+# whole life (up to MOSHI_MAX_SESSION_SECS, 30 min): the connection
+# itself provides the pinning, sessionAffinity below only helps a
+# reconnecting client land back on the same pod. There is no
+# session migration — if the pod dies, the session ends and the
+# client starts a new one on another replica.
+#
+# TLS is assumed to terminate in front of this Service (GKE Gateway
+# / Ingress with a managed certificate, or an external LB); pods
+# speak plain HTTP/WebSocket on 8998 inside the cluster. Do not
+# expose this Service directly to the internet: AUTH_TOKEN checks
+# happen in the server, but the token and audio would cross the
+# wire in cleartext without the TLS hop in front.
+#
+# Load-balancer timeouts must exceed the session cap or the LB
+# severs calls at its default (GKE's default backend timeout is
+# 30 s). The BackendConfig below raises it to 3600 s for the GKE
+# Ingress/Gateway path; whatever fronts this Service needs the
+# equivalent setting, plus WebSocket upgrade passthrough.
+apiVersion: v1
+kind: Service
+metadata:
+  name: moshi
+  annotations:
+    cloud.google.com/backend-config: '{"default": "moshi-backend"}'
+spec:
+  selector: { app: moshi }
+  sessionAffinity: ClientIP
+  sessionAffinityConfig:
+    clientIP:
+      # Match the 30-min session cap so a reconnect within the
+      # session window returns to the same pod.
+      timeoutSeconds: 1800
+  ports:
+    - { port: 8998, targetPort: 8998 }
+---
+# GKE-specific; ignored by other ingress stacks (set their own
+# long-lived-connection timeout instead). timeoutSec must stay
+# above MOSHI_MAX_SESSION_SECS in deployment.yaml.
+apiVersion: cloud.google.com/v1
+kind: BackendConfig
+metadata:
+  name: moshi-backend
+spec:
+  timeoutSec: 3600
+  connectionDraining:
+    # Let live sessions finish when a pod leaves the backend set;
+    # pairs with terminationGracePeriodSeconds in deployment.yaml.
+    drainingTimeoutSec: 1860
