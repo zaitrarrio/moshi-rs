@@ -120,7 +120,7 @@ lag and dropped frames; the trace shows it rather than hiding it. Headphones rec
     <button class="mode" id="mode-7b" disabled>
       <span class="tag blocked">Blocked</span>
       <h3>Moshi 7B</h3>
-      <p>Real conversation. Disabled — embedding sharding + GPU forward verification pending.</p>
+      <p>Real conversation. Disabled — Q4_K shards unpublished, mixed-quant GPU forward unwired/unverified (exact blockers below).</p>
     </button>
   </div>
 
@@ -155,7 +155,7 @@ lag and dropped frames; the trace shows it rather than hiding it. Headphones rec
 </section>
 
 <section class="card" aria-label="Transcript">
-  <h2>Inner monologue <span style="color:var(--muted);font-weight:400">— synthetic text tokens (no detokenizer yet)</span></h2>
+  <h2>Inner monologue <span style="color:var(--muted);font-weight:400" id="transcript-note">— synthetic text tokens (download the tokenizer below to detokenize)</span></h2>
   <div id="transcript"><span style="color:var(--muted)">Start Tiny duplex and talk — sampled text tokens stream here.</span></div>
   <div id="tokens" style="margin-top:10px">user tokens: —<br>own tokens: —</div>
 </section>
@@ -171,15 +171,21 @@ lag and dropped frames; the trace shows it rather than hiding it. Headphones rec
   <div class="meta" id="storage-info"></div>
   <div class="meta" id="mimi-error" style="color:var(--bad);white-space:pre-wrap;word-break:break-word"></div>
   <div class="row">
+    <div><b>Tokenizer</b> <span class="meta">tokenizer_spm_32k_3.model · 0.55 MB · CC-BY-4.0</span>
+      <div class="meta" id="tokenizer-status">checking cache…</div></div>
+    <button class="btn" id="tokenizer-btn">Download &amp; load</button>
+  </div>
+  <div class="row">
     <div><b>Moshi 7B Q8</b> <span class="meta">model.q8.gguf · 8.17 GB</span>
       <div class="meta">Not downloadable here — desktop/Tauri path; browser needs Q4_K shards.</div></div>
     <button class="btn" disabled>Unavailable</button>
   </div>
   <div class="row">
-    <div><b>Moshi 7B Q4_K (browser plan)</b> <span class="meta">~4.4 GB · 9 shards &lt;512 MB</span>
-      <div class="meta">Blocked on: embedding-table sharding (~1.06 GB f32 single buffer),
-        GPU forward hardware verification, GPU-side sampling. See repo roadmap.</div></div>
-    <button class="btn" disabled>Blocked</button>
+    <div><b>Moshi 7B Q4_K shards</b> <span class="meta">4.556 GB · 9 shards ≤512 MiB · embeddings/heads Q8_0, matrices Q4_K</span>
+      <div class="meta" id="moshi-status">checking shard plan…</div>
+      <div class="meta">Exact blockers for browser 7B:</div>
+      <ul class="meta" id="moshi-blockers" style="margin:4px 0 0;padding-left:18px"></ul></div>
+    <button class="btn" id="moshi-btn" disabled title="Shards not published; 7B start blocked — see blockers">Blocked</button>
   </div>
   <div class="row">
     <div class="meta">Cached weights live in your browser's Cache API. Nothing downloads automatically.</div>
@@ -201,7 +207,7 @@ lag and dropped frames; the trace shows it rather than hiding it. Headphones rec
   <p class="meta" style="font-size:13px;color:var(--muted)">Temperature/top-k wire into the tiny engine's sampler today, and into Moshi sampling when the 7B path lands.</p>
 </section>
 
-<footer>moshi-rs v0.2 · audio never leaves your device · <a href="https://moshi-rs-test.maximalize.workers.dev" style="color:var(--accent)">diagnostics page</a></footer>
+<footer>moshi-rs v0.3 · audio never leaves your device · <a href="https://moshi-rs-test.maximalize.workers.dev" style="color:var(--accent)">diagnostics page</a></footer>
 </div>
 <script type="module" src="app.js"></script>
 </body>

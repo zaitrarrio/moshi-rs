@@ -148,6 +148,36 @@ pub fn dequantize_q8_0(bytes: &[u8], n: usize) -> Vec<f32> {
     out
 }
 
+/// Fused Q8_0 dequant-matvec `y = W x` for row-major `W [rows, cols]`
+/// (`cols` a multiple of 32) without materializing f32 weights — the
+/// path that lets the full 7.7B step run from an mmap'd GGUF: peak
+/// extra memory is the output vector, not 4 B/param. Accumulation is
+/// per-32-block partial sums scaled by the block scale, sequential
+/// and deterministic.
+pub fn matvec_q8_0(bytes: &[u8], rows: usize, cols: usize, x: &[f32]) -> Vec<f32> {
+    debug_assert_eq!(x.len(), cols);
+    debug_assert_eq!(cols % Q8_0_BLOCK, 0);
+    let blocks_per_row = cols / Q8_0_BLOCK;
+    debug_assert!(bytes.len() >= rows * blocks_per_row * Q8_0_BLOCK_BYTES);
+    let mut out = Vec::with_capacity(rows);
+    for r in 0..rows {
+        let row = &bytes
+            [r * blocks_per_row * Q8_0_BLOCK_BYTES..(r + 1) * blocks_per_row * Q8_0_BLOCK_BYTES];
+        let mut acc = 0.0f32;
+        for (b, block) in row.as_chunks::<Q8_0_BLOCK_BYTES>().0.iter().enumerate() {
+            let scale = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+            let xs = &x[b * Q8_0_BLOCK..(b + 1) * Q8_0_BLOCK];
+            let mut partial = 0.0f32;
+            for (code, xv) in block[2..].iter().zip(xs) {
+                partial += *code as i8 as f32 * xv;
+            }
+            acc += scale * partial;
+        }
+        out.push(acc);
+    }
+    out
+}
+
 // ---------------------------------------------------------------- Q4_K
 
 /// Unpack the 6-bit `(scale, min)` pair for sub-block `j` (0..8) from
@@ -282,6 +312,51 @@ pub fn dequantize_q4_k(bytes: &[u8], n: usize) -> Vec<f32> {
         }
     }
     out
+}
+
+/// Error of an approximation vs its reference (e.g. Q8-dequantized
+/// weights vs their Q4_K requantization). Accumulated in f64.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct QuantError {
+    pub n: usize,
+    pub cosine: f64,
+    /// Signal-to-noise ratio, `10*log10(||ref||^2 / ||err||^2)` dB.
+    pub snr_db: f64,
+    pub max_abs_err: f64,
+    pub rmse: f64,
+}
+
+pub fn quant_error(reference: &[f32], approx: &[f32]) -> QuantError {
+    assert_eq!(reference.len(), approx.len(), "quant_error length mismatch");
+    let (mut dot, mut ref_sq, mut approx_sq, mut err_sq, mut max_abs) =
+        (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    for (&r, &a) in reference.iter().zip(approx) {
+        let (r, a) = (r as f64, a as f64);
+        dot += r * a;
+        ref_sq += r * r;
+        approx_sq += a * a;
+        err_sq += (r - a) * (r - a);
+        max_abs = max_abs.max((r - a).abs());
+    }
+    QuantError {
+        n: reference.len(),
+        cosine: if ref_sq > 0.0 && approx_sq > 0.0 {
+            dot / (ref_sq.sqrt() * approx_sq.sqrt())
+        } else {
+            1.0
+        },
+        snr_db: if err_sq > 0.0 {
+            10.0 * (ref_sq / err_sq).log10()
+        } else {
+            f64::INFINITY
+        },
+        max_abs_err: max_abs,
+        rmse: if reference.is_empty() {
+            0.0
+        } else {
+            (err_sq / reference.len() as f64).sqrt()
+        },
+    }
 }
 
 #[cfg(test)]
@@ -421,5 +496,29 @@ mod tests {
             .map(|(a, b)| (a - b).abs())
             .fold(0.0, f32::max);
         assert!(err < 0.15, "err {err}");
+    }
+
+    #[test]
+    fn matvec_q8_0_matches_dequant() {
+        let (rows, cols) = (37, 128);
+        let w: Vec<f32> = (0..rows * cols)
+            .map(|i| ((i * 2654435761usize) % 1000) as f32 / 5000.0 - 0.1)
+            .collect();
+        let bytes = quantize_q8_0(&w);
+        let x: Vec<f32> = (0..cols).map(|i| (i as f32 * 0.01).sin()).collect();
+        let fused = matvec_q8_0(&bytes, rows, cols, &x);
+        let deq = dequantize_q8_0(&bytes, rows * cols);
+        for r in 0..rows {
+            let want: f32 = deq[r * cols..(r + 1) * cols]
+                .iter()
+                .zip(&x)
+                .map(|(a, b)| a * b)
+                .sum();
+            assert!(
+                (fused[r] - want).abs() < 1e-5,
+                "row {r}: {} vs {want}",
+                fused[r]
+            );
+        }
     }
 }

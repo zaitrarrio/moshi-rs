@@ -770,6 +770,410 @@ fn embed_add(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 "#;
 
+// ---------------------------------------------------------------------------
+// v0.3 real-weights kernels: sharded Q8_0 embedding gather, f16 KV
+// write/attention, GPU temperature/top-k/top-p sampling. All manual
+// f16 encode/decode (no shader-f16 capability), same as the matvecs.
+// ---------------------------------------------------------------------------
+
+/// Q8_0 embedding gather-sum over a row-sharded table set (v0.3).
+///
+/// One logical table space = concatenation of per-stream tables
+/// (`stream_offsets[s]` = first row of stream `s`), partitioned by
+/// rows into up to 4 shard buffers so no storage binding exceeds the
+/// binding cap (128 MiB default): stock temporal embeddings are
+/// 64,785 rows x 4352 B = 281.9 MB Q8_0 -> 3 shards; the f32 layout
+/// this replaces was a single ~1.06 GB buffer. Unused shard bindings
+/// alias shard 0. `shard_end{0,1,2}` are cumulative global-row ends
+/// of shards 0..2 (shard 3 runs to the total row count).
+///
+/// Also serves the depth embed-add (`num_streams = 1`,
+/// `add_proj = 1`, `token_off` = slice index into the token buffer),
+/// so depth slice-0's text table shards the same way if the cap is
+/// ever below its 34.8 MB.
+///
+/// Bind group 0: 0..3 = shard tables `array<u32>` (packed Q8_0),
+/// 4 = tokens `array<u32>`, 5 = stream_offsets `array<u32>` (rows),
+/// 6 = proj `array<f32>`, 7 = out `array<f32>` (read_write),
+/// 8 = params uniform `{ dim, num_streams, row_bytes, token_off,
+/// shard_end0, shard_end1, shard_end2, add_proj, proj_off, out_off,
+/// _pad0, _pad1 }`. 8 storage bindings = the WebGPU default
+/// `max_storage_buffers_per_shader_stage`.
+///
+/// Dispatch: `geometry::elementwise_workgroups(dim)`. Each thread
+/// dequantizes element `gid.x` of every stream's row (block
+/// `gid.x/32`); the shard branch is uniform across threads because
+/// tokens are per-stream scalars.
+pub const EMBED_GATHER_Q8_SHARDED_WGSL: &str = r#"
+struct Params {
+    dim: u32, num_streams: u32, row_bytes: u32, token_off: u32,
+    shard_end0: u32, shard_end1: u32, shard_end2: u32, add_proj: u32,
+    proj_off: u32, out_off: u32, _pad0: u32, _pad1: u32,
+};
+
+@group(0) @binding(0) var<storage, read> shard0: array<u32>;
+@group(0) @binding(1) var<storage, read> shard1: array<u32>;
+@group(0) @binding(2) var<storage, read> shard2: array<u32>;
+@group(0) @binding(3) var<storage, read> shard3: array<u32>;
+@group(0) @binding(4) var<storage, read> tokens: array<u32>;
+@group(0) @binding(5) var<storage, read> stream_offsets: array<u32>;
+@group(0) @binding(6) var<storage, read> proj: array<f32>;
+@group(0) @binding(7) var<storage, read_write> out: array<f32>;
+@group(0) @binding(8) var<uniform> p: Params;
+
+fn byte0(o: u32) -> u32 { return (shard0[o / 4u] >> ((o % 4u) * 8u)) & 0xffu; }
+fn byte1(o: u32) -> u32 { return (shard1[o / 4u] >> ((o % 4u) * 8u)) & 0xffu; }
+fn byte2(o: u32) -> u32 { return (shard2[o / 4u] >> ((o % 4u) * 8u)) & 0xffu; }
+fn byte3(o: u32) -> u32 { return (shard3[o / 4u] >> ((o % 4u) * 8u)) & 0xffu; }
+
+fn f16_bits_to_f32(bits: u32) -> f32 {
+    let sign = select(1.0, -1.0, (bits >> 15u) != 0u);
+    let exp = (bits >> 10u) & 0x1fu;
+    let mant = bits & 0x3ffu;
+    if (exp == 0u) { return sign * f32(mant) * 5.9604645e-8; }
+    if (exp == 31u) { return sign * 1.0e30; }
+    return sign * ldexp(1.0 + f32(mant) / 1024.0, i32(exp) - 15);
+}
+
+@compute @workgroup_size(256)
+fn embed_gather_q8_sharded(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= p.dim) { return; }
+    var acc: f32 = 0.0;
+    if (p.add_proj != 0u) { acc = proj[p.proj_off + gid.x]; }
+    let block = gid.x / 32u;
+    let within = gid.x % 32u;
+    for (var s = 0u; s < p.num_streams; s = s + 1u) {
+        let global_row = stream_offsets[s] + tokens[p.token_off + s];
+        var shard = 3u;
+        var local_row = global_row - p.shard_end2;
+        if (global_row < p.shard_end0) {
+            shard = 0u; local_row = global_row;
+        } else if (global_row < p.shard_end1) {
+            shard = 1u; local_row = global_row - p.shard_end0;
+        } else if (global_row < p.shard_end2) {
+            shard = 2u; local_row = global_row - p.shard_end1;
+        }
+        let blk = local_row * p.row_bytes + block * 34u;
+        var scale_bits: u32 = 0u;
+        var code_byte: u32 = 0u;
+        if (shard == 0u) {
+            scale_bits = byte0(blk) | (byte0(blk + 1u) << 8u);
+            code_byte = byte0(blk + 2u + within);
+        } else if (shard == 1u) {
+            scale_bits = byte1(blk) | (byte1(blk + 1u) << 8u);
+            code_byte = byte1(blk + 2u + within);
+        } else if (shard == 2u) {
+            scale_bits = byte2(blk) | (byte2(blk + 1u) << 8u);
+            code_byte = byte2(blk + 2u + within);
+        } else {
+            scale_bits = byte3(blk) | (byte3(blk + 1u) << 8u);
+            code_byte = byte3(blk + 2u + within);
+        }
+        var q = i32(code_byte);
+        if (q >= 128) { q = q - 256; }
+        acc = acc + f16_bits_to_f32(scale_bits) * f32(q);
+    }
+    out[p.out_off + gid.x] = acc;
+}
+"#;
+
+/// f16 KV ring write (v0.3): like `kv_write`, but K/V are stored as
+/// packed f16 pairs in `array<u32>` caches laid out
+/// `[num_heads, capacity, head_dim/2]` words (2 B/elem, halving the
+/// ~3.1 GB stock f32 KV to ~1.57 GB). Manual f32->f16 encode
+/// (round-to-nearest-even, matching moshi-core) — no shader-f16.
+///
+/// Bindings/params identical to `kv_write`. Dispatch:
+/// `geometry::elementwise_workgroups(dim / 2)` (one thread per pair;
+/// `head_dim` even is a config invariant).
+pub const KV_WRITE_F16_WGSL: &str = r#"
+struct Params {
+    dim: u32, head_dim: u32, capacity: u32, slot: u32,
+    k_off: u32, v_off: u32, _pad0: u32, _pad1: u32,
+};
+
+@group(0) @binding(0) var<storage, read> qkv: array<f32>;
+@group(0) @binding(1) var<storage, read_write> k_cache: array<u32>;
+@group(0) @binding(2) var<storage, read_write> v_cache: array<u32>;
+@group(0) @binding(3) var<uniform> p: Params;
+
+fn f32_to_f16_bits(x: f32) -> u32 {
+    let bits = bitcast<u32>(x);
+    let sign = (bits >> 16u) & 0x8000u;
+    let exp = i32((bits >> 23u) & 0xffu);
+    let frac = bits & 0x7fffffu;
+    if (exp == 255) {
+        if (frac != 0u) { return sign | 0x7c00u | 0x200u; }
+        return sign | 0x7c00u;
+    }
+    let e = exp - 127 + 15;
+    if (e >= 31) { return sign | 0x7c00u; }
+    if (e <= 0) {
+        if (e < -10) { return sign; }
+        let m = frac | 0x800000u;
+        let shift = u32(14 - e);
+        var half = m >> shift;
+        let rem = m & ((1u << shift) - 1u);
+        let halfway = 1u << (shift - 1u);
+        if (rem > halfway || (rem == halfway && (half & 1u) == 1u)) {
+            half = half + 1u;
+        }
+        return sign | half;
+    }
+    var half = sign | (u32(e) << 10u) | (frac >> 13u);
+    let rem = frac & 0x1fffu;
+    if (rem > 0x1000u || (rem == 0x1000u && (half & 1u) == 1u)) {
+        half = half + 1u;
+    }
+    return half;
+}
+
+@compute @workgroup_size(256)
+fn kv_write_f16(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= p.dim / 2u) { return; }
+    let base = gid.x * 2u;
+    let head = base / p.head_dim;
+    let d = base % p.head_dim;
+    let dst = head * p.capacity * (p.head_dim / 2u)
+        + p.slot * (p.head_dim / 2u) + d / 2u;
+    k_cache[dst] = f32_to_f16_bits(qkv[p.k_off + base])
+        | (f32_to_f16_bits(qkv[p.k_off + base + 1u]) << 16u);
+    v_cache[dst] = f32_to_f16_bits(qkv[p.v_off + base])
+        | (f32_to_f16_bits(qkv[p.v_off + base + 1u]) << 16u);
+}
+"#;
+
+/// Decode attention over f16 KV caches (v0.3): identical math and
+/// bindings/params to `decode_attention`, but `k_cache`/`v_cache`
+/// are `array<u32>` of packed f16 pairs
+/// (`[num_heads, capacity, head_dim/2]` words), decoded manually on
+/// read. Q, scores, softmax and output stay f32.
+pub const DECODE_ATTENTION_F16_WGSL: &str = r#"
+struct Params {
+    num_heads: u32, head_dim: u32, capacity: u32, seq_len: u32,
+    start_pos: u32, scale: f32, q_off: u32, out_off: u32,
+};
+
+@group(0) @binding(0) var<storage, read> q: array<f32>;
+@group(0) @binding(1) var<storage, read> k_cache: array<u32>;
+@group(0) @binding(2) var<storage, read> v_cache: array<u32>;
+@group(0) @binding(3) var<storage, read_write> out: array<f32>;
+@group(0) @binding(4) var<uniform> p: Params;
+
+var<workgroup> partial: array<f32, 128>;
+
+fn f16_bits_to_f32(bits: u32) -> f32 {
+    let sign = select(1.0, -1.0, (bits >> 15u) != 0u);
+    let exp = (bits >> 10u) & 0x1fu;
+    let mant = bits & 0x3ffu;
+    if (exp == 0u) { return sign * f32(mant) * 5.9604645e-8; }
+    if (exp == 31u) { return sign * 1.0e30; }
+    return sign * ldexp(1.0 + f32(mant) / 1024.0, i32(exp) - 15);
+}
+
+fn unpack(word: u32, d: u32) -> f32 {
+    let bits = select(word & 0xffffu, word >> 16u, (d & 1u) == 1u);
+    return f16_bits_to_f32(bits);
+}
+
+@compute @workgroup_size(128)
+fn decode_attention_f16(@builtin(workgroup_id) wg: vec3<u32>,
+                        @builtin(local_invocation_id) li: vec3<u32>) {
+    let head = wg.x;
+    if (head >= p.num_heads) { return; }
+    let q_base = p.q_off + head * p.head_dim;
+    let out_base = p.out_off + head * p.head_dim;
+    if (p.seq_len == 0u) {
+        for (var d = li.x; d < p.head_dim; d = d + 128u) {
+            out[out_base + d] = 0.0;
+        }
+        return;
+    }
+    var acc: array<f32, 8>;
+    for (var c = 0u; c < 8u; c = c + 1u) { acc[c] = 0.0; }
+    var m: f32 = -1.0e30;
+    var l: f32 = 0.0;
+    let half_dim = p.head_dim / 2u;
+    let kv_head_base = head * p.capacity * half_dim;
+    for (var t = 0u; t < p.seq_len; t = t + 1u) {
+        let slot = (p.start_pos + t) % p.capacity;
+        let kv_base = kv_head_base + slot * half_dim;
+        var dot: f32 = 0.0;
+        for (var d = li.x; d < p.head_dim; d = d + 128u) {
+            dot = dot + q[q_base + d] * unpack(k_cache[kv_base + d / 2u], d);
+        }
+        partial[li.x] = dot * p.scale;
+        workgroupBarrier();
+        for (var s = 64u; s > 0u; s = s >> 1u) {
+            if (li.x < s) { partial[li.x] = partial[li.x] + partial[li.x + s]; }
+            workgroupBarrier();
+        }
+        let score = partial[0];
+        let m_new = max(m, score);
+        let alpha = exp(m - m_new);
+        let prob = exp(score - m_new);
+        l = l * alpha + prob;
+        m = m_new;
+        var chunk = 0u;
+        for (var d = li.x; d < p.head_dim; d = d + 128u) {
+            acc[chunk] = acc[chunk] * alpha
+                + prob * unpack(v_cache[kv_base + d / 2u], d);
+            chunk = chunk + 1u;
+        }
+        workgroupBarrier();
+    }
+    let inv_l = 1.0 / l;
+    var chunk = 0u;
+    for (var d = li.x; d < p.head_dim; d = d + 128u) {
+        out[out_base + d] = acc[chunk] * inv_l;
+        chunk = chunk + 1u;
+    }
+}
+"#;
+
+/// GPU sampling (v0.3): temperature / top-k / top-p in ONE workgroup,
+/// writing the same token slot `argmax` wrote, so the one-submit
+/// frame chain is preserved (no host sync between depth slices).
+///
+/// Semantics (mirrored exactly by `crate::gpu_sampling` on CPU):
+/// scaled logits `logit / temperature`; select the top
+/// `top_k_eff` (host-computed: 1 if greedy, else `top_k` if set,
+/// else 256, capped at `n` and 256) by repeated workgroup argmax
+/// over a scratch copy; softmax renormalized over the selected set;
+/// keep the smallest prefix whose cumulative probability reaches
+/// `top_p` (>= 1 disables); draw `u` from a splitmix32 RNG whose
+/// state lives in a storage buffer (advanced once per non-greedy
+/// dispatch, seeded/reset from host) and walk the prefix.
+/// Temperature <= 0 (or `top_k_eff == 1`) is exact greedy argmax,
+/// lowest index on ties, RNG untouched. Note the 256-candidate cap:
+/// pure-temperature sampling over a 32k vocab is truncated to the
+/// top 256 (documented deviation; top-k <= 256 is exact).
+///
+/// Bind group 0: 0 = logits `array<f32>`, 1 = scratch `array<f32>`
+/// (read_write, >= n), 2 = out_token `array<u32>` (read_write),
+/// 3 = rng_state `array<u32>` (read_write, 1 word),
+/// 4 = params `{ n, logits_off, out_off, top_k_eff, temperature,
+/// top_p, _pad0, _pad1 }` uniform. Dispatch: 1 workgroup (256).
+pub const SAMPLE_WGSL: &str = r#"
+struct Params {
+    n: u32, logits_off: u32, out_off: u32, top_k_eff: u32,
+    temperature: f32, top_p: f32, _pad0: u32, _pad1: u32,
+};
+
+@group(0) @binding(0) var<storage, read> logits: array<f32>;
+@group(0) @binding(1) var<storage, read_write> scratch: array<f32>;
+@group(0) @binding(2) var<storage, read_write> out_token: array<u32>;
+@group(0) @binding(3) var<storage, read_write> rng_state: array<u32>;
+@group(0) @binding(4) var<uniform> p: Params;
+
+var<workgroup> best_val: array<f32, 256>;
+var<workgroup> best_idx: array<u32, 256>;
+var<workgroup> sel_idx: array<u32, 256>;
+var<workgroup> sel_logit: array<f32, 256>;
+
+// splitmix32: state advances by the golden-ratio increment; the
+// output hash is a bijection, so seeded sequences are deterministic
+// and identical to the CPU mirror in crate::gpu_sampling.
+fn rng_next_u(state: u32) -> f32 {
+    var z = state;
+    z = (z ^ (z >> 16u)) * 0x21f0aaadu;
+    z = (z ^ (z >> 15u)) * 0x735a2d97u;
+    z = z ^ (z >> 15u);
+    return f32(z >> 8u) / 16777216.0;
+}
+
+@compute @workgroup_size(256)
+fn sample(@builtin(local_invocation_id) li: vec3<u32>) {
+    let greedy = p.temperature <= 0.0 || p.top_k_eff <= 1u;
+    if (greedy) {
+        var val: f32 = -1.0e30;
+        var idx: u32 = 0u;
+        for (var i = li.x; i < p.n; i = i + 256u) {
+            if (logits[p.logits_off + i] > val) {
+                val = logits[p.logits_off + i];
+                idx = i;
+            }
+        }
+        best_val[li.x] = val;
+        best_idx[li.x] = idx;
+        workgroupBarrier();
+        for (var s = 128u; s > 0u; s = s >> 1u) {
+            if (li.x < s && best_val[li.x + s] > best_val[li.x]) {
+                best_val[li.x] = best_val[li.x + s];
+                best_idx[li.x] = best_idx[li.x + s];
+            }
+            workgroupBarrier();
+        }
+        if (li.x == 0u) { out_token[p.out_off] = best_idx[0]; }
+        return;
+    }
+    // Scaled-logit scratch copy (selection masks entries to -inf).
+    for (var i = li.x; i < p.n; i = i + 256u) {
+        scratch[i] = logits[p.logits_off + i] / p.temperature;
+    }
+    workgroupBarrier();
+    let k = min(p.top_k_eff, 256u);
+    for (var iter = 0u; iter < k; iter = iter + 1u) {
+        var val: f32 = -1.0e30;
+        var idx: u32 = 0u;
+        for (var i = li.x; i < p.n; i = i + 256u) {
+            if (scratch[i] > val) {
+                val = scratch[i];
+                idx = i;
+            }
+        }
+        best_val[li.x] = val;
+        best_idx[li.x] = idx;
+        workgroupBarrier();
+        for (var s = 128u; s > 0u; s = s >> 1u) {
+            if (li.x < s && best_val[li.x + s] > best_val[li.x]) {
+                best_val[li.x] = best_val[li.x + s];
+                best_idx[li.x] = best_idx[li.x + s];
+            }
+            workgroupBarrier();
+        }
+        if (li.x == 0u) {
+            sel_idx[iter] = best_idx[0];
+            sel_logit[iter] = best_val[0];
+            scratch[best_idx[0]] = -1.0e30;
+        }
+        workgroupBarrier();
+    }
+    if (li.x == 0u) {
+        let max_logit = sel_logit[0];
+        var sum_exp: f32 = 0.0;
+        for (var i = 0u; i < k; i = i + 1u) {
+            sum_exp = sum_exp + exp(sel_logit[i] - max_logit);
+        }
+        var token = sel_idx[0];
+        if (sum_exp > 0.0 && max_logit > -1.0e29) {
+            // Top-p prefix over the renormalized selected set.
+            var cum: f32 = 0.0;
+            var count = k;
+            for (var i = 0u; i < k; i = i + 1u) {
+                cum = cum + exp(sel_logit[i] - max_logit) / sum_exp;
+                if (cum >= p.top_p) {
+                    count = i + 1u;
+                    break;
+                }
+            }
+            let state = rng_state[0] + 0x9e3779b9u;
+            rng_state[0] = state;
+            var u = rng_next_u(state) * cum;
+            token = sel_idx[count - 1u];
+            for (var i = 0u; i < count; i = i + 1u) {
+                u = u - exp(sel_logit[i] - max_logit) / sum_exp;
+                if (u <= 0.0) {
+                    token = sel_idx[i];
+                    break;
+                }
+            }
+        }
+        out_token[p.out_off] = token;
+    }
+}
+"#;
+
 /// Every kernel in this module, for pipeline creation and naga tests.
 pub const ALL_KERNELS: &[KernelShader] = &[
     KernelShader {
@@ -848,6 +1252,30 @@ pub const ALL_KERNELS: &[KernelShader] = &[
         name: "embed_add",
         entry_point: "embed_add",
         source: EMBED_ADD_WGSL,
+        requires_subgroups: false,
+    },
+    KernelShader {
+        name: "embed_gather_q8_sharded",
+        entry_point: "embed_gather_q8_sharded",
+        source: EMBED_GATHER_Q8_SHARDED_WGSL,
+        requires_subgroups: false,
+    },
+    KernelShader {
+        name: "kv_write_f16",
+        entry_point: "kv_write_f16",
+        source: KV_WRITE_F16_WGSL,
+        requires_subgroups: false,
+    },
+    KernelShader {
+        name: "decode_attention_f16",
+        entry_point: "decode_attention_f16",
+        source: DECODE_ATTENTION_F16_WGSL,
+        requires_subgroups: false,
+    },
+    KernelShader {
+        name: "sample",
+        entry_point: "sample",
+        source: SAMPLE_WGSL,
         requires_subgroups: false,
     },
 ];

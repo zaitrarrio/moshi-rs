@@ -4,15 +4,17 @@ Our own Rust implementation of [Moshi](https://github.com/kyutai-labs/moshi) —
 Kyutai's full-duplex speech-to-speech model — for **browser and desktop**,
 with no Burn and no Candle.
 
-> **Status: v0.2 — loader, codec and GPU forward landed; 7B not yet run
-> end-to-end.** The GGUF Q8 loader is verified against the real Moshika
-> header (523/523 tensors), our own Mimi encode/decode is verified against
-> the real 385 MB checkpoint, and the wgpu temporal+depth forward is wired
-> as one submission per frame on synthetic weights. The 7B model still does
-> **not** run as a conversation: real LM weights have not been driven
-> through the full forward, and GPU kernels have not yet executed on
-> hardware (no adapter in the build VM). Nothing here claims realtime 7B
-> inference. See [What works / what's stubbed](#what-works--whats-stubbed).
+> **Status: v0.3 — real-weights paths wired; 7B not yet run end-to-end.**
+> Complete temporal+depth CPU step with upstream semantics resolved and
+> stage parity ~1e-6 rel vs NumPy f64 on range-fetched real tensors
+> (docs/PARITY.md); sharded wgpu upload (every binding ≤128 MiB), f16 KV
+> and GPU sampling with `bench-gpu --weights` ready for a Mac; Q4_K shard
+> pipeline (exact 4.556 GB / 9-shard plan, converter, web loader scaffold)
+> and a SentencePiece detokenizer (docs/Q4K-SHARDS.md). The 7B model
+> still does **not** run as a conversation: the full CPU step on the real
+> checkpoint and GPU forward on hardware both await a Mac run. Nothing
+> here claims realtime 7B inference. See
+> [What works / what's stubbed](#what-works--whats-stubbed).
 
 ## Why
 
@@ -42,13 +44,13 @@ Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 | Crate | What |
 |---|---|
-| `moshi-core` | Config (Moshika/Moshiko/tiny), ggml Q8_0/Q4_K quant, sampling, KV ring cache, stream delay alignment, CPU reference forward, weight manifest, `DuplexEngine` trait, tiny synthetic engine |
+| `moshi-core` | Config (Moshika/Moshiko/tiny), ggml Q8_0/Q4_K quant, sampling, KV ring cache, stream delay alignment, CPU reference forward, weight manifest, Q4_K shard plan/converter, SentencePiece detokenizer, `DuplexEngine` trait, tiny synthetic engine |
 | `moshi-audio` | 24 kHz framing, ring/jitter buffers, resampling, AEC interface, `MimiCodec` trait + stub |
 | `moshi-mimi` | Own Mimi codec: SEANet streaming conv encoder/decoder, transformer bottleneck, split RVQ (1 semantic + 7 acoustic), safetensors loader; verified vs real checkpoint |
 | `moshi-backend-wgpu` | Hand-written WGSL: fused Q4_K/Q8_0 dequant-matvec (+subgroup variant), RMSNorm, RoPE, decode attention over KV ring, SiLU-mul, multi-stream embed-sum, argmax; single-submit depth scheduler; naga-validated in tests |
 | `moshi-backend-cuda` | Same kernel set as CUDA C via cudarc (opt-in `cuda` feature, dynamic-loading; compile-checked, not yet hardware-tested) |
 | `moshi-wasm` | wasm-bindgen browser API over the tiny engine, honest status JSON |
-| `moshi-cli` | Desktop CLI: `info`, `benchmark`, `file in.wav out.wav`, `inspect`/`verify-manifest <file.gguf>`, `bench-gpu` (feature `wgpu`) |
+| `moshi-cli` | Desktop CLI: `info`, `benchmark`, `file in.wav out.wav`, `inspect`/`verify-manifest <file.gguf>`, `convert-q4k`/`q4k-plan`, `detokenize`, `bench-gpu` (feature `wgpu`) |
 | `web/` | Web test page (WebGPU/WASM/mic diagnostics, deployed) + demo shell: worker + AudioWorklet topology, Cache-API weight-shard loader |
 | `web-app/` | Conversation app page (deployed): real Mimi codec in WASM after explicit checkpoint download, tiny synthetic brain, frame trace, weights manager; 7B slot labelled blocked |
 
@@ -73,7 +75,10 @@ cargo run -p moshi-cli -- info
 cargo run -p moshi-cli -- benchmark --frames 200
 cargo run -p moshi-cli -- file in.wav out.wav
 cargo run -p moshi-cli -- verify-manifest model.q8.gguf   # header check
+cargo run --release -p moshi-cli -- step --weights model.q8.gguf --frames 10 --greedy
+cargo run -p moshi-cli -- parity   # synthetic full-shape check; --pack/--weights for real
 cargo run --release -p moshi-cli --features wgpu -- bench-gpu  # on GPU hardware
+cargo run --release -p moshi-cli --features wgpu -- bench-gpu --weights model.q8.gguf
 cargo check -p moshi-wasm --target wasm32-unknown-unknown
 cargo check -p moshi-backend-wgpu --features wgpu
 cargo check -p moshi-backend-cuda --features cuda   # no toolkit needed to build
@@ -110,20 +115,39 @@ See [web-app/README.md](web-app/README.md).
   (docs/WGPU-FORWARD.md)
 - CUDA kernel set + cudarc launch path, compile-checked
 - CLI info/benchmark/file, wasm API, web worker/worklet/shard-loader shell
+- **Q4_K shard pipeline** (`docs/Q4K-SHARDS.md`): exact plan from the
+  verified manifest — 4,555,981,568 bytes in 9 shards ≤512 MiB
+  (embeddings/heads Q8_0 verbatim, norms F32, matrices Q4_K;
+  corrects the ~4.4 GB all-Q4 estimate) — streaming
+  `convert-q4k` (mmap + chunked, per-shard SHA-256 manifest),
+  tested on synthetic GGUF; measured Q8→Q4_K error on a real
+  range-fetched 4096×4096 matrix: cosine 0.99673, SNR 21.81 dB.
+  Shards not yet converted/published; web loader scaffold refuses
+  to download until hashes are pinned
+- **SentencePiece detokenizer** (hand-rolled protobuf parse, byte
+  fallback, streaming): verified against the real 32k tokenizer
+  (fixtures by piece lookup); wired into the web transcript and
+  `moshi-cli detokenize`. Decode only, no encoder
 
 **Stubbed / not yet**
-- **Real-weights LM inference** — loader and manifest are verified, but
-  the 7B weights have not been driven through the full temporal+depth
-  forward; fused row-order/RMSNorm-eps/RoPE assumptions are labelled in
-  code until full-step parity vs upstream proves them
+- **Real-weights LM inference** — complete temporal+depth CPU step
+  implemented (`moshi-cli step --weights`), assumptions resolved vs
+  upstream, stage parity ~1e-6 rel vs NumPy f64 on real tensors
+  (docs/PARITY.md); sharded wgpu upload (every binding ≤128 MiB),
+  f16 KV, GPU sampling, streaming GGUF upload (`bench-gpu
+  --weights`) wired and headlessly tested. Neither the full 32L CPU
+  step on the real checkpoint nor GPU forward on hardware has run
+  yet — both need the local GGUF / GPU on a Mac; CPU reference is
+  seconds/frame, not realtime
 - **GPU execution** — forward wired and naga-validated, never run on
   hardware; no frame times claimed. First run: `bench-gpu` on a Mac.
   Gate 0 (upstream Q8 on a Mac) is still the pending headroom measurement
 - **Mimi on GPU / realtime** — codec is CPU f32 single-thread; measured
   ~81 ms encode + ~106 ms decode per frame on the shared build VM
   (wide variance), so not realtime yet
-- Sampling on GPU is greedy argmax only (temperature/top-k must stay
-  GPU-side to preserve the one-submit depth plan)
+- GPU sampling kernel (temperature/top-k/top-p, seeded) and f16 KV
+  are wired and CPU-mirror-tested, but like the rest of the GPU
+  forward they have not executed on hardware yet
 - AEC is an interface + no-op; use headphones
 
 ## Chatterbox Nano / Phonon
@@ -147,16 +171,22 @@ Leveraged where honest, kept out where it would break duplex:
 
 1. **Gate 0**: upstream Kyutai Rust backend, Moshika Q8, on a Mac —
    benchmark p95 step < 50 ms or stop/rethink (Metal runs F32 upstream).
-2. ~~GGUF Q8 loader + manifest verification~~ **done in v0.2**; next is
-   full-step CPU parity vs upstream with the local checkpoint.
-3. ~~wgpu forward wiring~~ **done in v0.2** (synthetic weights); next is
-   first hardware run (`bench-gpu` on Mac) + frame-time vs 80 ms budget,
-   then real-weights upload (embedding-table sharding needed).
+2. ~~GGUF Q8 loader + manifest verification~~ **done in v0.2**;
+   ~~full-step CPU implementation + assumption resolution + stage
+   parity~~ **done in v0.3 track 2** (docs/PARITY.md); next is the
+   full-GGUF run + greedy argmax agreement vs upstream on the Mac.
+3. ~~wgpu forward wiring~~ **done in v0.2**; ~~sharded real-weights
+   upload + f16 KV + GPU sampling~~ **done in v0.3 track 1**
+   (docs/WGPU-FORWARD.md); next is first hardware run
+   (`bench-gpu --weights` on Mac) + frame-time vs 80 ms budget.
 4. ~~Real Mimi encode/decode~~ **done in v0.2** (CPU); next is wgpu Mimi
    and cross-implementation token parity vs upstream fixtures.
-5. Browser: Q4_K weights, shard loading via the web shell, AudioWorklet
-   duplex loop with AEC. Desktop discrete GPU / Apple Silicon first;
-   phone browser needs a distilled model that doesn't exist yet.
+5. Browser: Q4_K shard pipeline + loader scaffold + detokenizer done
+   (docs/Q4K-SHARDS.md); next is converting/publishing shards,
+   mixed-quant GPU forward with embedding buffer sharding, and the
+   AudioWorklet duplex loop with AEC. Desktop discrete GPU / Apple
+   Silicon first; phone browser needs a distilled model that
+   doesn't exist yet.
 6. cudarc path hardware verification on NVIDIA.
 
 ## Attribution & licence

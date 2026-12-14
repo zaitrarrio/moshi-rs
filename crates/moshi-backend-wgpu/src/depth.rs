@@ -14,10 +14,9 @@
 //!   `submits == 1`. The device layer encodes the whole list into one
 //!   compute pass in one command encoder and submits once per frame.
 //! - No host readback between steps: step k's token is produced by the
-//!   GPU `argmax` dispatch and consumed by step k+1's `embed_add`
-//!   dispatch (token buffer slot k), so the chain never leaves the GPU.
-//!   (Temperature/top-k sampling replaces `argmax` later; it must stay
-//!   GPU-side for the same reason.)
+//!   GPU `sample` dispatch (temperature/top-k/top-p, greedy at
+//!   temperature 0) and consumed by step k+1's `embed_add` dispatch
+//!   (token buffer slot k), so the chain never leaves the GPU.
 //! - Per-step weight sets: Moshi's depformer has a distinct weight set
 //!   per codebook step (multi-linear). The plan carries `step` on every
 //!   dispatch so the encoder can bind that step's weights; buffers and
@@ -51,6 +50,7 @@ pub enum KernelKind {
     SiluMul,
     ResidualAdd,
     Argmax,
+    Sample,
 }
 
 impl KernelKind {
@@ -66,6 +66,7 @@ impl KernelKind {
             KernelKind::SiluMul => "silu_mul",
             KernelKind::ResidualAdd => "residual_add",
             KernelKind::Argmax => "argmax",
+            KernelKind::Sample => "sample",
         }
     }
 
@@ -165,7 +166,7 @@ impl DepthPlan {
             return Err("depth plan has no codebook steps".into());
         }
         // Steps are contiguous and non-decreasing; each step starts with
-        // the linear_in matvec + embed_add and ends with argmax (whose
+        // the linear_in matvec + embed_add and ends with sample (whose
         // token feeds the next step's embed_add — the no-readback chain).
         let mut prev_step = 0;
         for (i, d) in self.dispatches.iter().enumerate() {
@@ -190,8 +191,8 @@ impl DepthPlan {
             {
                 return Err(format!("step {step} must start with linear_in + embed_add"));
             }
-            if ds.last().unwrap().kernel != KernelKind::Argmax {
-                return Err(format!("step {step} must end with argmax"));
+            if ds.last().unwrap().kernel != KernelKind::Sample {
+                return Err(format!("step {step} must end with sample"));
             }
         }
         Ok(())
@@ -212,7 +213,7 @@ impl DepthScheduler {
     }
 
     /// Dispatches per codebook step:
-    /// linear_in(1) + embed_add(1) + layers * 11 + head(1) + argmax(1).
+    /// linear_in(1) + embed_add(1) + layers * 11 + head(1) + sample(1).
     /// Per layer: rms_norm, qkv matvec, kv_write, decode_attention,
     /// attn-out matvec, residual_add, rms_norm, gate+up matvec,
     /// silu_mul, down matvec, residual_add. No RoPE and no final norm:
@@ -238,8 +239,8 @@ impl DepthScheduler {
         for step in 0..c.codebooks {
             // Input: this slice's linear_in projection of the temporal
             // state, plus the previous token's embedding added on GPU
-            // (step 0 reads the text-token slot the temporal argmax
-            // wrote; step k reads codebook k-1's argmax slot).
+            // (step 0 reads the text-token slot the temporal sample
+            // wrote; step k reads codebook k-1 sample slot).
             push(
                 matvec,
                 step,
@@ -340,11 +341,11 @@ impl DepthScheduler {
                 "output_head",
             );
             push(
-                KernelKind::Argmax,
+                KernelKind::Sample,
                 step,
                 None,
                 geometry::argmax_workgroups(),
-                "sample_argmax",
+                "sample",
             );
         }
         DepthPlan {
@@ -370,7 +371,7 @@ mod tests {
         let plan = DepthScheduler::default().plan();
         assert_eq!(plan.codebooks, 8);
         assert_eq!(plan.submits, 1);
-        // Per step: linear_in + embed_add + 6 layers * 11 + head/argmax = 70.
+        // Per step: linear_in + embed_add + 6 layers * 11 + head/sample = 70.
         assert_eq!(plan.total_dispatches(), 8 * 70);
         plan.validate().unwrap();
     }
@@ -378,14 +379,14 @@ mod tests {
     #[test]
     fn plan_ordering_and_no_readback_chain() {
         let plan = DepthScheduler::default().plan();
-        // Steps strictly sequential; argmax of step k immediately precedes
+        // Steps strictly sequential; sample of step k immediately precedes
         // linear_in of step k+1 (GPU token chain, no host sync).
         for step in 0..8u32 {
             let ds: Vec<&Dispatch> = plan.step_dispatches(step).collect();
             assert_eq!(ds.len(), 70);
             assert_eq!(ds[0].label, "linear_in");
             assert_eq!(ds[1].kernel, KernelKind::EmbedAdd);
-            assert_eq!(ds[69].kernel, KernelKind::Argmax);
+            assert_eq!(ds[69].kernel, KernelKind::Sample);
             // Layers in order within the step.
             let layers: Vec<u32> = ds.iter().filter_map(|d| d.layer).collect();
             assert!(layers.windows(2).all(|w| w[0] <= w[1]));
@@ -393,12 +394,12 @@ mod tests {
         }
         let flat = &plan.dispatches;
         for k in 0..7 {
-            let argmax_idx = flat
+            let sample_idx = flat
                 .iter()
-                .position(|d| d.step == k && d.kernel == KernelKind::Argmax)
+                .position(|d| d.step == k && d.kernel == KernelKind::Sample)
                 .unwrap();
-            assert_eq!(flat[argmax_idx + 1].step, k + 1);
-            assert_eq!(flat[argmax_idx + 1].label, "linear_in");
+            assert_eq!(flat[sample_idx + 1].step, k + 1);
+            assert_eq!(flat[sample_idx + 1].label, "linear_in");
         }
     }
 
@@ -420,7 +421,7 @@ mod tests {
         assert_eq!(find("gate_up"), (8192, 1, 1)); // 2*4096 rows
         assert_eq!(find("silu_mul"), (16, 1, 1)); // ff 4096 / 256
         assert_eq!(find("output_head"), (2048, 1, 1)); // vocab rows
-        assert_eq!(find("sample_argmax"), (1, 1, 1));
+        assert_eq!(find("sample"), (1, 1, 1));
     }
 
     #[test]
@@ -458,7 +459,7 @@ mod tests {
         assert!(plan.validate().is_err());
 
         let mut plan = DepthScheduler::default().plan();
-        plan.dispatches.retain(|d| d.kernel != KernelKind::Argmax);
+        plan.dispatches.retain(|d| d.kernel != KernelKind::Sample);
         assert!(plan.validate().is_err());
     }
 
@@ -474,6 +475,7 @@ mod tests {
             KernelKind::SiluMul,
             KernelKind::ResidualAdd,
             KernelKind::Argmax,
+            KernelKind::Sample,
         ] {
             assert!(
                 crate::shaders::ALL_KERNELS

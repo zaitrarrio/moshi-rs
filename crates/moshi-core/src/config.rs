@@ -126,7 +126,7 @@ impl MoshiConfig {
             audio_codebooks: 8,
             audio_vocab: 256,
             text_in_vocab: 512,
-            text_out_vocab: 512,
+            text_out_vocab: 511, // start token (511) is input-only, as upstream
             acoustic_delay_frames: 2, // upstream lm_generate_multistream default
         }
     }
@@ -136,9 +136,28 @@ impl MoshiConfig {
         (self.audio_vocab - 1) as u32
     }
 
-    /// Pad token id for the text input stream (last vocab index).
+    /// Text padding token id. This is **3**, not the last vocab index:
+    /// upstream `lm_generate_multistream::Config::v0_1` sets
+    /// `text_pad_token: 3` (rust/moshi-core/src/lm_generate_multistream.rs:31)
+    /// and the PyTorch model defaults `existing_text_padding_id=3`
+    /// (moshi/moshi/models/lm.py:99). v0.2 conflated pad with start.
     pub fn text_pad(&self) -> u32 {
+        3
+    }
+
+    /// Text start-of-sequence token: the extra input-only id
+    /// `text_in_vocab - 1` (32000 for Moshika; upstream
+    /// `text_start_token: 32000`, lm_generate_multistream.rs:32, and
+    /// `LmModel::text_start_token`, lm.rs:811). Fed as the text input
+    /// on the first step; never emitted (`text_out_vocab` excludes it).
+    pub fn text_start(&self) -> u32 {
         (self.text_in_vocab - 1) as u32
+    }
+
+    /// End-of-text-padding token (upstream `text_eop_token: 0`;
+    /// PyTorch `existing_text_end_padding_id=0`, lm.py:100).
+    pub fn text_eop(&self) -> u32 {
+        0
     }
 }
 
@@ -165,6 +184,10 @@ mod tests {
             assert_eq!(cfg.text_in_vocab, 32001);
             assert_eq!(cfg.text_out_vocab, 32000);
             assert_eq!(cfg.acoustic_delay_frames, 2);
+            assert_eq!(cfg.audio_pad(), 2048);
+            assert_eq!(cfg.text_pad(), 3);
+            assert_eq!(cfg.text_eop(), 0);
+            assert_eq!(cfg.text_start(), 32000);
             assert_eq!(cfg.temporal.gated_hidden(), 11264);
         }
     }

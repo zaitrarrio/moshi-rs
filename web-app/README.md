@@ -17,10 +17,16 @@ Diagnostics: https://moshi-rs-test.maximalize.workers.dev (`../web/`)
   Without it, a clearly labelled stub codec runs instead.
 - **Tiny synthetic duplex brain** at token level (temperature/top-k
   wired). Not speech, not Moshi.
-- **Moshi 7B: does not run.** Its slot in the UI lists the blockers
-  (embedding sharding, GPU forward hardware verification, GPU-side
-  sampling). Q8 (8.17 GB) is desktop-only; browser plan is Q4_K
-  ~4.4 GB in <512 MB shards.
+- **SentencePiece detokenizer**: 0.55 MB tokenizer downloads on tap
+  (same-origin proxy, SHA-256 verified); transcript then shows
+  detokenized pieces instead of token ids — gibberish while the
+  brain is synthetic, labelled as such.
+- **Moshi 7B: does not run.** Exact Q4_K shard plan is in the
+  weights manager (4.556 GB, 9 shards ≤512 MiB; embeddings/heads
+  Q8_0, matrices Q4_K — see ../docs/Q4K-SHARDS.md) with the exact
+  blocker list; shard download is scaffolded but disabled until
+  shards are published and hashes pinned. Q8 (8.17 GB) is
+  desktop-only.
 
 Measured in Node on the build VM (simd128 WASM): Mimi encode
 ~63 ms + decode ~105 ms per 80 ms frame — above realtime budget, so
@@ -33,4 +39,6 @@ strip is the measurement.
 ```sh
 ./build.sh                     # wasm-pack (simd128, mimi feature) + dist/
 cf-wrangler deploy             # from this dir; verify live after
+npm test                       # Node unit tests: cf-worker routes + shard scaffold
+npm run check                  # node --check every JS file
 ```

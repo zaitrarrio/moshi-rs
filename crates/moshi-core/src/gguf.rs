@@ -727,10 +727,11 @@ fn expect_dequant<S: TensorSource>(src: &S, name: &str, want: &[usize]) -> Resul
 /// `hidden` the gated-FFN hidden width (11264 temporal / 2816 depth
 /// for Moshika — `TransformerConfig::gated_hidden()`).
 ///
-/// Layout assumptions (shapes proven by the real header; row order
-/// follows upstream naming, not something a header can prove):
-/// `self_attn.in_proj_weight` rows are `[Q; K; V]`, and
-/// `gating.linear_in.weight` rows are `[gate; up]`.
+/// Row order (resolved vs upstream source in v0.3 track 2, see
+/// docs/PARITY.md): `self_attn.in_proj_weight` rows are `[Q; K; V]`
+/// (transformer.rs:458 reshape `(b,t,3,heads,head_dim)`), and
+/// `gating.linear_in.weight` rows are `[gate; up]` with
+/// `silu(gate) * up` (transformer.rs:568-571).
 pub fn load_block_weights<S: TensorSource>(
     src: &S,
     prefix: &str,

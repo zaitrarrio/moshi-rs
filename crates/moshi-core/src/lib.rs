@@ -12,6 +12,16 @@
 //!   real Moshika GGUF header (523/523).
 //! * [`gguf`] — GGUF v2/v3 loader: header parse, mmap (native) /
 //!   byte-slice (wasm) tensor access, Q8_0/F32/F16/BF16/Q4_K dequant.
+//! * [`model`] — complete temporal+depth LM step from any weight
+//!   source (mmap GGUF fused Q8 matvec, parity pack, dense,
+//!   structured synthetic at full shape); upstream semantics
+//!   resolved in docs/PARITY.md.
+//! * [`shard`] — Q4_K shard pipeline: precision policy, exact shard
+//!   plan from the manifest, streaming Q8 GGUF -> shards + manifest
+//!   converter (native), per-shard SHA-256 ([`sha256`]).
+//! * [`detokenizer`] — SentencePiece decode (hand-rolled protobuf
+//!   piece-table parse, byte-fallback reassembly, streaming mode).
+//!   Decode only; no encoder.
 //! * [`engine`] — [`DuplexEngine`] trait + [`TinyDuplexEngine`],
 //!   a deterministic synthetic-weight engine running the real
 //!   streaming computation shape. It is not speech and uses no real
@@ -23,12 +33,16 @@
 
 pub mod config;
 pub mod cpu;
+pub mod detokenizer;
 pub mod engine;
 pub mod gguf;
 pub mod kv;
 pub mod manifest;
+pub mod model;
 pub mod quant;
 pub mod sampling;
+pub mod sha256;
+pub mod shard;
 pub mod stream;
 
 pub use config::{MoshiConfig, TransformerConfig};

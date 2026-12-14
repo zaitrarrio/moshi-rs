@@ -2,7 +2,10 @@
 // Backpressure: at most 2 frames queued for the worker; older frames are
 // dropped and counted, lag is shown. Codec CPU cost exceeds the 80 ms
 // budget on most hardware today — the UI says so instead of hiding it.
-import { MIMI, mimiCached, fetchMimi, clearWeights, storageInfo } from './weights.js';
+import {
+  MIMI, mimiCached, fetchMimi, clearWeights, storageInfo,
+  tokenizerCached, fetchTokenizer, MOSHI_Q4K, moshiShardsCachedCount,
+} from './weights.js';
 
 const $ = (id) => document.getElementById(id);
 const stateEl = $('state'), talkBtn = $('talk');
@@ -18,6 +21,7 @@ let micRms = 0, outRms = 0, bargeFrames = 0, bargeMarks = new Set();
 const waveHist = new Array(160).fill(0);
 const trace = [];           // {enc, eng, dec, barge}
 let transcriptStarted = false;
+let tokenizerLoaded = false;
 
 function setState(text, cls = '') {
   stateEl.textContent = text;
@@ -35,6 +39,8 @@ function startWorker() {
       setState('ready — pick a mode and talk');
       $('st-codec').textContent = m.status.codec;
       refreshMimiStatus();
+      refreshTokenizerStatus();
+      refreshMoshiStatus();
     } else if (m.type === 'mimi-loaded') {
       mimiLoaded = true;
       $('st-codec').textContent = m.status.codec;
@@ -43,6 +49,15 @@ function startWorker() {
       $('mimi-btn').disabled = true;
       $('mimi-progress').hidden = true;
       if (!running) setState('real Mimi codec ready');
+    } else if (m.type === 'tokenizer-loaded') {
+      tokenizerLoaded = true;
+      $('tokenizer-status').textContent =
+        `loaded (${m.vocab} pieces) — transcript shows detokenized pieces ` +
+        '(synthetic tiny tokens, so gibberish until the 7B runs)';
+      $('tokenizer-btn').textContent = 'Loaded ✓';
+      $('tokenizer-btn').disabled = true;
+      $('transcript-note').textContent =
+        '— detokenized with the real SentencePiece vocab; tokens are synthetic (tiny brain), so text is gibberish';
     } else if (m.type === 'frame-result') {
       inFlight = false;
       processed++;
@@ -52,6 +67,11 @@ function startWorker() {
       inFlight = false;
       setState(`error (${m.for}): ${m.message}`);
       $('mimi-progress').hidden = true;
+      if (m.for === 'load-tokenizer') {
+        $('tokenizer-btn').disabled = false;
+        $('tokenizer-btn').textContent = 'Retry download & load';
+        $('tokenizer-status').textContent = `tokenizer load failed: ${m.message}`;
+      }
       if (m.for === 'load-mimi') {
         $('mimi-btn').disabled = false;
         $('mimi-btn').textContent = 'Retry download & load';
@@ -89,11 +109,17 @@ function onFrameResult(m) {
   if (m.textToken != null) {
     const t = $('transcript');
     if (!transcriptStarted) { t.innerHTML = ''; transcriptStarted = true; }
-    const span = document.createElement('span');
-    span.className = 'tok';
-    span.textContent = `t${m.textToken}`;
-    t.appendChild(span);
-    while (t.children.length > 120) t.firstChild.remove();
+    if (m.textPiece != null) {
+      // Detokenized text flow (pieces carry their own leading space).
+      if (m.textPiece) t.appendChild(document.createTextNode(m.textPiece));
+      while (t.textContent.length > 2000 && t.firstChild) t.firstChild.remove();
+    } else {
+      const span = document.createElement('span');
+      span.className = 'tok';
+      span.textContent = `t${m.textToken}`;
+      t.appendChild(span);
+      while (t.children.length > 120) t.firstChild.remove();
+    }
     t.scrollTop = t.scrollHeight;
   }
   if (running) {
@@ -239,9 +265,45 @@ $('mimi-btn').addEventListener('click', async () => {
     prog.hidden = true;
   }
 });
+async function refreshTokenizerStatus() {
+  if (tokenizerLoaded) return;
+  const cached = await tokenizerCached().catch(() => false);
+  $('tokenizer-status').textContent = cached
+    ? 'in browser cache — tap to load (no download)'
+    : 'not downloaded — 0.55 MB on tap (same-origin proxy)';
+  $('tokenizer-btn').textContent = cached ? 'Load from cache' : 'Download & load';
+}
+$('tokenizer-btn').addEventListener('click', async () => {
+  const btn = $('tokenizer-btn');
+  btn.disabled = true;
+  btn.textContent = 'Downloading…';
+  try {
+    const buf = await fetchTokenizer((frac, label) => {
+      $('tokenizer-status').textContent = label;
+    });
+    $('tokenizer-status').textContent = 'verified — loading into WASM…';
+    worker.postMessage({ type: 'load-tokenizer', bytes: buf }, [buf]);
+  } catch (err) {
+    $('tokenizer-status').textContent =
+      `download failed [${err.stage || 'download'}]: ${err.message || err} — tap retry`;
+    btn.disabled = false;
+    btn.textContent = 'Retry download & load';
+  }
+});
+async function refreshMoshiStatus() {
+  const gb = (MOSHI_Q4K.totalBytes / 1e9).toFixed(3);
+  const cached = await moshiShardsCachedCount().catch(() => 0);
+  $('moshi-status').textContent = MOSHI_Q4K.published
+    ? `${MOSHI_Q4K.shards.length} shards · ${gb} GB · ${cached} cached — download scaffold ready, 7B start still blocked (see below)`
+    : `${MOSHI_Q4K.shards.length} shards · ${gb} GB exact plan — shards not published yet, download disabled`;
+  $('moshi-blockers').innerHTML = MOSHI_Q4K.blockers
+    .map((b) => `<li>${b}</li>`).join('');
+}
 $('clear-cache').addEventListener('click', async () => {
   await clearWeights();
   if (!mimiLoaded) refreshMimiStatus();
+  if (!tokenizerLoaded) refreshTokenizerStatus();
+  refreshMoshiStatus();
   $('mimi-status').textContent = mimiLoaded
     ? 'cache cleared (codec stays loaded this session)'
     : 'cache cleared — not downloaded';

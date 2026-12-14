@@ -8,6 +8,12 @@
 use crate::config::TransformerConfig;
 use crate::kv::KvRingCache;
 
+/// RMSNorm epsilon for every Moshi norm (temporal, depth, out_norm).
+/// Upstream: `RmsNorm::new(d_model, 1e-8, vb)` in
+/// rust/moshi-core/src/transformer.rs:643 (`Norm::new_shortcut`).
+/// Resolved in v0.3 track 2; see docs/PARITY.md.
+pub const RMS_EPS: f32 = 1e-8;
+
 /// RMSNorm: `x / sqrt(mean(x^2) + eps) * weight`.
 pub fn rms_norm(x: &[f32], weight: &[f32], eps: f32) -> Vec<f32> {
     debug_assert_eq!(x.len(), weight.len());
@@ -37,8 +43,12 @@ pub fn matvec(w: &[f32], rows: usize, cols: usize, x: &[f32]) -> Vec<f32> {
 }
 
 /// Apply RoPE in place to a `num_heads * head_dim` vector at `position`.
-/// Pairs are adjacent `(2i, 2i+1)` within each head; angle for pair `i`
-/// is `position / max_period^(2i/head_dim)`.
+/// Pairs are adjacent `(2i, 2i+1)` within each head (interleaved, not
+/// half-split); angle for pair `i` is `position / max_period^(2i/head_dim)`
+/// with `max_period = 10000` temporal. Upstream: `rope_i` (interleaved)
+/// rust/moshi-core/src/transformer.rs:357, inv_freq step_by(2) at :370,
+/// `max_period: 10000` lm.rs:93; PyTorch `apply_rope(interleave=True)`
+/// moshi/moshi/modules/rope.py:58-63, freqs :45-46. See docs/PARITY.md.
 pub fn rope_apply(x: &mut [f32], position: usize, num_heads: usize, max_period: f32) {
     let head_dim = x.len() / num_heads.max(1);
     for head in 0..num_heads {
@@ -132,7 +142,7 @@ pub fn transformer_block_forward(
     debug_assert_eq!(w.w_down.len(), d * ff);
 
     // Attention sub-block (pre-norm).
-    let h = rms_norm(x, &w.attn_norm, 1e-8);
+    let h = rms_norm(x, &w.attn_norm, RMS_EPS);
     let mut q = matvec(&w.wq, d, d, &h);
     let mut k = matvec(&w.wk, d, d, &h);
     let v = matvec(&w.wv, d, d, &h);
@@ -146,7 +156,7 @@ pub fn transformer_block_forward(
     let mut x: Vec<f32> = x.iter().zip(&attn).map(|(a, b)| a + b).collect();
 
     // SiLU-gated FFN sub-block (pre-norm): down(silu(gate) * up).
-    let h = rms_norm(&x, &w.ffn_norm, 1e-8);
+    let h = rms_norm(&x, &w.ffn_norm, RMS_EPS);
     let gate = matvec(&w.w_gate, ff, d, &h);
     let up = matvec(&w.w_up, ff, d, &h);
     let hidden: Vec<f32> = gate.iter().zip(&up).map(|(g, u)| silu(*g) * u).collect();

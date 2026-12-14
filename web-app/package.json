@@ -1,0 +1,9 @@
+{
+  "name": "moshi-rs-web-app",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test \"tests/*.test.mjs\"",
+    "check": "node --check app.js && node --check weights.js && node --check cf-worker.js && node --check worker.js && node --check worklet.js"
+  }
+}

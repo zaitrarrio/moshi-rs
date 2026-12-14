@@ -8,38 +8,45 @@
 //! - [`ForwardConfig`]: configurable dims (tiny for tests, medium/wide
 //!   synthetic presets, and the real Moshi shapes — constructible and
 //!   size-estimable without allocating 7B of synthetic weights).
-//! - [`SyntheticWeights`]: deterministic seeded weights, matrices
-//!   quantized with the moshi-core ggml Q8_0 / Q4_K quantizers,
-//!   embeddings and norm gammas kept f32. Fused matrices follow the
-//!   kernel layout: `qkv` is `[wq; wk; wv]` rows concatenated,
-//!   `gate_up` is `[w_gate; w_up]`.
+//! - [`ForwardWeights`]: matrices quantized with the moshi-core ggml
+//!   Q8_0 / Q4_K quantizers, **embeddings Q8_0** (the checkpoint's
+//!   native format; f32 tables were ~1.06 GB at stock shape), norm
+//!   gammas f32. Produced either synthetically
+//!   ([`ForwardWeights::generate`], seeded) or from a real GGUF
+//!   checkpoint (`crate::weights`). Fused matrices follow the kernel
+//!   layout: `qkv` is `[wq; wk; wv]` rows concatenated, `gate_up`
+//!   is `[w_gate; w_up]`.
 //! - [`CpuForward`]: the same step computed with moshi-core CPU
-//!   reference ops over the *dequantized* weights, greedy argmax
-//!   sampling. This is the ground truth the GPU step is checked
+//!   reference ops over the *dequantized* weights, with the GPU
+//!   sampler's CPU mirror (greedy by default). This is the ground
+//!   truth the GPU step is checked
 //!   against (same weights, same op order; only float reduction order
 //!   inside kernels differs).
 //!
 //! Step semantics mirror `moshi-core`'s `TinyDuplexEngine` minus the
-//! stub codec, delay aligner, and temperature sampling (greedy only —
-//! GPU-side argmax is what keeps the depth chain in one submission):
+//! stub codec and delay aligner (sampling is GPU-side, which is what
+//! keeps the depth chain in one submission):
 //!
 //! 1. Embed-sum of 17 streams in the order
 //!    `[text, own codebooks 0..8, user codebooks 0..8]`
 //!    (the caller applies the delay pattern when choosing tokens).
 //! 2. Temporal blocks (pre-norm, RoPE, KV ring), final RMSNorm,
-//!    text head, greedy text token.
+//!    text head, sampled text token.
 //! 3. Depth walk over the codebooks: per slice, `linear_in` projection
 //!    of the temporal state + previous-token embedding (text token for
 //!    slice 0), depth blocks (pre-norm, **no RoPE, no final norm** —
 //!    upstream depformer shape, as in the CPU engine), output head,
-//!    greedy token. Depth KV is fresh per frame and carried
+//!    sampled token. Depth KV is fresh per frame and carried
 //!    slice-to-slice within the frame.
 
 use moshi_core::config::{MoshiConfig, TransformerConfig};
 use moshi_core::cpu::{matvec, rms_norm, transformer_block_forward, BlockWeights};
 use moshi_core::kv::KvRingCache;
 use moshi_core::quant::{dequantize_q4_k, dequantize_q8_0, quantize_q4_k, quantize_q8_0};
-use moshi_core::sampling::{argmax, Rng};
+use moshi_core::sampling::Rng;
+
+use crate::gpu_sampling::{sample_mirror, FrameSampling};
+use crate::plan::{emb_row_bytes, plan_row_shards, RowShard};
 
 use crate::depth::QuantKind;
 
@@ -47,7 +54,7 @@ use crate::depth::QuantKind;
 pub const RMS_EPS: f32 = 1e-8;
 
 /// Synthetic-generation guard: refuse to materialize more than this many
-/// bytes of synthetic weights (quantized matrices + f32 embeddings).
+/// bytes of synthetic weights (quantized matrices + Q8 embeddings).
 /// Real Moshi shapes are ~8 GB quantized and must come from the weight
 /// loader, never from [`SyntheticWeights::generate`].
 pub const MAX_SYNTHETIC_BYTES: u64 = 1_500_000_000;
@@ -66,8 +73,12 @@ pub struct ForwardConfig {
     pub codebooks: usize,
     /// Audio vocabulary including pad (last index).
     pub audio_vocab: usize,
-    /// Text input vocabulary including pad (last index).
+    /// Text input vocabulary (32001 stock: 32000 pieces + start).
     pub text_in_vocab: usize,
+    /// Text pad token id fed on cold start / delay steps. Stock
+    /// Moshi: 3 (NOT the last index — 32000 is the start token;
+    /// docs/PARITY.md). Synthetic configs use the last index.
+    pub text_pad_token: u32,
     /// Text output vocabulary (argmax range; must be `<= text_in_vocab`
     /// so the sampled token can seed depth slice 0's embedding).
     pub text_out_vocab: usize,
@@ -106,6 +117,7 @@ impl ForwardConfig {
             codebooks: 8,
             audio_vocab: 129,
             text_in_vocab: 256,
+            text_pad_token: 255,
             text_out_vocab: 256,
             quant,
         }
@@ -139,6 +151,7 @@ impl ForwardConfig {
             codebooks: 8,
             audio_vocab: 2049,
             text_in_vocab: 4096,
+            text_pad_token: 4095,
             text_out_vocab: 4096,
             quant,
         }
@@ -173,6 +186,7 @@ impl ForwardConfig {
             codebooks: 8,
             audio_vocab: 2049,
             text_in_vocab: 32001,
+            text_pad_token: 3,
             text_out_vocab: 32000,
             quant,
         }
@@ -187,6 +201,7 @@ impl ForwardConfig {
             codebooks: cfg.audio_codebooks,
             audio_vocab: cfg.audio_vocab,
             text_in_vocab: cfg.text_in_vocab,
+            text_pad_token: cfg.text_pad(),
             text_out_vocab: cfg.text_out_vocab,
             quant,
         }
@@ -289,7 +304,9 @@ impl ForwardConfig {
     }
 
     /// Dispatches in the temporal stage of one frame:
-    /// embed_sum + layers * 12 + out_norm + text_head + argmax.
+    /// embed_gather + layers * 12 + out_norm + text_head + sample
+    /// (base count; row-sharded matrices add dispatches — see
+    /// `crate::plan::UploadPlan` for the authoritative count).
     /// Per layer: rms_norm, qkv, rope, kv_write, attention, attn_out,
     /// residual, rms_norm, gate_up, silu_mul, down, residual.
     pub fn temporal_dispatches(&self) -> usize {
@@ -297,7 +314,7 @@ impl ForwardConfig {
     }
 
     /// Dispatches in the depth stage of one frame:
-    /// codebooks * (linear_in + embed_add + layers * 11 + head + argmax).
+    /// codebooks * (linear_in + embed_gather + layers * 11 + head + sample).
     /// Per layer: rms_norm, qkv, kv_write, attention, attn_out,
     /// residual, rms_norm, gate_up, silu_mul, down, residual
     /// (no RoPE in the depformer). Matches `DepthScheduler`'s plan at
@@ -327,15 +344,17 @@ impl ForwardConfig {
         matrices + (2 * d * 4) as u64 // two f32 norm gammas
     }
 
-    /// Estimated GPU-resident bytes: quantized matrices + f32
-    /// embeddings/norms. Excludes activations/uniforms (small) and KV
-    /// (see [`Self::kv_bytes`]).
+    /// GPU-resident weight bytes: quantized matrices + Q8_0
+    /// embeddings + f32 norm gammas. Excludes activations/uniforms
+    /// and KV (see [`Self::kv_bytes`]; full accounting in
+    /// `crate::plan::UploadPlan`). At stock Q8 this equals the real
+    /// checkpoint's tensor-data size exactly.
     pub fn weight_bytes(&self) -> u64 {
         let (d, dd) = (self.temporal.d_model, self.depth.d_model);
         let mut total = 0u64;
-        // Temporal embedding tables: text + 2*codebooks audio, f32.
-        total += (self.text_in_vocab as u64) * (d as u64) * 4;
-        total += (2 * self.codebooks as u64) * (self.audio_vocab as u64) * (d as u64) * 4;
+        // Temporal embedding tables: text + 2*codebooks audio, Q8_0.
+        let emb_rows = self.text_in_vocab + 2 * self.codebooks * self.audio_vocab;
+        total += emb_rows as u64 * emb_row_bytes(d) as u64;
         total += self.temporal.num_layers as u64 * self.block_weight_bytes(&self.temporal);
         total += (d as u64) * 4; // out_norm
         total += self.quant_matrix_bytes(self.text_out_vocab, d);
@@ -346,7 +365,7 @@ impl ForwardConfig {
             } else {
                 self.audio_vocab
             };
-            total += (in_vocab as u64) * (dd as u64) * 4;
+            total += in_vocab as u64 * emb_row_bytes(dd) as u64;
             total += self.quant_matrix_bytes(dd, d); // linear_in
             total += self.depth.num_layers as u64 * self.block_weight_bytes(&self.depth);
             total += self.quant_matrix_bytes(self.audio_vocab - 1, dd); // linear_out
@@ -354,13 +373,17 @@ impl ForwardConfig {
         total
     }
 
-    /// KV ring bytes (f32 K + V): temporal per layer
-    /// `heads * context * head_dim`, depth likewise at depth context.
-    /// At stock Moshi shapes this is ~3.1 GB temporal — the known
-    /// browser-memory problem; f16 KV is future work.
+    /// KV ring bytes with f16 storage (the v0.3 default): temporal
+    /// per layer `2 * context * d_model * 2 B`, depth likewise.
+    /// Stock shape: ~1.57 GB (f32 was ~3.15 GB).
     pub fn kv_bytes(&self) -> u64 {
+        self.kv_bytes_with(true)
+    }
+
+    pub fn kv_bytes_with(&self, f16: bool) -> u64 {
+        let elem = if f16 { 2u64 } else { 4u64 };
         let stack = |t: &TransformerConfig| {
-            (t.num_layers as u64) * 2 * (t.context as u64) * (t.d_model as u64) * 4
+            (t.num_layers as u64) * 2 * (t.context as u64) * (t.d_model as u64) * elem
         };
         stack(&self.temporal) + stack(&self.depth)
     }
@@ -393,6 +416,47 @@ impl QuantMatrix {
     }
 }
 
+/// Dequantize one Q8_0 embedding row — the CPU mirror of one
+/// stream's contribution in `embed_gather_q8_sharded`. Exact vs
+/// slicing the fully dequantized table (same blocks, same math).
+pub fn gather_q8_row(table: &QuantMatrix, row: usize) -> Vec<f32> {
+    assert!(row < table.rows, "emb row {row} >= {}", table.rows);
+    let row_bytes = emb_row_bytes(table.cols);
+    let start = row * row_bytes;
+    dequantize_q8_0(&table.bytes[start..start + row_bytes], table.cols)
+}
+
+/// CPU mirror of row-sharded matvec dispatch: each shard computes
+/// its row range independently (the GPU writes via `y_off`), so the
+/// result is bit-identical to the unsharded matvec over the same
+/// dequantized weights. `shards` must partition `m.rows`
+/// (see `crate::plan::plan_row_shards`).
+pub fn matvec_sharded(
+    m: &QuantMatrix,
+    quant: QuantKind,
+    shards: &[RowShard],
+    x: &[f32],
+) -> Vec<f32> {
+    let w = m.dequantized(quant);
+    let mut y = vec![0.0f32; m.rows];
+    for shard in shards {
+        let part = matvec(
+            &w[shard.row_start * m.cols..shard.row_end() * m.cols],
+            shard.row_count,
+            m.cols,
+            x,
+        );
+        y[shard.row_start..shard.row_end()].copy_from_slice(&part);
+    }
+    y
+}
+
+/// Shards for a matrix at `cap` (convenience over `plan_row_shards`
+/// with the matrix's row bytes).
+pub fn matrix_shards(m: &QuantMatrix, quant: QuantKind, cap: u64) -> Result<Vec<RowShard>, String> {
+    plan_row_shards(m.rows, m.row_bytes(quant), cap)
+}
+
 /// One transformer block's weights in fused kernel layout.
 #[derive(Debug, Clone)]
 pub struct BlockWeightsQ {
@@ -407,39 +471,60 @@ pub struct BlockWeightsQ {
 /// One depth slice's (codebook step's) weight set.
 #[derive(Debug, Clone)]
 pub struct DepthSliceWeights {
-    /// Previous-token embedding table `[in_vocab, depth_d]`, f32.
+    /// Previous-token embedding table `[in_vocab, depth_d]`, Q8_0.
     /// Slice 0's in_vocab is the text vocab, later slices' the audio
     /// vocab (upstream depformer conditioning).
-    pub emb: Vec<f32>,
+    pub emb: QuantMatrix,
     pub in_vocab: usize,
     pub linear_in: QuantMatrix, // [depth_d, temporal_d]
     pub blocks: Vec<BlockWeightsQ>,
     pub linear_out: QuantMatrix, // [audio_vocab - 1, depth_d]
 }
 
-/// Deterministic synthetic weights for a [`ForwardConfig`].
+/// Owned forward weights for a [`ForwardConfig`]: synthetic
+/// ([`ForwardWeights::generate`]) or loaded from GGUF
+/// (`crate::weights::load_forward_weights`). The GPU upload path
+/// does not require this owned form — `crate::weights::WeightProvider`
+/// streams tensor-by-tensor from mmap — but the CPU oracle and
+/// tests use it.
 ///
-/// Generation order (fixed, seeded): temporal embedding tables
-/// (text, then own codebooks, then user codebooks), temporal blocks,
-/// text head, then per depth slice (emb, linear_in, blocks,
+/// Synthetic generation order (fixed, seeded): temporal embedding
+/// tables (text, then own codebooks, then user codebooks), temporal
+/// blocks, text head, then per depth slice (emb, linear_in, blocks,
 /// linear_out). Matrix entries are uniform in
 /// `(-1/sqrt(cols), 1/sqrt(cols))` like the tiny CPU engine; norm
-/// gammas are ones. These weights produce noise tokens — they exist to
-/// exercise wiring and measure kernel throughput shape, never speech.
+/// gammas are ones. Synthetic weights produce noise tokens — they
+/// exist to exercise wiring and measure kernel throughput shape,
+/// never speech.
 #[derive(Debug, Clone)]
-pub struct SyntheticWeights {
+pub struct ForwardWeights {
     pub config: ForwardConfig,
-    /// Concatenated temporal embedding tables, f32:
-    /// `[text_in_vocab, d]`, then `2 * codebooks` tables
-    /// `[audio_vocab, d]` (own first, then user).
-    pub temporal_emb_tables: Vec<f32>,
-    /// Element offset of each stream's table in `temporal_emb_tables`,
-    /// in stream order `[text, own.., user..]`.
-    pub temporal_emb_offsets: Vec<u32>,
+    /// Per-stream temporal embedding tables, Q8_0, in stream order
+    /// `[text, own.., user..]`: first `[text_in_vocab, d]`, then
+    /// `2 * codebooks` tables `[audio_vocab, d]`.
+    pub temporal_emb_tables: Vec<QuantMatrix>,
     pub temporal_blocks: Vec<BlockWeightsQ>,
     pub out_norm: Vec<f32>, // [d]
     pub text_head: QuantMatrix,
     pub depth_slices: Vec<DepthSliceWeights>,
+}
+
+/// Back-compat alias (v0.2 name).
+pub type SyntheticWeights = ForwardWeights;
+
+impl ForwardWeights {
+    /// Row offset of each stream's table in the concatenated
+    /// temporal embedding row space (what the sharded gather kernel
+    /// indexes with).
+    pub fn temporal_emb_row_offsets(&self) -> Vec<u32> {
+        let mut offsets = Vec::with_capacity(self.temporal_emb_tables.len());
+        let mut acc = 0u32;
+        for table in &self.temporal_emb_tables {
+            offsets.push(acc);
+            acc += table.rows as u32;
+        }
+        offsets
+    }
 }
 
 fn synth_f32(rng: &mut Rng, n: usize, scale: f32) -> Vec<f32> {
@@ -468,7 +553,7 @@ fn synth_block(rng: &mut Rng, t: &TransformerConfig, quant: QuantKind) -> BlockW
     }
 }
 
-impl SyntheticWeights {
+impl ForwardWeights {
     /// Generate with a fixed seed. Refuses configs whose estimated
     /// weight bytes exceed [`MAX_SYNTHETIC_BYTES`] (real Moshi shapes)
     /// instead of attempting a multi-GB allocation.
@@ -489,14 +574,16 @@ impl SyntheticWeights {
         let (d, dd) = (config.temporal.d_model, config.depth.d_model);
         let cb = config.codebooks;
 
-        let mut temporal_emb_tables = Vec::new();
-        let mut temporal_emb_offsets = Vec::with_capacity(config.num_streams());
-        let emb_scale = 1.0 / (d as f32).sqrt();
-        temporal_emb_offsets.push(0);
-        temporal_emb_tables.extend(synth_f32(&mut rng, config.text_in_vocab * d, emb_scale));
+        // Embeddings are Q8_0 whatever the matrix quant is.
+        let synth_emb = |rng: &mut Rng, rows: usize, dim: usize| QuantMatrix {
+            rows,
+            cols: dim,
+            bytes: quantize_q8_0(&synth_f32(rng, rows * dim, 1.0 / (dim as f32).sqrt())),
+        };
+        let mut temporal_emb_tables = Vec::with_capacity(config.num_streams());
+        temporal_emb_tables.push(synth_emb(&mut rng, config.text_in_vocab, d));
         for _ in 0..2 * cb {
-            temporal_emb_offsets.push(temporal_emb_tables.len() as u32);
-            temporal_emb_tables.extend(synth_f32(&mut rng, config.audio_vocab * d, emb_scale));
+            temporal_emb_tables.push(synth_emb(&mut rng, config.audio_vocab, d));
         }
 
         let temporal_blocks = (0..config.temporal.num_layers)
@@ -504,7 +591,6 @@ impl SyntheticWeights {
             .collect();
         let text_head = synth_quant(&mut rng, config.text_out_vocab, d, config.quant);
 
-        let depth_emb_scale = 1.0 / (dd as f32).sqrt();
         let depth_slices = (0..cb)
             .map(|s| {
                 let in_vocab = if s == 0 {
@@ -513,7 +599,7 @@ impl SyntheticWeights {
                     config.audio_vocab
                 };
                 DepthSliceWeights {
-                    emb: synth_f32(&mut rng, in_vocab * dd, depth_emb_scale),
+                    emb: synth_emb(&mut rng, in_vocab, dd),
                     in_vocab,
                     linear_in: synth_quant(&mut rng, dd, d, config.quant),
                     blocks: (0..config.depth.num_layers)
@@ -527,7 +613,6 @@ impl SyntheticWeights {
         Ok(Self {
             config,
             temporal_emb_tables,
-            temporal_emb_offsets,
             temporal_blocks,
             out_norm: vec![1.0; d],
             text_head,
@@ -552,7 +637,7 @@ impl FrameInput {
     /// All-pad input (text pad + audio pads): the cold-start frame.
     pub fn pad(config: &ForwardConfig) -> Self {
         Self {
-            text_token: (config.text_in_vocab - 1) as u32,
+            text_token: config.text_pad_token,
             own_tokens: vec![(config.audio_vocab - 1) as u32; config.codebooks],
             user_tokens: vec![(config.audio_vocab - 1) as u32; config.codebooks],
         }
@@ -659,28 +744,42 @@ struct CpuDepthSlice {
     linear_out: Vec<f32>,
 }
 
-/// CPU reference forward over dequantized synthetic weights: the
-/// correctness oracle for the GPU step. Uses moshi-core's
+/// CPU reference forward over dequantized weights: the correctness
+/// oracle for the GPU step. Uses moshi-core's
 /// `transformer_block_forward` / `rms_norm` / `matvec` directly.
+/// Options mirror the GPU layout choices so parity tests compare
+/// like with like: `kv_f16` rounds K/V through f16 on push (exactly
+/// the GPU storage), and `sampling` draws via the GPU sampler's CPU
+/// mirror with the same seeded state sequence.
 pub struct CpuForward {
     config: ForwardConfig,
-    emb_tables: Vec<f32>,
-    emb_offsets: Vec<u32>,
+    emb_tables: Vec<Vec<f32>>,
     temporal_blocks: Vec<BlockWeights>,
     out_norm: Vec<f32>,
     text_head: Vec<f32>,
     depth_slices: Vec<CpuDepthSlice>,
     temporal_kv: KvRingCache,
+    kv_f16: bool,
+    sampling: FrameSampling,
+    rng_state: u32,
     position: usize,
 }
 
 impl CpuForward {
-    pub fn new(weights: &SyntheticWeights) -> Self {
+    /// Greedy sampling, f32 KV (v0.2 oracle behaviour).
+    pub fn new(weights: &ForwardWeights) -> Self {
+        Self::with_options(weights, false, FrameSampling::default())
+    }
+
+    pub fn with_options(weights: &ForwardWeights, kv_f16: bool, sampling: FrameSampling) -> Self {
         let cfg = weights.config;
         Self {
             config: cfg,
-            emb_tables: weights.temporal_emb_tables.clone(),
-            emb_offsets: weights.temporal_emb_offsets.clone(),
+            emb_tables: weights
+                .temporal_emb_tables
+                .iter()
+                .map(|t| t.dequantized(QuantKind::Q8_0))
+                .collect(),
             temporal_blocks: weights
                 .temporal_blocks
                 .iter()
@@ -692,7 +791,7 @@ impl CpuForward {
                 .depth_slices
                 .iter()
                 .map(|s| CpuDepthSlice {
-                    emb: s.emb.clone(),
+                    emb: s.emb.dequantized(QuantKind::Q8_0),
                     linear_in: s.linear_in.dequantized(cfg.quant),
                     blocks: s
                         .blocks
@@ -702,11 +801,15 @@ impl CpuForward {
                     linear_out: s.linear_out.dequantized(cfg.quant),
                 })
                 .collect(),
-            temporal_kv: KvRingCache::new(
+            temporal_kv: KvRingCache::with_f16_storage(
                 cfg.temporal.num_layers,
                 cfg.temporal.context,
                 cfg.temporal.d_model,
+                kv_f16,
             ),
+            kv_f16,
+            sampling,
+            rng_state: sampling.seed,
             position: 0,
         }
     }
@@ -721,10 +824,12 @@ impl CpuForward {
 
     pub fn reset(&mut self) {
         self.temporal_kv.clear();
+        self.rng_state = self.sampling.seed;
         self.position = 0;
     }
 
-    /// One frame step, greedy sampling. Logits are always computed;
+    /// One frame step (sampling per constructor options; greedy by
+    /// default). Logits are always computed;
     /// `options.read_logits` only controls whether they are returned,
     /// mirroring the GPU readback contract.
     pub fn step(
@@ -739,8 +844,8 @@ impl CpuForward {
         // 1. Embed-sum in stream order [text, own.., user..].
         let mut x = vec![0.0f32; d];
         for (stream, &tok) in input.stream_tokens().iter().enumerate() {
-            let base = self.emb_offsets[stream] as usize + tok as usize * d;
-            for (a, b) in x.iter_mut().zip(&self.emb_tables[base..base + d]) {
+            let base = tok as usize * d;
+            for (a, b) in x.iter_mut().zip(&self.emb_tables[stream][base..base + d]) {
                 *a += b;
             }
         }
@@ -761,16 +866,19 @@ impl CpuForward {
         // 3. Final norm + text head + greedy token.
         let normed = rms_norm(&x, &self.out_norm, RMS_EPS);
         let text_logits = matvec(&self.text_head, cfg.text_out_vocab, d, &normed);
-        let text_token = argmax(&text_logits);
+        let text_token = sample_mirror(&text_logits, &self.sampling.text, &mut self.rng_state);
 
         // 4. Depth walk: fresh KV per frame, carried slice-to-slice,
         //    no RoPE, no final norm (depformer shape).
-        let mut depth_kv = KvRingCache::new(cfg.depth.num_layers, cfg.depth.context, dd);
+        let mut depth_kv =
+            KvRingCache::with_f16_storage(cfg.depth.num_layers, cfg.depth.context, dd, self.kv_f16);
         let mut audio_tokens = Vec::with_capacity(cfg.codebooks);
         let mut depth_logits = Vec::with_capacity(cfg.codebooks);
         let mut prev_token = text_token;
         for (s, slice) in self.depth_slices.iter().enumerate() {
-            let mut h = matvec(&slice.linear_in, dd, d, &x);
+            // Depformer input is the out-normed hidden (upstream lm.rs:897-899;
+            // docs/PARITY.md), not the raw temporal output.
+            let mut h = matvec(&slice.linear_in, dd, d, &normed);
             let base = prev_token as usize * dd;
             for (a, b) in h.iter_mut().zip(&slice.emb[base..base + dd]) {
                 *a += b;
@@ -787,7 +895,7 @@ impl CpuForward {
                 );
             }
             let logits = matvec(&slice.linear_out, cfg.audio_vocab - 1, dd, &h);
-            let tok = argmax(&logits);
+            let tok = sample_mirror(&logits, &self.sampling.depth, &mut self.rng_state);
             audio_tokens.push(tok);
             depth_logits.push(logits);
             prev_token = tok;
@@ -807,6 +915,7 @@ impl CpuForward {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use moshi_core::sampling::argmax;
 
     #[test]
     fn presets_validate_and_dispatch_counts() {
@@ -851,10 +960,11 @@ mod tests {
     #[test]
     fn moshi_shape_sizes_are_honest() {
         let cfg = ForwardConfig::moshi_shape(QuantKind::Q8_0);
-        // Temporal KV f32: 32 layers * 2 * 3000 * 4096 * 4 B = 3.15 GB.
-        let temporal_kv = 32u64 * 2 * 3000 * 4096 * 4;
-        assert!(cfg.kv_bytes() > temporal_kv);
-        assert!(cfg.kv_bytes() < temporal_kv + 100_000_000);
+        // KV f16 (default): 1,573,060,608 B; f32 exactly double.
+        assert_eq!(cfg.kv_bytes(), 1_573_060_608);
+        assert_eq!(cfg.kv_bytes_with(false), 2 * cfg.kv_bytes());
+        // Weight bytes == real checkpoint tensor-data size.
+        assert_eq!(cfg.weight_bytes(), 8_169_420_704 - 46_240);
         // Synthetic generation must refuse real shapes, not allocate.
         let err = SyntheticWeights::generate(cfg, 1).unwrap_err();
         assert!(err.contains("refusing synthetic generation"), "{err}");
@@ -887,7 +997,8 @@ mod tests {
             ),
             (256, 64)
         );
-        assert_eq!(a.temporal_emb_offsets.len(), 17);
+        assert_eq!(a.temporal_emb_tables.len(), 17);
+        assert_eq!(a.temporal_emb_row_offsets().len(), 17);
     }
 
     #[test]
@@ -901,7 +1012,7 @@ mod tests {
             assert_eq!(out.audio_tokens.len(), 8);
             assert!(out.audio_tokens.iter().all(|&t| t < 255));
             let logits = out.text_logits.as_ref().unwrap();
-            assert_eq!(logits.len(), 512);
+            assert_eq!(logits.len(), 511); // tiny text_out_vocab (start input-only)
             assert!(logits.iter().all(|v| v.is_finite()));
             assert_eq!(out.depth_logits.as_ref().unwrap().len(), 8);
             assert_eq!(out.depth_logits.as_ref().unwrap()[0].len(), 255);
@@ -940,6 +1051,115 @@ mod tests {
             .unwrap();
         assert!(out.text_logits.unwrap().iter().all(|v| v.is_finite()));
         assert_eq!(out.audio_tokens.len(), 8);
+    }
+
+    #[test]
+    fn quantized_gather_matches_dequantized_table() {
+        let weights = ForwardWeights::generate(ForwardConfig::tiny(), 3).unwrap();
+        for table in &weights.temporal_emb_tables {
+            let full = table.dequantized(QuantKind::Q8_0);
+            for row in [0, 1, table.rows / 2, table.rows - 1] {
+                assert_eq!(
+                    gather_q8_row(table, row),
+                    full[row * table.cols..(row + 1) * table.cols],
+                    "row {row}"
+                );
+            }
+        }
+        // Depth slice-0 table (text vocab rows) too.
+        let table = &weights.depth_slices[0].emb;
+        let full = table.dequantized(QuantKind::Q8_0);
+        assert_eq!(
+            gather_q8_row(table, 7),
+            full[7 * table.cols..8 * table.cols]
+        );
+    }
+
+    #[test]
+    fn sharded_matvec_matches_unsharded_exactly() {
+        // Medium Q8 text head (256x256) forced into many shards by a
+        // tiny cap; also Q4_K gate_up. Row sharding must be exact.
+        for quant in [QuantKind::Q8_0, QuantKind::Q4_K] {
+            let weights = ForwardWeights::generate(ForwardConfig::medium(quant), 5).unwrap();
+            let m = &weights.temporal_blocks[0].gate_up;
+            let x: Vec<f32> = (0..m.cols).map(|i| ((i % 13) as f32 - 6.0) / 7.0).collect();
+            let unsharded = matvec(&m.dequantized(quant), m.rows, m.cols, &x);
+            for cap in [1024u64, 4096, 1 << 20] {
+                let shards = matrix_shards(m, quant, cap).unwrap();
+                assert_eq!(shards.iter().map(|s| s.row_count).sum::<usize>(), m.rows);
+                assert!(shards.iter().all(|s| s.bytes <= cap));
+                assert_eq!(
+                    matvec_sharded(m, quant, &shards, &x),
+                    unsharded,
+                    "cap {cap}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cpu_f16_kv_close_to_f32_and_sampling_deterministic() {
+        use moshi_core::sampling::SamplingParams;
+        let weights = ForwardWeights::generate(ForwardConfig::medium(QuantKind::Q8_0), 11).unwrap();
+        let cfg = weights.config;
+        let run = |kv_f16: bool, sampling: FrameSampling| {
+            let mut cpu = CpuForward::with_options(&weights, kv_f16, sampling);
+            let mut input = FrameInput::pad(&cfg);
+            let mut outs = Vec::new();
+            for _ in 0..4 {
+                let out = cpu.step(&input, StepOptions { read_logits: true }).unwrap();
+                input = FrameInput {
+                    text_token: out.text_token,
+                    own_tokens: out.audio_tokens.clone(),
+                    user_tokens: vec![0; cfg.codebooks],
+                };
+                outs.push(out);
+            }
+            outs
+        };
+        let f32_outs = run(false, FrameSampling::default());
+        let f16_outs = run(true, FrameSampling::default());
+        let mut max_diff = 0.0f32;
+        for (a, b) in f32_outs.iter().zip(&f16_outs) {
+            for (x, y) in a
+                .text_logits
+                .as_ref()
+                .unwrap()
+                .iter()
+                .zip(b.text_logits.as_ref().unwrap())
+            {
+                max_diff = max_diff.max((x - y).abs());
+            }
+        }
+        eprintln!("cpu f16-vs-f32 KV text-logit max diff over 4 frames: {max_diff:.3e}");
+        // f16 KV rounding (rel <= 2^-11 per stored element) through
+        // 2 layers stays well under the GPU parity tolerance scale.
+        assert!(max_diff < 5e-3, "f16 KV logit diff {max_diff}");
+        // Sampled run: same seed reproduces, tokens in vocab.
+        let sampling = FrameSampling {
+            text: SamplingParams {
+                temperature: 0.8,
+                top_k: 40,
+                top_p: 0.95,
+            },
+            depth: SamplingParams {
+                temperature: 0.8,
+                top_k: 40,
+                top_p: 0.95,
+            },
+            seed: 42,
+        };
+        let a = run(true, sampling);
+        let b = run(true, sampling);
+        assert_eq!(
+            a.iter()
+                .map(|o| (o.text_token, o.audio_tokens.clone()))
+                .collect::<Vec<_>>(),
+            b.iter()
+                .map(|o| (o.text_token, o.audio_tokens.clone()))
+                .collect::<Vec<_>>()
+        );
+        assert!(a.iter().all(|o| o.audio_tokens.iter().all(|&t| t < 128)));
     }
 
     #[test]

@@ -3,8 +3,12 @@
 //! command-buffer submission** (two compute passes — temporal, then
 //! depth — so GPU timestamps can split the stages; still one submit).
 //!
-//! Construction uploads synthetic weights ([`SyntheticWeights`]) once
-//! and prebuilds every bind group for the whole frame: the dispatch
+//! Construction uploads weights once — synthetic
+//! ([`ForwardWeights`]) or streamed from a real GGUF checkpoint
+//! ([`crate::weights::GgufProvider`]) through the same
+//! [`WeightProvider`] interface, sharded to the binding cap per
+//! [`crate::plan::UploadPlan`] with f16 KV by default — and
+//! prebuilds every bind group for the whole frame: the dispatch
 //! list is static for a given config, so a step only updates the input
 //! tokens + three dynamic uniform slots per temporal layer (RoPE
 //! position, KV slot, attention window), encodes the prebuilt sites,
@@ -12,8 +16,8 @@
 //! once, and maps the staging buffer for readback.
 //!
 //! The depth chain never leaves the GPU between codebook steps: the
-//! text `argmax` writes token slot 0, slice 0's `embed_add` reads it,
-//! slice k's `argmax` writes slot k+1, and so on — the sts-web
+//! text `sample` writes token slot 0, slice 0's embedding gather
+//! reads it, slice k's `sample` writes slot k+1, and so on — the sts-web
 //! one-submit lesson (their framework path created ~150 command
 //! buffers per frame; see `docs/WGPU-FORWARD.md`).
 //!
@@ -26,12 +30,20 @@
 use std::sync::{Arc, Mutex};
 use std::task::{Poll, Waker};
 
+use moshi_core::sampling::SamplingParams;
+
 use crate::depth::QuantKind;
 use crate::device::WgpuBackend;
 use crate::forward::{
-    BlockWeightsQ, ForwardConfig, FrameInput, FrameOutput, QuantMatrix, StepOptions, StepStats,
-    SyntheticWeights, RMS_EPS,
+    BlockWeightsQ, ForwardConfig, ForwardWeights, FrameInput, FrameOutput, QuantMatrix,
+    StepOptions, StepStats, RMS_EPS,
 };
+use crate::gpu_sampling::effective_top_k;
+use crate::plan::{
+    emb_row_bytes, padded4, plan_row_shards, quant_row_bytes, GpuForwardOptions, RowShard,
+    UploadPlan,
+};
+use crate::weights::{QuantMatrixRef, WeightProvider};
 use crate::{geometry, Result, WgpuError};
 
 /// One prebuilt dispatch: pipeline + bind group + geometry, in frame
@@ -90,6 +102,8 @@ fn pad4(mut bytes: Vec<u8>) -> Vec<u8> {
 struct Builder<'a> {
     backend: &'a WgpuBackend,
     config: ForwardConfig,
+    options: GpuForwardOptions,
+    plan: UploadPlan,
     buffers: Vec<wgpu::Buffer>,
     sites: Vec<Site>,
     static_arena: wgpu::Buffer,
@@ -102,13 +116,24 @@ struct Builder<'a> {
 }
 
 impl<'a> Builder<'a> {
-    fn new(backend: &'a WgpuBackend, config: ForwardConfig) -> Self {
+    fn new(
+        backend: &'a WgpuBackend,
+        config: ForwardConfig,
+        mut options: GpuForwardOptions,
+    ) -> Result<Self> {
         // Uniform binding offsets must be multiples of
         // min_uniform_buffer_offset_alignment (256 under default
         // limits); one slot per dispatch site.
         let stride = (backend.limits.min_uniform_buffer_offset_alignment as usize).max(64);
+        options.uniform_stride = stride;
+        // Shard to the conservative cap, or the adapter limit when
+        // the adapter is stricter than the cap.
+        options.binding_cap = options
+            .binding_cap
+            .min(backend.limits.max_storage_buffer_binding_size);
+        let plan = UploadPlan::new(config, options).map_err(WgpuError::InvalidConfig)?;
         let dynamic_sites = 3 * config.temporal.num_layers;
-        let static_sites = config.total_dispatches() - dynamic_sites;
+        let static_sites = plan.dispatches - dynamic_sites;
         let make_arena = |label: &str, sites: usize| {
             backend.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
@@ -122,9 +147,11 @@ impl<'a> Builder<'a> {
             (QuantKind::Q4_K, true) => "dequant_matvec_q4_k_subgroup",
             (QuantKind::Q4_K, false) => "dequant_matvec_q4_k",
         };
-        Self {
+        Ok(Self {
             backend,
             config,
+            options,
+            plan,
             buffers: Vec::new(),
             sites: Vec::with_capacity(config.total_dispatches()),
             static_arena: make_arena("uniforms-static", static_sites),
@@ -134,7 +161,7 @@ impl<'a> Builder<'a> {
             dynamic_cpu: vec![0u8; dynamic_sites * stride],
             stride,
             matvec_pipeline,
-        }
+        })
     }
 
     /// Create a buffer, optionally uploading `data` (length must be a
@@ -154,13 +181,12 @@ impl<'a> Builder<'a> {
                 limits.max_buffer_size
             )));
         }
-        if usage.contains(wgpu::BufferUsages::STORAGE)
-            && size > limits.max_storage_buffer_binding_size
-        {
+        if usage.contains(wgpu::BufferUsages::STORAGE) && size > self.options.binding_cap {
             return Err(WgpuError::BufferTooLarge(format!(
-                "{label}: {size} B exceeds max_storage_buffer_binding_size {} B \
-                 (embedding tables / weight buffers this large need sharding)",
-                limits.max_storage_buffer_binding_size
+                "{label}: {size} B exceeds binding cap {} B \
+                 (adapter max_storage_buffer_binding_size {} B; \
+                 this buffer should have been sharded by the upload plan)",
+                self.options.binding_cap, limits.max_storage_buffer_binding_size
             )));
         }
         let buf = self.backend.device.create_buffer(&wgpu::BufferDescriptor {
@@ -186,12 +212,107 @@ impl<'a> Builder<'a> {
         )
     }
 
+    /// Flush pending `queue.write_buffer` staging and wait for the
+    /// copies to complete. Construction uploads ~8 GB at stock
+    /// shape; without periodic flushes wgpu may hold staging copies
+    /// for every write until the first frame submit, doubling peak
+    /// memory. Called after embeddings, each block, and each depth
+    /// slice (construction only; the frame step never flushes).
+    fn flush_writes(&self) {
+        self.backend.queue.submit([]);
+        let _ = self.backend.device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        });
+    }
+
     fn scratch(&mut self, label: &str, elems: usize) -> Result<wgpu::Buffer> {
         self.buffer(label, (elems * 4) as u64, wgpu::BufferUsages::STORAGE, None)
     }
 
-    fn quant_buffer(&mut self, label: &str, m: &QuantMatrix) -> Result<wgpu::Buffer> {
-        self.storage(label, &pad4(m.bytes.clone()))
+    fn scratch_bytes(&mut self, label: &str, bytes: u64) -> Result<wgpu::Buffer> {
+        self.buffer(label, padded4(bytes), wgpu::BufferUsages::STORAGE, None)
+    }
+
+    /// Upload a quantized matrix as row shards under the binding
+    /// cap (one buffer when it fits). Returns `(buffer, shard)` per
+    /// shard in row order.
+    fn quant_buffers(
+        &mut self,
+        label: &str,
+        rows: usize,
+        cols: usize,
+        bytes: &[u8],
+    ) -> Result<Vec<(wgpu::Buffer, RowShard)>> {
+        let row_bytes = quant_row_bytes(self.config.quant, cols);
+        debug_assert_eq!(bytes.len(), rows * row_bytes, "{label} byte length");
+        let shards = plan_row_shards(rows, row_bytes, self.options.binding_cap)
+            .map_err(WgpuError::InvalidConfig)?;
+        let mut out = Vec::with_capacity(shards.len());
+        for shard in shards {
+            let slice =
+                &bytes[shard.byte_offset as usize..(shard.byte_offset + shard.bytes) as usize];
+            let buf = self.storage(label, &pad4(slice.to_vec()))?;
+            out.push((buf, shard));
+        }
+        Ok(out)
+    }
+
+    fn quant_matrix_buffers(
+        &mut self,
+        label: &str,
+        m: &QuantMatrix,
+    ) -> Result<Vec<(wgpu::Buffer, RowShard)>> {
+        self.quant_buffers(label, m.rows, m.cols, &m.bytes)
+    }
+
+    /// Upload Q8_0 embedding tables (concatenated row space) into
+    /// row-shard buffers. Tables may straddle shard boundaries;
+    /// each intersection is one `queue.write_buffer` at a 4-aligned
+    /// row offset (plan guarantees row_bytes % 4 == 0 for temporal;
+    /// depth tables are single-table so offsets are shard-relative
+    /// row starts of one table — also 4-aligned when the table
+    /// shards, since shard row counts x row_bytes stay aligned for
+    /// the dims the plan accepts... depth dim 32 row_bytes=34 only
+    /// occurs unsharded at offset 0).
+    fn emb_shard_buffers(
+        &mut self,
+        label: &str,
+        tables: &[QuantMatrixRef<'_>],
+        shards: &[RowShard],
+    ) -> Result<Vec<wgpu::Buffer>> {
+        let dim = tables.first().map(|t| t.cols).unwrap_or(0);
+        let row_bytes = emb_row_bytes(dim);
+        let mut bufs = Vec::with_capacity(shards.len());
+        for shard in shards {
+            bufs.push(self.buffer(
+                label,
+                padded4(shard.bytes),
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                None,
+            )?);
+        }
+        let mut table_row_start = 0usize;
+        for table in tables {
+            debug_assert_eq!(table.bytes.len(), table.rows * row_bytes);
+            for (buf, shard) in bufs.iter().zip(shards) {
+                let lo = table_row_start.max(shard.row_start);
+                let hi = (table_row_start + table.rows).min(shard.row_end());
+                if lo < hi {
+                    let src_off = (lo - table_row_start) * row_bytes;
+                    let dst_off = (lo - shard.row_start) * row_bytes;
+                    let len = (hi - lo) * row_bytes;
+                    debug_assert_eq!(dst_off % 4, 0, "emb write offset alignment");
+                    self.backend.queue.write_buffer(
+                        buf,
+                        dst_off as u64,
+                        &pad4(table.bytes[src_off..src_off + len].to_vec()),
+                    );
+                }
+            }
+            table_row_start += table.rows;
+        }
+        Ok(bufs)
     }
 
     /// Allocate a static uniform slot holding `words`; returns the
@@ -253,36 +374,142 @@ impl<'a> Builder<'a> {
         });
     }
 
+    /// One matvec dispatch per row shard (usually one; the stock
+    /// text head is two). Shards write disjoint row ranges via
+    /// `y_off`, so no partial-sum reduction is needed.
     #[allow(clippy::too_many_arguments)]
-    fn matvec_site(
+    fn matvec_sites(
         &mut self,
         label: &'static str,
-        weights: &wgpu::Buffer,
-        m: &QuantMatrix,
+        shards: &[(wgpu::Buffer, RowShard)],
+        cols: usize,
         x: &wgpu::Buffer,
         y: &wgpu::Buffer,
         x_off: u32,
         y_off: u32,
     ) {
+        for (weights, shard) in shards {
+            let params = self.static_params(&[
+                shard.row_count as u32,
+                cols as u32,
+                quant_row_bytes(self.config.quant, cols) as u32,
+                x_off,
+                y_off + shard.row_start as u32,
+                0,
+                0,
+                0,
+            ]);
+            self.site(
+                self.matvec_pipeline,
+                label,
+                geometry::matvec_workgroups(shard.row_count as u32),
+                vec![
+                    (0, weights.clone(), 0, weights.size()),
+                    (1, x.clone(), 0, x.size()),
+                    (2, y.clone(), 0, y.size()),
+                    (3, params.0, params.1, params.2),
+                ],
+            );
+        }
+    }
+
+    /// Sharded Q8 embedding gather site (temporal embed-sum when
+    /// `add_proj` is false / `num_streams` > 1; depth embed-add
+    /// otherwise). Unused shard bindings alias shard 0.
+    #[allow(clippy::too_many_arguments)]
+    fn embed_gather_site(
+        &mut self,
+        label: &'static str,
+        shard_bufs: &[wgpu::Buffer],
+        shards: &[RowShard],
+        total_rows: usize,
+        dim: usize,
+        num_streams: usize,
+        token_off: u32,
+        tokens: &wgpu::Buffer,
+        offsets: &wgpu::Buffer,
+        proj: &wgpu::Buffer,
+        out: &wgpu::Buffer,
+        add_proj: bool,
+    ) {
+        let end = |i: usize| -> u32 {
+            shards
+                .get(i)
+                .map(|s| s.row_end() as u32)
+                .unwrap_or(total_rows as u32)
+        };
         let params = self.static_params(&[
-            m.rows as u32,
-            m.cols as u32,
-            m.row_bytes(self.config.quant) as u32,
-            x_off,
-            y_off,
+            dim as u32,
+            num_streams as u32,
+            emb_row_bytes(dim) as u32,
+            token_off,
+            end(0),
+            end(1),
+            end(2),
+            add_proj as u32,
+            0,
             0,
             0,
             0,
         ]);
+        let shard_buf = |i: usize| {
+            let b = shard_bufs.get(i).unwrap_or(&shard_bufs[0]);
+            b.clone()
+        };
+        let mut entries: Vec<(u32, wgpu::Buffer, u64, u64)> = (0..4)
+            .map(|i| {
+                let b = shard_buf(i);
+                (i as u32, b.clone(), 0, b.size())
+            })
+            .collect();
+        entries.push((4, tokens.clone(), 0, tokens.size()));
+        entries.push((5, offsets.clone(), 0, offsets.size()));
+        entries.push((6, proj.clone(), 0, proj.size()));
+        entries.push((7, out.clone(), 0, out.size()));
+        entries.push((8, params.0, params.1, params.2));
         self.site(
-            self.matvec_pipeline,
+            "embed_gather_q8_sharded",
             label,
-            geometry::matvec_workgroups(m.rows as u32),
+            geometry::elementwise_workgroups(dim as u32),
+            entries,
+        );
+    }
+
+    /// GPU sampling site (temperature/top-k/top-p; greedy when
+    /// temperature <= 0). Replaces the v0.2 argmax dispatch 1-for-1.
+    #[allow(clippy::too_many_arguments)]
+    fn sample_site(
+        &mut self,
+        label: &'static str,
+        logits: &wgpu::Buffer,
+        scratch: &wgpu::Buffer,
+        token_out: &wgpu::Buffer,
+        rng_state: &wgpu::Buffer,
+        n: usize,
+        logits_off: u32,
+        out_off: u32,
+        params: SamplingParams,
+    ) {
+        let uniform = self.static_params(&[
+            n as u32,
+            logits_off,
+            out_off,
+            effective_top_k(&params, n) as u32,
+            params.temperature.to_bits(),
+            params.top_p.to_bits(),
+            0,
+            0,
+        ]);
+        self.site(
+            "sample",
+            label,
+            geometry::argmax_workgroups(),
             vec![
-                (0, weights.clone(), 0, weights.size()),
-                (1, x.clone(), 0, x.size()),
-                (2, y.clone(), 0, y.size()),
-                (3, params.0, params.1, params.2),
+                (0, logits.clone(), 0, logits.size()),
+                (1, scratch.clone(), 0, scratch.size()),
+                (2, token_out.clone(), 0, token_out.size()),
+                (3, rng_state.clone(), 0, rng_state.size()),
+                (4, uniform.0, uniform.1, uniform.2),
             ],
         );
     }
@@ -355,13 +582,13 @@ impl<'a> Builder<'a> {
         let (d, ff) = (t.d_model, t.dim_feedforward);
         let attn_norm = self.storage("attn_norm", &f32_bytes(&block.attn_norm))?;
         let ffn_norm = self.storage("ffn_norm", &f32_bytes(&block.ffn_norm))?;
-        let qkv_w = self.quant_buffer("qkv", &block.qkv)?;
-        let wo_w = self.quant_buffer("wo", &block.wo)?;
-        let gate_up_w = self.quant_buffer("gate_up", &block.gate_up)?;
-        let down_w = self.quant_buffer("down", &block.down)?;
+        let qkv_w = self.quant_matrix_buffers("qkv", &block.qkv)?;
+        let wo_w = self.quant_matrix_buffers("wo", &block.wo)?;
+        let gate_up_w = self.quant_matrix_buffers("gate_up", &block.gate_up)?;
+        let down_w = self.quant_matrix_buffers("down", &block.down)?;
 
         self.rms_site("attn_norm", x, &attn_norm, normed, d);
-        self.matvec_site("qkv", &qkv_w, &block.qkv, normed, qkv, 0, 0);
+        self.matvec_sites("qkv", &qkv_w, block.qkv.cols, normed, qkv, 0, 0);
 
         let head_dim = t.head_dim() as u32;
         match dynamic {
@@ -377,9 +604,15 @@ impl<'a> Builder<'a> {
                     ],
                 );
                 self.site(
+                    if self.options.kv_f16 {
+                        "kv_write_f16"
+                    } else {
+                        "kv_write"
+                    },
                     "kv_write",
-                    "kv_write",
-                    geometry::elementwise_workgroups(d as u32),
+                    geometry::elementwise_workgroups(
+                        (d / if self.options.kv_f16 { 2 } else { 1 }) as u32,
+                    ),
                     vec![
                         (0, qkv.clone(), 0, qkv.size()),
                         (1, k_cache.clone(), 0, k_cache.size()),
@@ -388,7 +621,11 @@ impl<'a> Builder<'a> {
                     ],
                 );
                 self.site(
-                    "decode_attention",
+                    if self.options.kv_f16 {
+                        "decode_attention_f16"
+                    } else {
+                        "decode_attention"
+                    },
                     "attention",
                     geometry::decode_attention_workgroups(t.num_heads as u32),
                     vec![
@@ -412,9 +649,15 @@ impl<'a> Builder<'a> {
                     0,
                 ]);
                 self.site(
+                    if self.options.kv_f16 {
+                        "kv_write_f16"
+                    } else {
+                        "kv_write"
+                    },
                     "kv_write",
-                    "kv_write",
-                    geometry::elementwise_workgroups(d as u32),
+                    geometry::elementwise_workgroups(
+                        (d / if self.options.kv_f16 { 2 } else { 1 }) as u32,
+                    ),
                     vec![
                         (0, qkv.clone(), 0, qkv.size()),
                         (1, k_cache.clone(), 0, k_cache.size()),
@@ -434,7 +677,11 @@ impl<'a> Builder<'a> {
                     0,
                 ]);
                 self.site(
-                    "decode_attention",
+                    if self.options.kv_f16 {
+                        "decode_attention_f16"
+                    } else {
+                        "decode_attention"
+                    },
                     "attention",
                     geometry::decode_attention_workgroups(t.num_heads as u32),
                     vec![
@@ -448,10 +695,18 @@ impl<'a> Builder<'a> {
             }
         }
 
-        self.matvec_site("attn_out", &wo_w, &block.wo, attn, proj, 0, 0);
+        self.matvec_sites("attn_out", &wo_w, block.wo.cols, attn, proj, 0, 0);
         self.residual_site("residual_attn", x, proj, x_tmp, d);
         self.rms_site("ffn_norm", x_tmp, &ffn_norm, normed, d);
-        self.matvec_site("gate_up", &gate_up_w, &block.gate_up, normed, gate_up, 0, 0);
+        self.matvec_sites(
+            "gate_up",
+            &gate_up_w,
+            block.gate_up.cols,
+            normed,
+            gate_up,
+            0,
+            0,
+        );
         let silu_params = self.static_params(&[ff as u32, 0, ff as u32, 0]);
         self.site(
             "silu_mul",
@@ -464,7 +719,7 @@ impl<'a> Builder<'a> {
                 (3, silu_params.0, silu_params.1, silu_params.2),
             ],
         );
-        self.matvec_site("down", &down_w, &block.down, hidden, proj, 0, 0);
+        self.matvec_sites("down", &down_w, block.down.cols, hidden, proj, 0, 0);
         self.residual_site("residual_ffn", x_tmp, proj, x, d);
         Ok(())
     }
@@ -475,6 +730,8 @@ impl<'a> Builder<'a> {
 pub struct GpuForward {
     backend: WgpuBackend,
     config: ForwardConfig,
+    options: GpuForwardOptions,
+    plan: UploadPlan,
     // Keeps every weight/scratch/KV buffer alive; bind groups also
     // reference them, but explicit ownership documents the lifetime.
     _buffers: Vec<wgpu::Buffer>,
@@ -488,6 +745,7 @@ pub struct GpuForward {
     dynamic_slots: Vec<DynamicSlots>,
     input_tokens: wgpu::Buffer,
     token_out: wgpu::Buffer,
+    rng_state: wgpu::Buffer,
     text_logits: wgpu::Buffer,
     depth_logits: wgpu::Buffer,
     staging: wgpu::Buffer,
@@ -497,25 +755,55 @@ pub struct GpuForward {
 }
 
 impl GpuForward {
-    /// Create a backend (adapter probe) and upload weights.
+    /// Create a backend (adapter probe) and upload weights with
+    /// default options (128 MiB binding cap, f16 KV, greedy).
     /// `Err(WgpuError::NoAdapter)` on GPU-less machines — callers
     /// (CLI, tests) treat that as a graceful diagnostic, not a failure.
-    pub async fn new_async(weights: &SyntheticWeights) -> Result<Self> {
+    pub async fn new_async(weights: &ForwardWeights) -> Result<Self> {
+        Self::new_async_with_options(weights, GpuForwardOptions::default()).await
+    }
+
+    pub async fn new_async_with_options(
+        weights: &ForwardWeights,
+        options: GpuForwardOptions,
+    ) -> Result<Self> {
         let backend = WgpuBackend::new_async().await?;
-        Self::with_backend(backend, weights)
+        Self::with_provider(backend, weights, options)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn new_blocking(weights: &SyntheticWeights) -> Result<Self> {
+    pub fn new_blocking(weights: &ForwardWeights) -> Result<Self> {
         pollster::block_on(Self::new_async(weights))
     }
 
-    /// Upload weights to an existing backend and prebuild the frame's
-    /// dispatch list. Probing the adapter first (via
-    /// [`WgpuBackend::new_blocking`]) lets callers skip synthetic
-    /// weight generation entirely on GPU-less machines.
-    pub fn with_backend(backend: WgpuBackend, weights: &SyntheticWeights) -> Result<Self> {
-        let config = weights.config;
+    /// Upload owned weights to an existing backend (default options).
+    /// Probing the adapter first (via [`WgpuBackend::new_blocking`])
+    /// lets callers skip synthetic weight generation entirely on
+    /// GPU-less machines.
+    pub fn with_backend(backend: WgpuBackend, weights: &ForwardWeights) -> Result<Self> {
+        Self::with_provider(backend, weights, GpuForwardOptions::default())
+    }
+
+    pub fn with_backend_options(
+        backend: WgpuBackend,
+        weights: &ForwardWeights,
+        options: GpuForwardOptions,
+    ) -> Result<Self> {
+        Self::with_provider(backend, weights, options)
+    }
+
+    /// Upload from any [`WeightProvider`] — synthetic owned weights
+    /// or a streaming GGUF checkpoint — sharded per the upload plan,
+    /// and prebuild the frame's dispatch list. Tensors are fetched,
+    /// uploaded, and dropped one block/slice at a time, so peak host
+    /// memory is one block plus the GPU buffers, never a second copy
+    /// of the checkpoint.
+    pub fn with_provider(
+        backend: WgpuBackend,
+        provider: &dyn WeightProvider,
+        options: GpuForwardOptions,
+    ) -> Result<Self> {
+        let config = provider.config();
         config.validate().map_err(WgpuError::InvalidConfig)?;
         let (d, dd) = (config.temporal.d_model, config.depth.d_model);
         let (ff, dff) = (
@@ -523,18 +811,28 @@ impl GpuForward {
             config.depth.dim_feedforward,
         );
         let cb = config.codebooks;
+        let load = |e: String| WgpuError::Weights(e);
 
-        let mut b = Builder::new(&backend, config);
+        let mut b = Builder::new(&backend, config, options)?;
+        let plan = b.plan.clone();
 
-        // ---- temporal embedding tables + token buffers ----
-        let emb_tables = b.storage(
-            "temporal_emb_tables",
-            &f32_bytes(&weights.temporal_emb_tables),
-        )?;
-        let emb_offsets = b.storage(
-            "temporal_emb_offsets",
-            &u32_bytes(&weights.temporal_emb_offsets),
-        )?;
+        // ---- temporal embedding shards + token buffers ----
+        let emb_tables: Vec<QuantMatrixRef<'_>> = (0..config.num_streams())
+            .map(|s| provider.temporal_emb_table(s).map_err(load))
+            .collect::<Result<Vec<_>>>()?;
+        let mut emb_offsets = Vec::with_capacity(emb_tables.len());
+        let mut row_acc = 0u32;
+        for t in &emb_tables {
+            emb_offsets.push(row_acc);
+            row_acc += t.rows as u32;
+        }
+        let temporal_emb_rows = row_acc as usize;
+        let emb_shard_bufs =
+            b.emb_shard_buffers("temporal_emb", &emb_tables, &plan.temporal_emb_shards)?;
+        drop(emb_tables);
+        b.flush_writes();
+        let emb_offsets_buf = b.storage("temporal_emb_offsets", &u32_bytes(&emb_offsets))?;
+        let zero_offsets = b.storage("zero_offsets", &u32_bytes(&[0]))?;
         let input_tokens = b.buffer(
             "input_tokens",
             (config.num_streams() * 4) as u64,
@@ -547,8 +845,18 @@ impl GpuForward {
             wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
             None,
         )?;
+        let rng_state = b.buffer(
+            "rng_state",
+            4,
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            Some(&options.sampling.seed.to_le_bytes()),
+        )?;
+        let sample_scratch = b.scratch(
+            "sample_scratch",
+            config.text_out_vocab.max(config.audio_vocab - 1),
+        )?;
 
-        // ---- temporal scratch + KV rings ----
+        // ---- temporal scratch + KV rings (f16 packed by default) ----
         let x = b.scratch("x", d)?;
         let x_tmp = b.scratch("x_tmp", d)?;
         let normed = b.scratch("normed", d)?;
@@ -557,12 +865,14 @@ impl GpuForward {
         let proj = b.scratch("proj_out", d)?;
         let gate_up = b.scratch("gate_up_out", 2 * ff)?;
         let hidden = b.scratch("hidden", ff)?;
-        let kv_elems = |t: &moshi_core::TransformerConfig| t.context * t.d_model;
+        let kv_elem = if options.kv_f16 { 2u64 } else { 4u64 };
+        let kv_bytes =
+            |t: &moshi_core::TransformerConfig| t.context as u64 * t.d_model as u64 * kv_elem;
         let mut temporal_kv = Vec::new();
         for _ in 0..config.temporal.num_layers {
             temporal_kv.push((
-                b.scratch("temporal_k_cache", kv_elems(&config.temporal))?,
-                b.scratch("temporal_v_cache", kv_elems(&config.temporal))?,
+                b.scratch_bytes("temporal_k_cache", kv_bytes(&config.temporal))?,
+                b.scratch_bytes("temporal_v_cache", kv_bytes(&config.temporal))?,
             ));
         }
 
@@ -579,8 +889,8 @@ impl GpuForward {
         let mut depth_kv = Vec::new();
         for _ in 0..config.depth.num_layers {
             depth_kv.push((
-                b.scratch("depth_k_cache", kv_elems(&config.depth))?,
-                b.scratch("depth_v_cache", kv_elems(&config.depth))?,
+                b.scratch_bytes("depth_k_cache", kv_bytes(&config.depth))?,
+                b.scratch_bytes("depth_v_cache", kv_bytes(&config.depth))?,
             ));
         }
 
@@ -608,23 +918,26 @@ impl GpuForward {
             .collect();
 
         // ---- temporal sites ----
-        let embed_params = b.static_params(&[d as u32, config.num_streams() as u32, 0, 0]);
-        b.site(
-            "embed_sum_gather",
+        b.embed_gather_site(
             "embed_sum",
-            geometry::elementwise_workgroups(d as u32),
-            vec![
-                (1, x.clone(), 0, x.size()),
-                (2, embed_params.0, embed_params.1, embed_params.2),
-                (3, emb_tables.clone(), 0, emb_tables.size()),
-                (4, input_tokens.clone(), 0, input_tokens.size()),
-                (5, emb_offsets.clone(), 0, emb_offsets.size()),
-            ],
+            &emb_shard_bufs,
+            &plan.temporal_emb_shards,
+            temporal_emb_rows,
+            d,
+            config.num_streams(),
+            0,
+            &input_tokens,
+            &emb_offsets_buf,
+            &zero_offsets, // proj dummy (add_proj = false; must not
+            // alias `out` with conflicting read/read_write usage)
+            &x,
+            false,
         );
-        for (layer, block) in weights.temporal_blocks.iter().enumerate() {
+        for layer in 0..config.temporal.num_layers {
+            let block = provider.temporal_block(layer).map_err(load)?;
             let (k_cache, v_cache) = &temporal_kv[layer];
             b.block_sites(
-                block,
+                &block,
                 &config.temporal,
                 &x,
                 &x_tmp,
@@ -639,62 +952,74 @@ impl GpuForward {
                 Some(dynamic_slots[layer]),
                 0,
             )?;
+            b.flush_writes();
         }
-        let out_norm = b.storage("out_norm", &f32_bytes(&weights.out_norm))?;
+        let out_norm_values = provider.out_norm().map_err(load)?;
+        let out_norm = b.storage("out_norm", &f32_bytes(&out_norm_values))?;
         b.rms_site("out_norm", &x, &out_norm, &normed, d);
-        let text_head_w = b.quant_buffer("text_head", &weights.text_head)?;
-        b.matvec_site(
+        let text_head = provider.text_head().map_err(load)?;
+        let text_head_w = b.quant_buffers(
             "text_head",
-            &text_head_w,
-            &weights.text_head,
-            &normed,
+            text_head.rows,
+            text_head.cols,
+            &text_head.bytes,
+        )?;
+        drop(text_head);
+        b.matvec_sites("text_head", &text_head_w, d, &normed, &text_logits, 0, 0);
+        b.sample_site(
+            "text_sample",
             &text_logits,
+            &sample_scratch,
+            &token_out,
+            &rng_state,
+            config.text_out_vocab,
             0,
             0,
+            options.sampling.text,
         );
-        let argmax_params = b.static_params(&[config.text_out_vocab as u32, 0, 0, 0]);
-        b.site(
-            "argmax",
-            "text_argmax",
-            geometry::argmax_workgroups(),
-            vec![
-                (0, text_logits.clone(), 0, text_logits.size()),
-                (1, token_out.clone(), 0, token_out.size()),
-                (2, argmax_params.0, argmax_params.1, argmax_params.2),
-            ],
-        );
+        b.flush_writes();
         let temporal_site_count = b.sites.len();
+        assert_eq!(
+            temporal_site_count, plan.temporal_dispatches,
+            "temporal dispatch count must match upload plan"
+        );
 
         // ---- depth sites (the DepthScheduler plan, encoded) ----
-        for (s, slice) in weights.depth_slices.iter().enumerate() {
-            let linear_in_w = b.quant_buffer("depth_linear_in", &slice.linear_in)?;
-            b.matvec_site(
+        for s in 0..cb {
+            let slice = provider.depth_slice(s).map_err(load)?;
+            let linear_in_w = b.quant_matrix_buffers("depth_linear_in", &slice.linear_in)?;
+            b.matvec_sites(
                 "linear_in",
                 &linear_in_w,
-                &slice.linear_in,
-                &x,
+                slice.linear_in.cols,
+                &normed,
                 &d_proj,
                 0,
                 0,
             );
-            let emb = b.storage("depth_emb", &f32_bytes(&slice.emb))?;
-            let embed_add_params = b.static_params(&[dd as u32, s as u32, 0, 0]);
-            b.site(
+            let emb_ref = QuantMatrixRef {
+                rows: slice.emb.rows,
+                cols: slice.emb.cols,
+                bytes: std::borrow::Cow::Borrowed(&slice.emb.bytes),
+            };
+            let emb_bufs = b.emb_shard_buffers(
+                "depth_emb",
+                std::slice::from_ref(&emb_ref),
+                &plan.depth_emb_shards[s],
+            )?;
+            b.embed_gather_site(
                 "embed_add",
-                "embed_add",
-                geometry::elementwise_workgroups(dd as u32),
-                vec![
-                    (0, d_proj.clone(), 0, d_proj.size()),
-                    (1, emb.clone(), 0, emb.size()),
-                    (2, token_out.clone(), 0, token_out.size()),
-                    (3, h.clone(), 0, h.size()),
-                    (
-                        4,
-                        embed_add_params.0,
-                        embed_add_params.1,
-                        embed_add_params.2,
-                    ),
-                ],
+                &emb_bufs,
+                &plan.depth_emb_shards[s],
+                slice.emb.rows,
+                dd,
+                1,
+                s as u32,
+                &token_out,
+                &zero_offsets,
+                &d_proj,
+                &h,
+                true,
             );
             for (layer, block) in slice.blocks.iter().enumerate() {
                 let (k_cache, v_cache) = &depth_kv[layer];
@@ -715,37 +1040,33 @@ impl GpuForward {
                     s as u32,
                 )?;
             }
-            let linear_out_w = b.quant_buffer("depth_linear_out", &slice.linear_out)?;
-            b.matvec_site(
+            let linear_out_w = b.quant_matrix_buffers("depth_linear_out", &slice.linear_out)?;
+            b.matvec_sites(
                 "output_head",
                 &linear_out_w,
-                &slice.linear_out,
+                slice.linear_out.cols,
                 &h,
                 &depth_logits,
                 0,
                 (s * (config.audio_vocab - 1)) as u32,
             );
-            let argmax_params = b.static_params(&[
-                (config.audio_vocab - 1) as u32,
+            b.sample_site(
+                "depth_sample",
+                &depth_logits,
+                &sample_scratch,
+                &token_out,
+                &rng_state,
+                config.audio_vocab - 1,
                 (s * (config.audio_vocab - 1)) as u32,
                 (s + 1) as u32,
-                0,
-            ]);
-            b.site(
-                "argmax",
-                "sample_argmax",
-                geometry::argmax_workgroups(),
-                vec![
-                    (0, depth_logits.clone(), 0, depth_logits.size()),
-                    (1, token_out.clone(), 0, token_out.size()),
-                    (2, argmax_params.0, argmax_params.1, argmax_params.2),
-                ],
+                options.sampling.depth,
             );
+            b.flush_writes();
         }
         assert_eq!(
             b.sites.len(),
-            config.total_dispatches(),
-            "dispatch site count must match ForwardConfig accounting"
+            plan.dispatches,
+            "dispatch site count must match upload plan"
         );
         assert_eq!(
             b.static_next * b.stride,
@@ -802,11 +1123,14 @@ impl GpuForward {
             static_arena,
             dynamic_arena,
             dynamic_cpu,
+            options: effective_options,
             ..
         } = b;
         Ok(Self {
             backend,
             config,
+            options: effective_options,
+            plan,
             _buffers: buffers,
             sites,
             temporal_site_count,
@@ -816,6 +1140,7 @@ impl GpuForward {
             dynamic_slots,
             input_tokens,
             token_out,
+            rng_state,
             text_logits,
             depth_logits,
             staging,
@@ -833,6 +1158,18 @@ impl GpuForward {
         &self.backend
     }
 
+    /// Effective options (binding cap already clamped to the
+    /// adapter limit).
+    pub fn options(&self) -> &GpuForwardOptions {
+        &self.options
+    }
+
+    /// The upload plan this engine was built from (buffer sizes,
+    /// dispatch count, shard layout).
+    pub fn plan(&self) -> &UploadPlan {
+        &self.plan
+    }
+
     pub fn position(&self) -> usize {
         self.position
     }
@@ -842,6 +1179,11 @@ impl GpuForward {
     /// overwritten before it can be read again.
     pub fn reset(&mut self) {
         self.position = 0;
+        self.backend.queue.write_buffer(
+            &self.rng_state,
+            0,
+            &self.options.sampling.seed.to_le_bytes(),
+        );
     }
 
     fn write_dynamic_uniforms(&mut self) {
@@ -897,9 +1239,9 @@ impl GpuForward {
         }
     }
 
-    /// One frame step: embed-sum -> temporal layers -> text argmax ->
+    /// One frame step: embed-sum -> temporal layers -> text sample ->
     /// depth walk over all codebooks -> token readback, in **one**
-    /// command-buffer submission. Greedy sampling only.
+    /// command-buffer submission. Sampling per options (greedy default).
     pub async fn step_async(
         &mut self,
         input: &FrameInput,
@@ -1125,6 +1467,22 @@ mod tests {
     /// when this machine has no wgpu adapter. GPU correctness is only
     /// ever claimed from a run that actually had an adapter.
     fn engines(config: ForwardConfig, seed: u64) -> Option<(GpuForward, CpuForward)> {
+        // Exact-parity path: f32 KV + greedy, matching CpuForward::new.
+        engines_with_options(
+            config,
+            seed,
+            GpuForwardOptions {
+                kv_f16: false,
+                ..Default::default()
+            },
+        )
+    }
+
+    fn engines_with_options(
+        config: ForwardConfig,
+        seed: u64,
+        options: GpuForwardOptions,
+    ) -> Option<(GpuForward, CpuForward)> {
         let backend = match WgpuBackend::new_blocking() {
             Ok(b) => b,
             Err(WgpuError::NoAdapter(e)) => {
@@ -1137,9 +1495,9 @@ mod tests {
             "gpu forward test on adapter {:?} backend {} subgroups={} timestamps={}",
             backend.adapter_name, backend.backend, backend.subgroups, backend.timestamps
         );
-        let weights = SyntheticWeights::generate(config, seed).unwrap();
-        let cpu = CpuForward::new(&weights);
-        let gpu = GpuForward::with_backend(backend, &weights).unwrap();
+        let weights = ForwardWeights::generate(config, seed).unwrap();
+        let cpu = CpuForward::with_options(&weights, options.kv_f16, options.sampling);
+        let gpu = GpuForward::with_backend_options(backend, &weights, options).unwrap();
         Some((gpu, cpu))
     }
 
@@ -1181,9 +1539,9 @@ mod tests {
             let g = gpu.step_blocking(&input, opts).unwrap();
             let c = cpu.step(&input, opts).unwrap();
             assert_eq!(g.stats.submissions, 1, "one submit per frame");
-            assert_eq!(g.stats.dispatches, cfg.total_dispatches());
-            assert_eq!(g.stats.temporal_dispatches, cfg.temporal_dispatches());
-            assert_eq!(g.stats.depth_dispatches, cfg.depth_dispatches());
+            assert_eq!(g.stats.dispatches, gpu.plan().dispatches);
+            assert_eq!(g.stats.temporal_dispatches, gpu.plan().temporal_dispatches);
+            assert_eq!(g.stats.depth_dispatches, gpu.plan().depth_dispatches);
             let text_diff = max_abs_diff(
                 g.text_logits.as_ref().unwrap(),
                 c.text_logits.as_ref().unwrap(),
@@ -1255,5 +1613,71 @@ mod tests {
             return;
         };
         run_frames(&mut gpu, &mut cpu, 3, 5e-3);
+    }
+
+    /// f16 KV + temperature/top-k/top-p sampling on GPU vs the CPU
+    /// mirror (same f16 rounding, same seeded RNG sequence). Logits
+    /// compare with an f16-aware tolerance; sampled tokens must lie
+    /// in the CPU top-k support (exact token equality can flip on a
+    /// draw landing on a prefix boundary due to float summation
+    /// order), and reset+replay must reproduce GPU tokens exactly
+    /// (seeded determinism on device).
+    #[test]
+    fn gpu_medium_f16_kv_and_sampling() {
+        use crate::gpu_sampling::FrameSampling;
+        use moshi_core::sampling::SamplingParams;
+        let sampling = FrameSampling {
+            text: SamplingParams {
+                temperature: 0.8,
+                top_k: 40,
+                top_p: 0.95,
+            },
+            depth: SamplingParams {
+                temperature: 0.8,
+                top_k: 40,
+                top_p: 0.95,
+            },
+            seed: 42,
+        };
+        let options = GpuForwardOptions {
+            kv_f16: true,
+            sampling,
+            ..Default::default()
+        };
+        let Some((mut gpu, mut cpu)) =
+            engines_with_options(ForwardConfig::medium(QuantKind::Q8_0), 17, options)
+        else {
+            return;
+        };
+        let cfg = *gpu.config();
+        let input = FrameInput::pad(&cfg);
+        let opts = StepOptions { read_logits: true };
+        let g = gpu.step_blocking(&input, opts).unwrap();
+        let c = cpu.step(&input, opts).unwrap();
+        let text_diff = max_abs_diff(
+            g.text_logits.as_ref().unwrap(),
+            c.text_logits.as_ref().unwrap(),
+        );
+        assert!(text_diff < 1e-2, "f16 KV text logits diff {text_diff}");
+        let in_top_k = |logits: &[f32], tok: u32, k: usize| {
+            let mut idx: Vec<usize> = (0..logits.len()).collect();
+            idx.sort_by(|&a, &b| logits[b].partial_cmp(&logits[a]).unwrap());
+            idx[..k.min(idx.len())].contains(&(tok as usize))
+        };
+        assert!(in_top_k(c.text_logits.as_ref().unwrap(), g.text_token, 40));
+        for s in 0..cfg.codebooks {
+            assert!(in_top_k(
+                &c.depth_logits.as_ref().unwrap()[s],
+                g.audio_tokens[s],
+                40
+            ));
+        }
+        // Seeded replay: reset reseeds the RNG, same frame, same tokens.
+        gpu.reset();
+        let g2 = gpu
+            .step_blocking(&input, StepOptions { read_logits: false })
+            .unwrap();
+        assert_eq!(g2.text_token, g.text_token);
+        assert_eq!(g2.audio_tokens, g.audio_tokens);
     }
 }

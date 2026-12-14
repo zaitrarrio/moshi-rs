@@ -13,6 +13,15 @@
 // Hugging Face fetch ("TypeError: Load failed" on chunk 0 — the
 // redirect chain to the signed CDN URL with a Range header under
 // COEP). Direct HF is kept only as a last-resort plain-GET fallback.
+//
+// Also here: the SentencePiece tokenizer (small, real, downloadable
+// today) and the Moshi 7B Q4_K shard plan + download scaffold. The
+// shard plan numbers are exact (computed from the verified
+// 523-tensor manifest; `moshi-cli q4k-plan`, docs/Q4K-SHARDS.md),
+// but the shards themselves are NOT published yet: every sha256 is
+// null and fetchMoshiShards refuses to start until they are pinned
+// from a real conversion manifest. 7B start stays disabled in the
+// UI regardless — see MOSHI_Q4K.blockers.
 export const MIMI = {
   id: 'mimi',
   name: 'Mimi codec checkpoint',
@@ -47,7 +56,7 @@ export async function storageInfo() {
   } catch { return null; }
 }
 
-async function sha256Hex(buf) {
+export async function sha256Hex(buf) {
   const digest = await crypto.subtle.digest('SHA-256', buf);
   return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
 }
@@ -61,7 +70,7 @@ function stageError(stage, err) {
 
 /// Fetch bytes [start, end] into out at offset start. Retries the chunk
 /// on network failure/stall. Returns bytes written.
-async function fetchChunk(out, start, end, onBytes, url = MIMI.url, source = 'same-origin proxy') {
+async function fetchChunk(out, start, end, onBytes, url = MIMI.url, source = 'same-origin proxy', fetchImpl = fetch) {
   let lastErr;
   for (let attempt = 1; attempt <= MAX_TRIES; attempt++) {
     const ctl = new AbortController();
@@ -72,7 +81,7 @@ async function fetchChunk(out, start, end, onBytes, url = MIMI.url, source = 'sa
     };
     try {
       armStall();
-      const res = await fetch(url, {
+      const res = await fetchImpl(url, {
         headers: { Range: `bytes=${start}-${end}` },
         signal: ctl.signal,
       });
@@ -269,4 +278,197 @@ export async function fetchMimi(onProgress) {
 
 export async function clearWeights() {
   if (hasCaches()) await caches.delete(MIMI.cache);
+}
+
+// ------------------------------------------------------------- tokenizer
+
+export const TOKENIZER = {
+  id: 'tokenizer',
+  name: 'SentencePiece tokenizer (inner-monologue text)',
+  file: 'tokenizer_spm_32k_3.model',
+  url: '/weights/tokenizer.model',
+  hfUrl: 'https://huggingface.co/kyutai/moshika-candle-q8/resolve/main/tokenizer_spm_32k_3.model',
+  size: 552778,
+  sha256: '78d4336533ddc26f9acf7250d7fb83492152196c6ea4212c841df76933f18d2d',
+  cache: MIMI.cache,
+};
+
+export async function tokenizerCached() {
+  if (!hasCaches()) return false;
+  const cache = await caches.open(TOKENIZER.cache);
+  return !!(await cache.match(TOKENIZER.url));
+}
+
+/// Download (or read from cache) the tokenizer model, SHA-256
+/// verified. Same explicit-tap / best-effort-cache rules as Mimi,
+/// just 0.55 MB instead of 385 MB.
+export async function fetchTokenizer(onProgress = () => {}) {
+  let cache = null;
+  if (hasCaches()) {
+    try { cache = await caches.open(TOKENIZER.cache); } catch { cache = null; }
+  }
+  if (cache) {
+    const hit = await cache.match(TOKENIZER.url).catch(() => null);
+    if (hit) {
+      const buf = await hit.arrayBuffer();
+      if (buf.byteLength === TOKENIZER.size && await sha256Hex(buf) === TOKENIZER.sha256) {
+        onProgress(1, 'tokenizer verified (from cache)');
+        return buf;
+      }
+      await cache.delete(TOKENIZER.url).catch(() => {});
+    }
+  }
+  const out = new Uint8Array(TOKENIZER.size);
+  await fetchChunk(out, 0, TOKENIZER.size - 1,
+    (n) => onProgress(n / TOKENIZER.size * 0.9, 'downloading tokenizer…'),
+    TOKENIZER.url, 'same-origin proxy');
+  onProgress(0.95, 'verifying tokenizer SHA-256…');
+  const hash = await sha256Hex(out.buffer);
+  if (hash !== TOKENIZER.sha256) {
+    throw new Error(`tokenizer SHA-256 mismatch: got ${hash}, expected ${TOKENIZER.sha256}`);
+  }
+  if (cache) {
+    try {
+      await cache.put(TOKENIZER.url, new Response(out, {
+        headers: { 'Content-Type': 'application/octet-stream' },
+      }));
+    } catch { /* best-effort */ }
+  }
+  onProgress(1, 'tokenizer verified');
+  return out.buffer;
+}
+
+// ------------------------------------------------------- Moshi 7B shards
+
+/// Exact Q4_K shard plan (moshi-cli q4k-plan; docs/Q4K-SHARDS.md).
+/// Policy: embeddings/heads Q8_0 verbatim, norms F32, matrices Q4_K.
+/// sha256 values are null until `moshi-cli convert-q4k` has run on
+/// the real Q8 checkpoint and the shards are published — pin them
+/// from that conversion's manifest.json here (and set published).
+export const MOSHI_Q4K = {
+  id: 'moshi-7b-q4k',
+  name: 'Moshi 7B Q4_K shards',
+  published: false,
+  maxShardBytes: 512 * 1024 * 1024,
+  totalBytes: 4555981568,
+  cache: MIMI.cache,
+  shards: [
+    { file: 'moshi-q4k-000.bin', size: 513237248, tensors: 30, sha256: null },
+    { file: 'moshi-q4k-001.bin', size: 500318208, tensors: 27, sha256: null },
+    { file: 'moshi-q4k-002.bin', size: 514457600, tensors: 25, sha256: null },
+    { file: 'moshi-q4k-003.bin', size: 526286848, tensors: 29, sha256: null },
+    { file: 'moshi-q4k-004.bin', size: 514457600, tensors: 25, sha256: null },
+    { file: 'moshi-q4k-005.bin', size: 526286848, tensors: 29, sha256: null },
+    { file: 'moshi-q4k-006.bin', size: 514457600, tensors: 25, sha256: null },
+    { file: 'moshi-q4k-007.bin', size: 512147456, tensors: 21, sha256: null },
+    { file: 'moshi-q4k-008.bin', size: 434332160, tensors: 312, sha256: null },
+  ].map((s) => ({ ...s, url: `/weights/moshi/${s.file}` })),
+  blockers: [
+    'shards not published: convert-q4k has not run on the real Q8 checkpoint, no shard host, sha256 unpinned',
+    'mixed-quant GPU forward not wired: embeddings/heads are Q8_0, matrices Q4_K, norms F32 — embed-sum kernel is f32-only today',
+    'GPU forward never run on hardware (no adapter in the build VM); frame time vs the 80 ms budget unmeasured',
+    'GPU-side temperature/top-k sampling not implemented (argmax only)',
+    'Mimi codec is CPU f32 and above the 80 ms frame budget on most hardware',
+    'browser storage: 4.56 GB shards + 385 MB Mimi exceeds many Cache API quotas (esp. iOS)',
+  ],
+};
+
+/// Sequential shard download scaffold: one shard in memory at a
+/// time, chunked Range fetch into a preallocated buffer, SHA-256
+/// verified per shard, best-effort Cache API persistence, each
+/// verified shard handed to onShard(index, arrayBuffer) (the future
+/// GPU-upload hook) and then released. Refuses to start while any
+/// shard sha256 is unpinned, so it can never pull 4.56 GB of
+/// unverifiable bytes. Dependencies injectable for Node tests.
+/// Returns {shards, totalBytes, verified: true}.
+export async function fetchMoshiShards(onProgress = () => {}, {
+  manifest = MOSHI_Q4K,
+  fetchImpl = fetch,
+  cacheStorage = hasCaches() ? caches : null,
+  onShard = null,
+} = {}) {
+  const unpinned = manifest.shards.filter((s) => !/^[0-9a-f]{64}$/.test(s.sha256 || ''));
+  if (unpinned.length > 0) {
+    const e = new Error(
+      `Moshi Q4_K shards are not published yet (${unpinned.length}/${manifest.shards.length} ` +
+      'shard SHA-256 values unpinned) — run moshi-cli convert-q4k on the Q8 checkpoint, ' +
+      'publish the shards, and pin the manifest hashes before downloading');
+    e.stage = 'moshi shards not published';
+    throw e;
+  }
+  let cache = null;
+  if (cacheStorage) {
+    try { cache = await cacheStorage.open(manifest.cache); } catch { cache = null; }
+  }
+  const total = manifest.shards.reduce((n, s) => n + s.size, 0);
+  let doneBytes = 0;
+  const report = (label) => onProgress(total ? doneBytes / total : 1, label);
+
+  for (let i = 0; i < manifest.shards.length; i++) {
+    const shard = manifest.shards[i];
+    const label = `shard ${i + 1}/${manifest.shards.length} ${shard.file}`;
+    let buf = null;
+    if (cache) {
+      const hit = await cache.match(shard.url).catch(() => null);
+      if (hit) {
+        const cached = await hit.arrayBuffer();
+        if (cached.byteLength === shard.size && await sha256Hex(cached) === shard.sha256) {
+          buf = cached;
+          report(`${label}: verified (from cache)`);
+        } else {
+          await cache.delete(shard.url).catch(() => {});
+          report(`${label}: cached copy invalid — downloading fresh…`);
+        }
+      }
+    }
+    if (!buf) {
+      const out = new Uint8Array(shard.size);
+      let received = 0;
+      for (let start = 0; start < shard.size; start += CHUNK) {
+        const end = Math.min(start + CHUNK, shard.size) - 1;
+        const before = received;
+        await fetchChunk(out, start, end, (n, note) => {
+          received += n;
+          onProgress((doneBytes + Math.min(received, shard.size)) / total,
+            note || `${label}: downloading ${(received / 1048576).toFixed(0)} / ${(shard.size / 1048576).toFixed(0)} MB`);
+        }, shard.url, 'same-origin proxy', fetchImpl);
+        received = before + (end - start + 1);
+      }
+      report(`${label}: verifying SHA-256…`);
+      const hash = await sha256Hex(out.buffer);
+      if (hash !== shard.sha256) {
+        const e = new Error(`${label} SHA-256 mismatch: got ${hash}, expected ${shard.sha256}`);
+        e.stage = 'moshi shard verify';
+        throw e;
+      }
+      buf = out.buffer;
+      if (cache) {
+        try {
+          await cache.put(shard.url, new Response(new Uint8Array(buf), {
+            headers: { 'Content-Type': 'application/octet-stream' },
+          }));
+        } catch (err) {
+          report(`${label}: verified — caching failed (${err.name || 'Error'}); continuing without persistence`);
+        }
+      }
+    }
+    doneBytes += shard.size;
+    report(`${label}: verified`);
+    if (onShard) await onShard(i, buf);
+    buf = null; // release before the next shard: one shard resident
+  }
+  onProgress(1, `all ${manifest.shards.length} shards verified (${(total / 1e9).toFixed(2)} GB)`);
+  return { shards: manifest.shards.length, totalBytes: total, verified: true };
+}
+
+/// How many planned shards are already in the Cache API (presence
+/// only; fetchMoshiShards re-verifies hashes before use).
+export async function moshiShardsCachedCount() {
+  if (!hasCaches()) return 0;
+  const cache = await caches.open(MOSHI_Q4K.cache);
+  let n = 0;
+  for (const shard of MOSHI_Q4K.shards) {
+    if (await cache.match(shard.url).catch(() => null)) n++;
+  }
+  return n;
 }

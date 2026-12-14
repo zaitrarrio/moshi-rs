@@ -6,19 +6,25 @@
 //! transformer (all 8 codebook steps in ONE command buffer — the sts-web
 //! lesson; see that module).
 //!
-//! v0.2 scope: kernel sources + dispatch geometry + depth scheduling
+//! Scope: kernel sources + dispatch geometry + depth scheduling
 //! plan (pure data, naga-validated headlessly), the temporal+depth
-//! forward definition with synthetic weights and a CPU correctness
-//! oracle ([`forward`]), and behind the `wgpu` feature the real GPU
-//! step ([`gpu_forward`]): weight upload, KV rings on device, one
-//! command-buffer submission per frame, token/logit readback. The VM
-//! this was written in has no GPU adapter, so GPU tests skip there
-//! with a clear message and run for real on GPU hardware; no frame
-//! times are claimed from the VM. See `docs/WGPU-FORWARD.md`.
+//! forward definition with a CPU correctness oracle ([`forward`]),
+//! upload planning with binding-cap sharding + f16 KV ([`plan`]),
+//! GPU temperature/top-k/top-p sampling ([`gpu_sampling`]), real
+//! GGUF weight streaming ([`weights`]), and behind the `wgpu`
+//! feature the real GPU step ([`gpu_forward`]): weight upload, KV
+//! rings on device, one command-buffer submission per frame,
+//! token/logit readback. The VM this was written in has no GPU
+//! adapter, so GPU tests skip there with a clear message and run
+//! for real on GPU hardware; no frame times are claimed from the
+//! VM. See `docs/WGPU-FORWARD.md`.
 
 pub mod depth;
 pub mod forward;
+pub mod gpu_sampling;
+pub mod plan;
 pub mod shaders;
+pub mod weights;
 
 #[cfg(feature = "wgpu")]
 pub mod device;
@@ -27,9 +33,13 @@ pub mod gpu_forward;
 
 pub use depth::{DepthConfig, DepthPlan, DepthScheduler, Dispatch, KernelKind, QuantKind};
 pub use forward::{
-    CpuForward, ForwardConfig, FrameInput, FrameOutput, StepOptions, StepStats, SyntheticWeights,
+    CpuForward, ForwardConfig, ForwardWeights, FrameInput, FrameOutput, StepOptions, StepStats,
+    SyntheticWeights,
 };
+pub use gpu_sampling::FrameSampling;
+pub use plan::{GpuForwardOptions, UploadPlan, DEFAULT_BINDING_CAP};
 pub use shaders::KernelShader;
+pub use weights::{GgufProvider, WeightProvider};
 
 /// Moshi temporal transformer width.
 pub const TEMPORAL_DIM: u32 = 4096;
@@ -76,6 +86,10 @@ pub enum WgpuError {
     /// Staging-buffer readback failed.
     #[error("gpu readback failed: {0}")]
     Readback(String),
+    /// Weight provider / GGUF load failed (missing tensor, shape
+    /// mismatch, unsupported type).
+    #[error("weight load failed: {0}")]
+    Weights(String),
 }
 
 pub type Result<T> = std::result::Result<T, WgpuError>;

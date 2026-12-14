@@ -120,6 +120,9 @@ pub fn config_info_json() -> String {
 pub struct AppCore {
     tiny: TinyDuplexEngine,
     stub: StubMimi,
+    detok: Option<moshi_core::detokenizer::Detokenizer>,
+    detok_pending: Vec<u8>,
+    last_text_piece: String,
     #[cfg(feature = "mimi")]
     mimi: Option<moshi_mimi::Mimi>,
     frames: u64,
@@ -129,7 +132,9 @@ pub struct AppCore {
 }
 
 impl Default for AppCore {
-    fn default() -> Self { Self::new() }
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl AppCore {
@@ -137,6 +142,9 @@ impl AppCore {
         Self {
             tiny: TinyDuplexEngine::tiny(),
             stub: StubMimi::new(8),
+            detok: None,
+            detok_pending: Vec::new(),
+            last_text_piece: String::new(),
             #[cfg(feature = "mimi")]
             mimi: None,
             frames: 0,
@@ -148,21 +156,54 @@ impl AppCore {
 
     pub fn mimi_loaded(&self) -> bool {
         #[cfg(feature = "mimi")]
-        { self.mimi.is_some() }
+        {
+            self.mimi.is_some()
+        }
         #[cfg(not(feature = "mimi"))]
-        { false }
+        {
+            false
+        }
+    }
+
+    /// Load the SentencePiece tokenizer model bytes for inner-
+    /// monologue detokenization. Returns vocab size. Note the tiny
+    /// engine's text tokens are synthetic (vocab 512): detokenized
+    /// through the real 32k vocab they render as gibberish pieces,
+    /// which is exactly what the UI labels them. With the real 7B
+    /// this is the actual monologue text.
+    pub fn load_tokenizer(&mut self, bytes: &[u8]) -> Result<usize, String> {
+        let detok = moshi_core::detokenizer::Detokenizer::from_model_bytes(bytes)
+            .map_err(|e| e.to_string())?;
+        let vocab = detok.vocab_size();
+        self.detok = Some(detok);
+        self.detok_pending.clear();
+        self.last_text_piece.clear();
+        Ok(vocab)
+    }
+
+    pub fn tokenizer_loaded(&self) -> bool {
+        self.detok.is_some()
+    }
+
+    /// Text contributed by the most recent tiny_step's text token,
+    /// or empty if no tokenizer is loaded (UI falls back to ids).
+    pub fn last_text_piece(&self) -> &str {
+        &self.last_text_piece
     }
 
     pub fn codec_name(&self) -> &'static str {
-        if self.mimi_loaded() { "mimi-real" } else { "stub-not-a-codec" }
+        if self.mimi_loaded() {
+            "mimi-real"
+        } else {
+            "stub-not-a-codec"
+        }
     }
 
     /// Load the real Mimi checkpoint from safetensors bytes.
     #[cfg(feature = "mimi")]
     pub fn load_mimi(&mut self, bytes: &[u8]) -> Result<(), String> {
-        let m = moshi_mimi::Mimi::from_safetensors_bytes(
-            moshi_mimi::MimiConfig::v0_1(8), bytes,
-        ).map_err(|e| e.to_string())?;
+        let m = moshi_mimi::Mimi::from_safetensors_bytes(moshi_mimi::MimiConfig::v0_1(8), bytes)
+            .map_err(|e| e.to_string())?;
         self.mimi = Some(m);
         Ok(())
     }
@@ -196,6 +237,16 @@ impl AppCore {
         let out = self.tiny.push_tokens(user_tokens);
         self.frames += 1;
         self.last_text_token = out.text_token;
+        self.last_text_piece = match (&self.detok, out.text_token) {
+            (Some(detok), Some(id)) => {
+                let mut stream = moshi_core::detokenizer::StreamingDetokenizer::new(detok);
+                stream.set_pending(std::mem::take(&mut self.detok_pending));
+                let piece = stream.push(id);
+                self.detok_pending = stream.take_pending();
+                piece
+            }
+            _ => String::new(),
+        };
         self.last_own_tokens = out.audio_tokens.clone();
         out.audio_tokens
     }
@@ -208,13 +259,21 @@ impl AppCore {
         self.tiny.reset();
         self.stub.reset();
         #[cfg(feature = "mimi")]
-        if let Some(m) = &mut self.mimi { m.reset(); }
+        if let Some(m) = &mut self.mimi {
+            m.reset();
+        }
         self.frames = 0;
         self.last_text_token = None;
+        self.detok_pending.clear();
+        self.last_text_piece.clear();
     }
 
-    pub fn last_text_token(&self) -> Option<u32> { self.last_text_token }
-    pub fn frames(&self) -> u64 { self.frames }
+    pub fn last_text_token(&self) -> Option<u32> {
+        self.last_text_token
+    }
+    pub fn frames(&self) -> u64 {
+        self.frames
+    }
 
     pub fn status_json(&self) -> String {
         serde_json::json!({
@@ -222,6 +281,8 @@ impl AppCore {
             "version": env!("CARGO_PKG_VERSION"),
             "codec": self.codec_name(),
             "mimi_loaded": self.mimi_loaded(),
+            "tokenizer_loaded": self.tokenizer_loaded(),
+            "tokenizer_vocab": self.detok.as_ref().map(|d| d.vocab_size()),
             "brain": "tiny-synthetic",
             "moshi_7b_loaded": false,
             "status": "real Mimi codec when checkpoint loaded; brain is the tiny synthetic engine; 7B Moshika/Moshiko does not run in the browser yet",
@@ -281,7 +342,6 @@ mod wasm_api {
         }
     }
 
-
     /// Conversation app API (web-app): codec + tiny brain at token
     /// level so the worker can time encode/engine/decode separately.
     #[wasm_bindgen]
@@ -292,14 +352,36 @@ mod wasm_api {
     #[wasm_bindgen]
     impl MoshiApp {
         #[wasm_bindgen(constructor)]
-        pub fn new() -> MoshiApp { MoshiApp { core: AppCore::new() } }
+        pub fn new() -> MoshiApp {
+            MoshiApp {
+                core: AppCore::new(),
+            }
+        }
 
         /// Load real Mimi safetensors bytes. Throws on parse error.
         pub fn load_mimi(&mut self, bytes: &[u8]) -> Result<(), JsValue> {
-            self.core.load_mimi(bytes).map_err(|e| JsValue::from_str(&e))
+            self.core
+                .load_mimi(bytes)
+                .map_err(|e| JsValue::from_str(&e))
         }
-        pub fn mimi_loaded(&self) -> bool { self.core.mimi_loaded() }
-        pub fn codec_name(&self) -> String { self.core.codec_name().to_string() }
+        pub fn mimi_loaded(&self) -> bool {
+            self.core.mimi_loaded()
+        }
+        /// Load SentencePiece tokenizer bytes; returns vocab size.
+        pub fn load_tokenizer(&mut self, bytes: &[u8]) -> Result<usize, JsValue> {
+            self.core
+                .load_tokenizer(bytes)
+                .map_err(|e| JsValue::from_str(&e))
+        }
+        pub fn tokenizer_loaded(&self) -> bool {
+            self.core.tokenizer_loaded()
+        }
+        pub fn last_text_piece(&self) -> String {
+            self.core.last_text_piece().to_string()
+        }
+        pub fn codec_name(&self) -> String {
+            self.core.codec_name().to_string()
+        }
 
         pub fn encode_frame(&mut self, pcm: &Float32Array) -> Vec<u32> {
             let mut buf = vec![0.0f32; pcm.length() as usize];
@@ -315,9 +397,15 @@ mod wasm_api {
         pub fn set_sampling(&mut self, temperature: f32, top_k: usize) {
             self.core.set_sampling(temperature, top_k);
         }
-        pub fn reset(&mut self) { self.core.reset(); }
-        pub fn last_text_token(&self) -> Option<u32> { self.core.last_text_token() }
-        pub fn status(&self) -> String { self.core.status_json() }
+        pub fn reset(&mut self) {
+            self.core.reset();
+        }
+        pub fn last_text_token(&self) -> Option<u32> {
+            self.core.last_text_token()
+        }
+        pub fn status(&self) -> String {
+            self.core.status_json()
+        }
     }
 
     #[wasm_bindgen]
@@ -371,6 +459,36 @@ mod tests {
         assert_eq!(app.frames(), 0);
         let v: serde_json::Value = serde_json::from_str(&app.status_json()).unwrap();
         assert_eq!(v["moshi_7b_loaded"], false);
+    }
+
+    #[test]
+    fn app_core_tokenizer_detokenizes_text_token() {
+        let mut app = AppCore::new();
+        assert!(!app.tokenizer_loaded());
+        let own = app.tiny_step(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(own.len(), 8);
+        assert_eq!(app.last_text_piece(), ""); // no tokenizer: ids only
+                                               // Synthetic vocab covering the tiny engine's 512 text ids:
+                                               // every id renders as " x<id>" so the piece is checkable.
+        let pieces: Vec<(String, f32, u64)> = (0..512)
+            .map(|i| (format!("\u{2581}x{i}"), 0.0, 1))
+            .collect();
+        let refs: Vec<(&str, f32, u64)> = pieces
+            .iter()
+            .map(|(t, s, ty)| (t.as_str(), *s, *ty))
+            .collect();
+        let bytes = moshi_core::detokenizer::synthetic_model_bytes(&refs, 1);
+        assert_eq!(app.load_tokenizer(&bytes).unwrap(), 512);
+        assert!(app.tokenizer_loaded());
+        app.tiny_step(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        let id = app.last_text_token().unwrap();
+        assert_eq!(app.last_text_piece(), format!(" x{id}"));
+        let v: serde_json::Value = serde_json::from_str(&app.status_json()).unwrap();
+        assert_eq!(v["tokenizer_loaded"], true);
+        assert_eq!(v["tokenizer_vocab"], 512);
+        app.reset();
+        assert_eq!(app.last_text_piece(), "");
+        assert!(app.load_tokenizer(b"garbage").is_err());
     }
 
     #[test]
