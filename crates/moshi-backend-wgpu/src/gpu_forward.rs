@@ -515,7 +515,7 @@ impl<'a> Builder<'a> {
                 .unwrap_or(total_rows as u32)
         };
         // Word 10 is forced_token_plus1 (0 = read the token buffer;
-        // rewritten by set_depth_forced_pad for depth slices >= 1).
+        // rewritten by set_depth_forced_pad for depth slices >= 2).
         let words: [u32; 12] = [
             dim as u32,
             num_streams as u32,
@@ -1230,7 +1230,7 @@ impl GpuForward {
                 &d_proj,
                 &h,
                 true,
-                s >= 1, // forced-pad warmup rewrites slices 1..
+                s >= 2, // forced-pad warmup rewrites slices 2.. (upstream)
             );
             for (layer, (k_cache, v_cache)) in depth_kv.iter().enumerate() {
                 b.block_sites(

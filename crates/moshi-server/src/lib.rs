@@ -13,12 +13,11 @@
 //!
 //! HONEST STATE: CPU backend is functional (real GGUF + real Mimi when
 //! weights are present; tiny synthetic otherwise, labelled in hello)
-//! but NOT realtime at 7B scale. CUDA backend selection compiles the
-//! cudarc forward (feature `cuda`) but the session loop refuses it
-//! until L4-verified, unless MOSHI_ALLOW_UNVERIFIED_CUDA=1 — and even
-//! then it currently falls back to CPU after probing the device,
-//! because the CUDA forward is not yet wired into the session loop.
-//! That wiring + L4 frame-time measurement is the spend-gated step.
+//! but NOT realtime at 7B scale. CUDA backend (feature `cuda`) is
+//! wired into the session loop and L4-verified 2026-12-14 (Cloud Run
+//! L4, docs/CUDA-FORWARD.md): greedy parity vs CPU, but Q8 frame time
+//! ~87-93 ms > 80 ms budget — near-realtime, not realtime, until
+//! Q4_K / kernel tuning lands. Mimi encode/decode still CPU.
 
 pub mod ws;
 
@@ -263,6 +262,13 @@ pub enum Engine {
     Tiny {
         inner: TinyDuplexEngine,
     },
+    #[cfg(feature = "cuda")]
+    Cuda {
+        fwd: moshi_backend_cuda::forward::CudaForward,
+        mimi: Mimi,
+        detok: Option<Detokenizer>,
+        detok_pending: Vec<u8>,
+    },
 }
 
 pub struct FrameResult {
@@ -277,6 +283,8 @@ impl Engine {
         match self {
             Engine::Real { .. } => "real-weights-cpu",
             Engine::Tiny { .. } => "tiny-synthetic-not-speech",
+            #[cfg(feature = "cuda")]
+            Engine::Cuda { .. } => "real-weights-cuda",
         }
     }
     /// Load real weights if GGUF+Mimi present in dir, else tiny.
@@ -286,6 +294,33 @@ impl Engine {
         let gguf = cfg.model_dir.join("model.q8.gguf");
         let mimi_path = cfg.model_dir.join("mimi.safetensors");
         if gguf.exists() && mimi_path.exists() {
+            #[cfg(feature = "cuda")]
+            if cfg.backend == Backend::Cuda {
+                use moshi_backend_cuda::forward::{
+                    CudaForward, CudaForwardConfig, FrameSampling, GgufByteSource, QuantKind,
+                };
+                let file = MmapGguf::open(&gguf).map_err(|e| format!("gguf: {e}"))?;
+                let mut sampling = FrameSampling::upstream();
+                sampling.seed = cfg.seed as u32;
+                let mut source = GgufByteSource::new(&file);
+                let fwd = CudaForward::new(
+                    0,
+                    CudaForwardConfig::stock(QuantKind::Q8_0),
+                    sampling,
+                    &mut source,
+                )
+                .map_err(|e| format!("cuda forward: {e}"))?;
+                let mimi = Mimi::load_safetensors(MimiConfig::v0_1(8), &mimi_path)
+                    .map_err(|e| format!("mimi: {e}"))?;
+                let tok = cfg.model_dir.join("tokenizer.model");
+                let detok = if tok.exists() {
+                    let bytes = std::fs::read(&tok).map_err(|e| e.to_string())?;
+                    Some(Detokenizer::from_model_bytes(&bytes).map_err(|e| format!("tokenizer: {e}"))?)
+                } else {
+                    None
+                };
+                return Ok(Engine::Cuda { fwd, mimi, detok, detok_pending: Vec::new() });
+            }
             let file = MmapGguf::open(&gguf).map_err(|e| format!("gguf: {e}"))?;
             let storage = match cfg.kv_storage.to_ascii_lowercase().as_str() {
                 "f32" => KvStorage::F32,
@@ -348,6 +383,14 @@ impl Engine {
                 detok_pending.clear();
             }
             Engine::Tiny { inner } => inner.reset(),
+            #[cfg(feature = "cuda")]
+            Engine::Cuda { fwd, mimi, detok_pending, .. } => {
+                if let Err(e) = fwd.reset() {
+                    log("cuda_reset_error", &[("error", &e.to_string())]);
+                }
+                mimi.reset();
+                detok_pending.clear();
+            }
         }
     }
 
@@ -360,6 +403,31 @@ impl Engine {
                     text_token: out.text_token,
                     text: String::new(),
                     audio_tokens: out.audio_tokens,
+                })
+            }
+            #[cfg(feature = "cuda")]
+            Engine::Cuda { fwd, mimi, detok, detok_pending } => {
+                let user_tokens = mimi.encode_frame(pcm);
+                let (out, aligned) = fwd.step(&user_tokens, false).map_err(|e| e.to_string())?;
+                let (pcm_out, audio_tokens) = match &aligned {
+                    Some(toks) => (mimi.decode_frame(toks), toks.clone()),
+                    None => (vec![0.0; FRAME_SAMPLES], vec![2048; 8]),
+                };
+                let text = match (detok, out.text_token) {
+                    (Some(d), t) if t != 3 => {
+                        let mut s = StreamingDetokenizer::new(d);
+                        s.set_pending(std::mem::take(detok_pending));
+                        let text = s.push(t);
+                        *detok_pending = s.take_pending();
+                        text
+                    }
+                    _ => String::new(),
+                };
+                Ok(FrameResult {
+                    pcm: pcm_out,
+                    text_token: (out.text_token != 3).then_some(out.text_token),
+                    text,
+                    audio_tokens,
                 })
             }
             Engine::Real {
@@ -429,18 +497,10 @@ pub fn serve(cfg: Config) -> Result<(), String> {
             return Err("MOSHI_BACKEND=wgpu: wgpu forward exists in moshi-backend-wgpu but is not wired into the session loop; use cpu (functional, not realtime) or cuda feature build".into())
         }
         Backend::Cuda => {
-            #[cfg(feature = "cuda")]
-            {
-                if std::env::var("MOSHI_ALLOW_UNVERIFIED_CUDA").as_deref() != Ok("1") {
-                    return Err("MOSHI_BACKEND=cuda refused: CUDA forward compile-checked only, never run on hardware. Set MOSHI_ALLOW_UNVERIFIED_CUDA=1 to probe device + fall back to CPU session loop.".into());
-                }
-                match moshi_backend_cuda::device::CudaBackend::new(0) {
-                    Ok(_) => log("cuda_device_probed_fallback_cpu", &[]),
-                    Err(e) => return Err(format!("cuda probe: {e}")),
-                }
-            }
             #[cfg(not(feature = "cuda"))]
             return Err("MOSHI_BACKEND=cuda but binary built without --features cuda".into());
+            #[cfg(feature = "cuda")]
+            log("cuda_backend_selected", &[("note", "L4-verified 2026-12-14, Q8 ~87-93ms/frame")]);
         }
         Backend::Cpu => {}
     }

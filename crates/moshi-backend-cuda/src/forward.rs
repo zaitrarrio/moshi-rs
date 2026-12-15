@@ -24,7 +24,7 @@
 //!    previous-token embedding gather-add (slice 0 embeds the sampled
 //!    text token, slices 1.. the previous slice's sampled audio
 //!    token, read on-GPU from `token_out`; during the first
-//!    `acoustic_delay` steps slices 1.. are forced to the audio pad),
+//!    `acoustic_delay` steps slices 2.. are forced to the audio pad (slice 1 embeds slice 0 token, upstream ForcedAudioTokens)),
 //!    6 pre-norm blocks (**no RoPE, no final norm**), output head
 //!    over `audio_vocab - 1` (pad can never be emitted), sampled
 //!    token. Depth KV is fresh per frame, carried slice-to-slice.
@@ -822,7 +822,7 @@ pub enum LaunchArgs {
         row_bytes: usize,
         token_off: usize,
         add_proj: bool,
-        /// `Some(pad)` during forced-pad warmup (depth slices 1..).
+        /// `Some(pad)` during forced-pad warmup (depth slices 2..).
         forced_token: Option<u32>,
     },
     Sample {
@@ -1694,7 +1694,7 @@ impl LaunchPlan {
                     // reads audio token s-1's slot.
                     token_off: s,
                     add_proj: true,
-                    forced_token: (forced_pad && s >= 1).then_some(config.audio_pad()),
+                    forced_token: (forced_pad && s >= 2).then_some(config.audio_pad()),
                 },
             );
             for layer in 0..config.depth.num_layers {
@@ -2892,7 +2892,8 @@ mod tests {
 
     #[test]
     fn dynamic_scalars_position_and_forced_pad() {
-        // Position 0 (warmup): slices 1.. forced to audio pad 2048.
+        // Position 0 (warmup): slices 2.. forced to audio pad 2048;
+        // slice 1 embeds slice 0 sampled token (upstream).
         let plan0 = stock_plan(QuantKind::Q8_0, 0);
         let forced: Vec<Option<u32>> = plan0
             .launches
@@ -2904,7 +2905,8 @@ mod tests {
             })
             .collect();
         assert_eq!(forced[0], None);
-        assert!(forced[1..].iter().all(|f| *f == Some(2048)));
+        assert_eq!(forced[1], None);
+        assert!(forced[2..].iter().all(|f| *f == Some(2048)));
         // Position 2 = acoustic_delay: warmup over.
         let plan2 = stock_plan(QuantKind::Q8_0, 2);
         assert!(plan2.launches.iter().all(|l| !matches!(

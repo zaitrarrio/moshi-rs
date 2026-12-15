@@ -1,13 +1,23 @@
 # CUDA forward (moshi-backend-cuda)
 
-Status: **compile-checked only, never run on hardware.** The dev VM
-has no GPU and no `libcuda`. What is proven here is the pure launch
-plan (counts, wiring, buffer/upload accounting, dynamic scalars)
-and that the cudarc executor type-checks with dynamic loading (no
-CUDA toolkit). Every kernel launch, the NVRTC compile of the new
-kernels, and numeric parity vs the CPU reference remain open gates
-on a real NVIDIA machine — exact commands at the bottom. Do not
-quote frame times or token outputs for this path until those run.
+Status: **L4-verified 2026-12-14** (Cloud Run L4 job, us-central1;
+GKE Autopilot blocked by GPUS_ALL_REGIONS=0 quota in the Maximal
+projects — regional NVIDIA_L4_GPUS=1 but global GPU quota 0).
+Results, stock Q8, pad user codes:
+- Kernel smoke, zero-medium (2.44 ms/frame), ignored hardware test: pass.
+- Real greedy 25 frames: text pad (3) throughout, frame-0
+  text_logits_norm 1372.382 vs CPU 1372.388.
+- CPU cross-check: frames 2-24 audio+text identical except a
+  near-tie flip at frame 10 (slices 4-7, reconverged frame 11);
+  frame 0 slice 3 and frame 1 differed — root cause was the
+  forced-pad off-by-one below, since fixed (slices 2..).
+- Frame time: 25-frame mean 87.5 ms; 250-frame mean 92.9 ms
+  (min 86.9) vs 80 ms budget. **Not realtime at Q8** (~94 GB/s
+  effective vs L4 300 GB/s; kernel/launch efficiency + Q4_K are
+  the levers). Sampled upstream mode: mean 90.3 ms.
+- Two concurrent processes: ~194-195 ms/frame each — 2 sessions
+  per L4 not feasible at Q8; even 1 exceeds budget.
+- Wired into moshi-server (`MOSHI_BACKEND=cuda`, Mimi still CPU).
 
 ## What exists
 
@@ -158,10 +168,9 @@ norm, first 25 greedy tokens vs the CPU run, steady-state ms/frame
 
 ## Known gaps / not yet done
 
-- **No kernel has ever executed.** NVRTC compilation of the full
-  module (incl. the three new kernels), launch argument ABI
-  (pointers passed as `u64` device addresses), and all numerics
-  are unverified until the L4 run.
+- Frame time above budget at Q8 (see status). Next levers: Q4_K
+  tensor source (halves streamed bytes), f16 KV, CUDA graphs,
+  matvec occupancy tuning.
 - No f16 KV, no CUDA graphs, no pinned-memory staging; uploads use
   `alloc_zeros` (one-time memset of ~11 GB at stock shape) and
   pageable host copies. Frame rebuild of the launch list is
@@ -171,17 +180,13 @@ norm, first 25 greedy tokens vs the CPU run, steady-state ms/frame
 - No CLI wiring (`moshi-cli` still reports CUDA as compile-checked
   only) and no Mimi/tokenizer integration — user codes in, token
   ids out, same as the CPU `step`.
-- **Forced-pad slice range discrepancy to resolve before any
-  parity claim:** docs/PARITY.md, the `model.rs` module doc, and
-  the wgpu path all say depformer slices 1.. embed the audio pad
-  during warmup, and this plan follows that. But the
-  `prev_token` assignment in `MoshiModel::step` (`slice >= 1`
-  after sampling) actually forces only slices 2.. — slice 1 still
-  embeds slice 0's sampled token. One of the two is off by one
-  vs upstream `ForcedAudioTokens`; the L4 greedy cross-check
-  (step 5) will show it in frame 0/1 audio tokens if the CPU
-  reference is the odd one out. Fix whichever side is wrong in
-  its own change; do not silently diverge.
+- **Forced-pad slice range: RESOLVED 2026-12-14.** Upstream
+  `ForcedAudioTokens` sets token_for_next = forced[slice_idx], with
+  forced[0]=None, forced[1..]=pad — so slice 1 embeds slice 0's
+  sampled token and slices 2.. embed pad. CPU `model.rs` was
+  right; CUDA plan and wgpu both forced slices 1.. (wrong). Both
+  fixed to slices 2.. after the L4 cross-check showed frame 0/1
+  divergence exactly there.
 - Sampling RNG (splitmix32) differs from moshi-core/upstream;
   greedy is the parity mode. Repetition penalty / CFG not
   implemented (same as the rest of moshi-rs).
