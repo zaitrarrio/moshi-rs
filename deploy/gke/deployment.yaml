@@ -82,6 +82,20 @@ spec:
             - { name: MOSHI_REQUIRE_REAL, value: "1" }
             - { name: MOSHI_BACKEND, value: "cpu" } # cuda gated, see README
             - { name: MOSHI_KV_STORAGE, value: "q8" }
+            # LM weights: q8 (default) = model.q8.gguf in /models.
+            # q4k = Q4_K shard directory, CUDA backend only
+            # (MOSHI_BACKEND=cuda + --features cuda image); shards
+            # are fetched from MOSHI_SHARD_BASE_URL (directory or
+            # .../manifest.json URL; MODEL_URL is read as the shard
+            # base in q4k mode when the former is unset), each shard
+            # SHA-256-verified against the shard manifest, into
+            # MOSHI_SHARD_DIR (default /models/shards). Produce a
+            # shard set from the Q8 GGUF with:
+            #   moshi-cli convert-q4k --in model.q8.gguf --out-dir shards/
+            - { name: MOSHI_WEIGHTS, value: "q8" } # q8|q4k
+            # - { name: MOSHI_SHARD_DIR, value: "/models/shards" }
+            # - { name: MOSHI_SHARD_BASE_URL, value: "https://.../moshika-q4k/" }
+            # - { name: MOSHI_SHARD_VERIFY_SHA256, value: "1" } # default on
             # Weights download-on-start (SHA-256 verified, cached in
             # /models, captured by snapshot). MODEL_SHA256 defaults to
             # the pinned Moshika Q8 hash in moshi-server. gs:// URLs

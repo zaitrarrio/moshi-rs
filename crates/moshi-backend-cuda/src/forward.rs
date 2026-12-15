@@ -43,15 +43,28 @@
 //!
 //! - Temporal KV ring capacity is `context + 1 = 3001` positions
 //!   (upstream attention window; wgpu uses 3000).
-//! - KV storage is f32 (the existing CUDA `decode_attention`
-//!   kernel), ~3.15 GB at stock shape vs wgpu's f16 ~1.57 GB. An
-//!   f16-KV kernel pair is future work; an L4 (24 GB) holds Q8
-//!   weights (8.17 GB) + f32 KV with room to spare.
+//! - KV storage follows [`CudaForwardConfig::kv_storage`]
+//!   (`KvStorage::{F32, F16, Q8}`, default F32 = historical
+//!   behaviour), applied to both the temporal ring and the depth
+//!   KV (depth is tiny — 393,216 B f32 — but one storage mode
+//!   everywhere keeps kernel selection and accounting uniform).
+//!   Packed modes quantize on write (`kv_write_f16` /
+//!   `kv_write_q8`) and dequantize in-kernel
+//!   (`decode_attention_f16` / `decode_attention_q8`); launch
+//!   counts are identical for every storage. Stock temporal ring
+//!   (3001 slots) storage, which is also the KV bytes attention
+//!   reads per frame at a full ring: f32 3,146,776,576 B, f16
+//!   1,573,388,288 B, Q8 811,278,336 B (786,694,144 payload +
+//!   24,584,192 of per-(slot, head) f32 scales — see
+//!   `kernels::KV_WRITE_Q8_CU` for why CUDA Q8 scales are per-head
+//!   where the moshi-core CPU oracle's are per-vector).
 //! - Embeddings/heads are always Q8_0, matrices follow
 //!   [`CudaForwardConfig::quant`], norms f32 — the same mixed-quant
 //!   policy as wgpu. Weight upload is raw-blocks only: a Q4_K config
 //!   needs Q4_K matrix tensors from the byte source (no
-//!   dequantize/requantize conversion like wgpu's `GgufProvider`).
+//!   dequantize/requantize conversion like wgpu's `GgufProvider`)
+//!   — [`crate::shard_source::ShardByteSource`] over a converted
+//!   shard directory is that source.
 //!
 //! Sampling: one `sample_topk` launch per token (temperature /
 //! top-k / top-p, splitmix32 state on-GPU), identical semantics to
@@ -82,6 +95,50 @@ use moshi_core::sampling::{argmax as cpu_argmax, sample as cpu_sample, Rng, Samp
 use moshi_core::stream::StreamAligner;
 
 use crate::kernels::{geometry, q4_k_row_bytes, q8_0_row_bytes, LaunchGeometry, ALL_KERNELS};
+
+/// KV cache storage format, shared with the moshi-core CPU oracle
+/// (`moshi_core::kv::KvStorage`): `F32` verbatim (default), `F16`
+/// binary16 (half the KV bytes), `Q8` 8-bit symmetric with
+/// per-(slot, head) f32 scales on CUDA (quarter payload + scales;
+/// the CPU oracle groups per whole vector instead — see
+/// `kernels::KV_WRITE_Q8_CU`).
+pub use moshi_core::kv::KvStorage;
+
+/// Parse a `MOSHI_KV_STORAGE` / `--kv` value (`f32|f16|q8`,
+/// case-insensitive).
+pub fn parse_kv_storage(s: &str) -> Result<KvStorage, String> {
+    match s.to_ascii_lowercase().as_str() {
+        "f32" => Ok(KvStorage::F32),
+        "f16" => Ok(KvStorage::F16),
+        "q8" => Ok(KvStorage::Q8),
+        other => Err(format!("kv storage {other:?}: want f32|f16|q8")),
+    }
+}
+
+/// KV ring-push kernel entry point for a storage mode.
+pub const fn kv_write_kernel(storage: KvStorage) -> &'static str {
+    match storage {
+        KvStorage::F32 => "kv_write",
+        KvStorage::F16 => "kv_write_f16",
+        KvStorage::Q8 => "kv_write_q8",
+    }
+}
+
+/// Q8 scale-buffer name for a KV cache buffer name
+/// (`temporal_k_cache.3` -> `temporal_k_scale.3`). Cache names are
+/// constructed by the planner in exactly this shape.
+fn kv_scale_name(cache: &str) -> String {
+    cache.replacen("_cache.", "_scale.", 1)
+}
+
+/// Decode-attention kernel entry point for a storage mode.
+pub const fn attention_kernel(storage: KvStorage) -> &'static str {
+    match storage {
+        KvStorage::F32 => "decode_attention",
+        KvStorage::F16 => "decode_attention_f16",
+        KvStorage::Q8 => "decode_attention_q8",
+    }
+}
 
 /// Matrix quantization. Embeddings and output heads are always
 /// Q8_0 regardless (see module docs).
@@ -146,6 +203,10 @@ pub struct CudaForwardConfig {
     pub acoustic_delay: usize,
     /// Matrix quant (embeddings/heads always Q8_0, norms f32).
     pub quant: QuantKind,
+    /// KV cache storage for temporal + depth (default
+    /// [`KvStorage::F32`], the historical behaviour; see module
+    /// docs for the byte table).
+    pub kv_storage: KvStorage,
 }
 
 impl CudaForwardConfig {
@@ -176,6 +237,7 @@ impl CudaForwardConfig {
             text_pad_token: 3,
             acoustic_delay: 2,
             quant,
+            kv_storage: KvStorage::F32,
         }
     }
 
@@ -207,6 +269,7 @@ impl CudaForwardConfig {
             text_pad_token: 3,
             acoustic_delay: 2,
             quant: QuantKind::Q8_0,
+            kv_storage: KvStorage::F32,
         }
     }
 
@@ -235,7 +298,16 @@ impl CudaForwardConfig {
             text_pad_token: 255,
             acoustic_delay: 2,
             quant,
+            kv_storage: KvStorage::F32,
         }
+    }
+
+    /// Same config with a different KV storage mode (temporal +
+    /// depth). Buffer sizes and kv_write/attention kernel
+    /// selection follow; launch counts do not change.
+    pub fn with_kv_storage(mut self, storage: KvStorage) -> Self {
+        self.kv_storage = storage;
+        self
     }
 
     /// Streams summed into the temporal input: text + own + user.
@@ -535,6 +607,8 @@ pub enum BufferKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ElemKind {
     U8,
+    /// IEEE binary16 elements (f16 KV caches).
+    F16,
     F32,
     U32,
 }
@@ -543,6 +617,7 @@ impl ElemKind {
     pub const fn byte_size(self) -> u64 {
         match self {
             ElemKind::U8 => 1,
+            ElemKind::F16 => 2,
             ElemKind::F32 | ElemKind::U32 => 4,
         }
     }
@@ -584,7 +659,7 @@ impl TensorFormat {
         }
     }
 
-    fn gguf_type(self) -> GgufType {
+    pub(crate) fn gguf_type(self) -> GgufType {
         match self {
             TensorFormat::Q8_0 => GgufType::Q8_0,
             TensorFormat::Q4_K => GgufType::Q4_K,
@@ -774,7 +849,13 @@ pub enum LaunchArgs {
         qkv: String,
         k_cache: String,
         v_cache: String,
+        /// Q8 per-(slot, head) scale buffers (`[num_heads,
+        /// capacity]` f32); `Some` iff `storage == KvStorage::Q8`.
+        k_scale: Option<String>,
+        v_scale: Option<String>,
+        storage: KvStorage,
         dim: usize,
+        num_heads: usize,
         head_dim: usize,
         capacity: usize,
         slot: usize,
@@ -785,6 +866,10 @@ pub enum LaunchArgs {
         q: String,
         k_cache: String,
         v_cache: String,
+        /// Q8 scale buffers, as in `KvWrite`.
+        k_scale: Option<String>,
+        v_scale: Option<String>,
+        storage: KvStorage,
         out: String,
         num_heads: usize,
         head_dim: usize,
@@ -848,8 +933,8 @@ impl LaunchArgs {
             LaunchArgs::Matvec { quant, .. } => quant.matvec_kernel(),
             LaunchArgs::RmsNorm { .. } => "rms_norm",
             LaunchArgs::Rope { .. } => "rope_apply",
-            LaunchArgs::KvWrite { .. } => "kv_write",
-            LaunchArgs::Attention { .. } => "decode_attention",
+            LaunchArgs::KvWrite { storage, .. } => kv_write_kernel(*storage),
+            LaunchArgs::Attention { storage, .. } => attention_kernel(*storage),
             LaunchArgs::SiluMul { .. } => "silu_mul",
             LaunchArgs::ResidualAdd { .. } => "residual_add",
             LaunchArgs::EmbedGatherQ8 { .. } => "embed_gather_q8",
@@ -914,18 +999,32 @@ impl LaunchArgs {
                 qkv,
                 k_cache,
                 v_cache,
+                k_scale,
+                v_scale,
                 dim,
+                num_heads,
                 capacity,
                 ..
-            } => vec![
-                r(qkv, Read, 0, (3 * *dim) as u64),
-                r(k_cache, Write, 0, (*capacity * *dim) as u64),
-                r(v_cache, Write, 0, (*capacity * *dim) as u64),
-            ],
+            } => {
+                // Cache element counts are storage-invariant (f32 /
+                // f16 / i8 elements, `capacity * dim` of them); only
+                // the byte size per element changes.
+                let mut refs = vec![
+                    r(qkv, Read, 0, (3 * *dim) as u64),
+                    r(k_cache, Write, 0, (*capacity * *dim) as u64),
+                    r(v_cache, Write, 0, (*capacity * *dim) as u64),
+                ];
+                for scale_buf in [k_scale, v_scale].into_iter().flatten() {
+                    refs.push(r(scale_buf, Write, 0, (*num_heads * *capacity) as u64));
+                }
+                refs
+            }
             LaunchArgs::Attention {
                 q,
                 k_cache,
                 v_cache,
+                k_scale,
+                v_scale,
                 out,
                 num_heads,
                 head_dim,
@@ -933,12 +1032,16 @@ impl LaunchArgs {
                 ..
             } => {
                 let d = (*num_heads * *head_dim) as u64;
-                vec![
+                let mut refs = vec![
                     r(q, Read, 0, d),
                     r(k_cache, Read, 0, *capacity as u64 * d),
                     r(v_cache, Read, 0, *capacity as u64 * d),
                     r(out, Write, 0, d),
-                ]
+                ];
+                for scale_buf in [k_scale, v_scale].into_iter().flatten() {
+                    refs.push(r(scale_buf, Read, 0, (*num_heads * *capacity) as u64));
+                }
+                refs
             }
             LaunchArgs::SiluMul {
                 gate,
@@ -1053,6 +1156,35 @@ impl Planner {
 
     fn scratch(&mut self, name: &str, elems: usize) {
         self.buffer(name, BufferKind::Scratch, ElemKind::F32, elems as u64);
+    }
+
+    /// Per-layer K/V cache buffers for one stack (`{prefix}_k_cache.{layer}`
+    /// / `{prefix}_v_cache.{layer}`), sized by the config's KV
+    /// storage: `context * d_model` elements of f32 / f16 / i8
+    /// (element count is storage-invariant), plus for Q8 the
+    /// per-(slot, head) f32 scale buffers
+    /// (`{prefix}_k_scale.{layer}`, `num_heads * context` f32).
+    /// All count as [`BufferKind::Kv`] for `kv_bytes()` accounting.
+    fn kv_buffers(&mut self, prefix: &str, t: &TransformerConfig) {
+        let elem = match self.config.kv_storage {
+            KvStorage::F32 => ElemKind::F32,
+            KvStorage::F16 => ElemKind::F16,
+            KvStorage::Q8 => ElemKind::U8,
+        };
+        for layer in 0..t.num_layers {
+            for kv in ["k", "v"] {
+                let cache = format!("{prefix}_{kv}_cache.{layer}");
+                self.buffer(&cache, BufferKind::Kv, elem, (t.context * t.d_model) as u64);
+                if self.config.kv_storage == KvStorage::Q8 {
+                    self.buffer(
+                        &kv_scale_name(&cache),
+                        BufferKind::Kv,
+                        ElemKind::F32,
+                        (t.num_heads * t.context) as u64,
+                    );
+                }
+            }
+        }
     }
 
     /// Weight buffer + upload for one tensor; buffer name is the
@@ -1314,17 +1446,33 @@ impl Planner {
             }
             Stage::Depth => (position, position + 1, 0),
         };
+        let storage = self.config.kv_storage;
+        let (k_scale, v_scale) = if storage == KvStorage::Q8 {
+            (Some(kv_scale_name(k_cache)), Some(kv_scale_name(v_cache)))
+        } else {
+            (None, None)
+        };
         self.launch(
             "kv_write",
             stage,
             layer,
             slice,
-            geometry::kv_write_launch(d as u32),
+            // Q8 write is one block per head (absmax reduction);
+            // f32/f16 write is elementwise. Launch count unchanged.
+            if storage == KvStorage::Q8 {
+                geometry::kv_write_q8_launch(t.num_heads as u32)
+            } else {
+                geometry::kv_write_launch(d as u32)
+            },
             LaunchArgs::KvWrite {
                 qkv: qkv.to_string(),
                 k_cache: k_cache.to_string(),
                 v_cache: v_cache.to_string(),
+                k_scale: k_scale.clone(),
+                v_scale: v_scale.clone(),
+                storage,
                 dim: d,
+                num_heads: t.num_heads,
                 head_dim: t.head_dim(),
                 capacity: t.context,
                 slot,
@@ -1342,6 +1490,9 @@ impl Planner {
                 q: qkv.to_string(),
                 k_cache: k_cache.to_string(),
                 v_cache: v_cache.to_string(),
+                k_scale,
+                v_scale,
+                storage,
                 out: attn.to_string(),
                 num_heads: t.num_heads,
                 head_dim: t.head_dim(),
@@ -1478,7 +1629,7 @@ impl LaunchPlan {
             config.text_out_vocab.max(config.audio_vocab - 1),
         );
 
-        // ---- scratch + KV (f32) ----
+        // ---- scratch + KV (storage per config.kv_storage) ----
         for (label, elems) in [
             ("x", d),
             ("x_tmp", d),
@@ -1491,16 +1642,7 @@ impl LaunchPlan {
         ] {
             p.scratch(label, elems);
         }
-        for layer in 0..config.temporal.num_layers {
-            for kv in ["k", "v"] {
-                p.buffer(
-                    &format!("temporal_{kv}_cache.{layer}"),
-                    BufferKind::Kv,
-                    ElemKind::F32,
-                    (config.temporal.context * d) as u64,
-                );
-            }
-        }
+        p.kv_buffers("temporal", &config.temporal);
         for (label, elems) in [
             ("depth_proj", dd),
             ("depth_h", dd),
@@ -1514,16 +1656,7 @@ impl LaunchPlan {
         ] {
             p.scratch(label, elems);
         }
-        for layer in 0..config.depth.num_layers {
-            for kv in ["k", "v"] {
-                p.buffer(
-                    &format!("depth_{kv}_cache.{layer}"),
-                    BufferKind::Kv,
-                    ElemKind::F32,
-                    (config.depth.context * dd) as u64,
-                );
-            }
-        }
+        p.kv_buffers("depth", &config.depth);
         p.buffer(
             "text_logits",
             BufferKind::Logits,
@@ -2077,6 +2210,8 @@ mod executor {
 
     enum DevBuf {
         Bytes(CudaSlice<u8>),
+        /// f16 KV caches (binary16 elements).
+        U16(CudaSlice<u16>),
         F32(CudaSlice<f32>),
         U32(CudaSlice<u32>),
     }
@@ -2085,6 +2220,7 @@ mod executor {
         fn elem_size(&self) -> u64 {
             match self {
                 DevBuf::Bytes(_) => 1,
+                DevBuf::U16(_) => 2,
                 DevBuf::F32(_) | DevBuf::U32(_) => 4,
             }
         }
@@ -2151,6 +2287,11 @@ mod executor {
                     ElemKind::U8 => DevBuf::Bytes(
                         stream
                             .alloc_zeros::<u8>(elems)
+                            .map_err(|e| drv(&format!("alloc {}", spec.name), e))?,
+                    ),
+                    ElemKind::F16 => DevBuf::U16(
+                        stream
+                            .alloc_zeros::<u16>(elems)
                             .map_err(|e| drv(&format!("alloc {}", spec.name), e))?,
                     ),
                     ElemKind::F32 => DevBuf::F32(
@@ -2358,6 +2499,7 @@ mod executor {
             let stream = &self.backend.stream;
             let (base, guard) = match buf {
                 DevBuf::Bytes(s) => s.device_ptr(stream),
+                DevBuf::U16(s) => s.device_ptr(stream),
                 DevBuf::F32(s) => s.device_ptr(stream),
                 DevBuf::U32(s) => s.device_ptr(stream),
             };
@@ -2441,24 +2583,51 @@ mod executor {
                     qkv,
                     k_cache,
                     v_cache,
+                    k_scale,
+                    v_scale,
+                    storage,
                     dim,
                     head_dim,
                     capacity,
                     slot,
                     k_off,
                     v_off,
+                    ..
                 } => {
+                    // kv_write / kv_write_f16: (qkv, k, v, dim,
+                    // head_dim, capacity, slot, k_off, v_off).
+                    // kv_write_q8: (qkv, k, v, k_scale, v_scale,
+                    // head_dim, capacity, slot, k_off, v_off).
                     self.push_ptr(&mut guards, &mut args, qkv, 0)?;
                     self.push_ptr(&mut guards, &mut args, k_cache, 0)?;
                     self.push_ptr(&mut guards, &mut args, v_cache, 0)?;
-                    for v in [dim, head_dim, capacity, slot, k_off, v_off] {
-                        args.push(KernelArg::I32(*v as i32));
+                    if *storage == KvStorage::Q8 {
+                        let (ks, vs) = match (k_scale, v_scale) {
+                            (Some(ks), Some(vs)) => (ks, vs),
+                            _ => {
+                                return Err(CudaError::Invalid(
+                                    "q8 kv_write without scale buffers".into(),
+                                ))
+                            }
+                        };
+                        self.push_ptr(&mut guards, &mut args, ks, 0)?;
+                        self.push_ptr(&mut guards, &mut args, vs, 0)?;
+                        for v in [head_dim, capacity, slot, k_off, v_off] {
+                            args.push(KernelArg::I32(*v as i32));
+                        }
+                    } else {
+                        for v in [dim, head_dim, capacity, slot, k_off, v_off] {
+                            args.push(KernelArg::I32(*v as i32));
+                        }
                     }
                 }
                 LaunchArgs::Attention {
                     q,
                     k_cache,
                     v_cache,
+                    k_scale,
+                    v_scale,
+                    storage,
                     out,
                     num_heads,
                     head_dim,
@@ -2467,9 +2636,24 @@ mod executor {
                     start_pos,
                     scale,
                 } => {
+                    // decode_attention{,_f16}: (q, k, v, out, ...).
+                    // decode_attention_q8: (q, k, v, k_scale,
+                    // v_scale, out, ...).
                     self.push_ptr(&mut guards, &mut args, q, 0)?;
                     self.push_ptr(&mut guards, &mut args, k_cache, 0)?;
                     self.push_ptr(&mut guards, &mut args, v_cache, 0)?;
+                    if *storage == KvStorage::Q8 {
+                        let (ks, vs) = match (k_scale, v_scale) {
+                            (Some(ks), Some(vs)) => (ks, vs),
+                            _ => {
+                                return Err(CudaError::Invalid(
+                                    "q8 attention without scale buffers".into(),
+                                ))
+                            }
+                        };
+                        self.push_ptr(&mut guards, &mut args, ks, 0)?;
+                        self.push_ptr(&mut guards, &mut args, vs, 0)?;
+                    }
                     self.push_ptr(&mut guards, &mut args, out, 0)?;
                     for v in [num_heads, head_dim, capacity, seq_len, start_pos] {
                         args.push(KernelArg::I32(*v as i32));
@@ -2641,6 +2825,29 @@ mod executor {
             fwd.reset().expect("reset");
             let (out, _) = fwd.step(&[64; 8], false).expect("step after reset");
             assert_eq!(out.position, 0);
+        }
+
+        /// Hardware gate (L4): every KV storage mode steps the
+        /// medium zero-weight config (packed write + dequantizing
+        /// attention kernels actually launch; zero K/V quantize to
+        /// zero codes/scales, so greedy tokens stay 0).
+        #[test]
+        #[ignore = "needs a real NVIDIA GPU"]
+        fn cuda_forward_kv_storage_modes_step() {
+            for storage in [KvStorage::F32, KvStorage::F16, KvStorage::Q8] {
+                let config = CudaForwardConfig::medium(QuantKind::Q8_0).with_kv_storage(storage);
+                let mut fwd =
+                    CudaForward::new(0, config, FrameSampling::default(), &mut ZeroWeights)
+                        .unwrap_or_else(|e| panic!("CudaForward {storage:?}: {e}"));
+                for frame in 0..4 {
+                    let (out, _) = fwd
+                        .step(&[64; 8], false)
+                        .unwrap_or_else(|e| panic!("step {storage:?} frame {frame}: {e}"));
+                    assert_eq!(out.launches, config.total_launches());
+                    assert_eq!(out.text_token, 0, "{storage:?}");
+                    assert!(out.audio_tokens.iter().all(|&t| t == 0), "{storage:?}");
+                }
+            }
         }
     }
 }
@@ -3104,5 +3311,169 @@ mod tests {
         assert!(map.tensor_bytes("a", TensorFormat::Q8_0, 4).is_ok());
         assert!(map.tensor_bytes("a", TensorFormat::Q8_0, 8).is_err());
         assert!(map.tensor_bytes("missing", TensorFormat::Q8_0, 4).is_err());
+    }
+
+    #[test]
+    fn kv_storage_stock_byte_accounting_and_kernel_selection() {
+        // Default is F32 (historical behaviour) in every constructor.
+        assert_eq!(
+            CudaForwardConfig::stock(QuantKind::Q8_0).kv_storage,
+            KvStorage::F32
+        );
+        assert_eq!(CudaForwardConfig::tiny().kv_storage, KvStorage::F32);
+        assert_eq!(
+            CudaForwardConfig::medium(QuantKind::Q4_K).kv_storage,
+            KvStorage::F32
+        );
+        assert_eq!(parse_kv_storage("f32").unwrap(), KvStorage::F32);
+        assert_eq!(parse_kv_storage("F16").unwrap(), KvStorage::F16);
+        assert_eq!(parse_kv_storage("q8").unwrap(), KvStorage::Q8);
+        assert!(parse_kv_storage("q4").is_err());
+
+        // Temporal ring 3001 (32L x 3001 x 4096 x 2) + depth
+        // (6L x 8 x 1024 x 2); Q8 adds per-(slot, head) f32 scales
+        // (temporal 32 x 3001 x 2 x 32 heads x 4 B, depth
+        // 6 x 8 x 2 x 16 heads x 4 B).
+        let temporal_elems: u64 = 32 * 3001 * 4096 * 2;
+        let depth_elems: u64 = 6 * 8 * 1024 * 2;
+        let cases = [
+            (KvStorage::F32, "kv_write", "decode_attention", 4u64, 0u64),
+            (KvStorage::F16, "kv_write_f16", "decode_attention_f16", 2, 0),
+            (
+                KvStorage::Q8,
+                "kv_write_q8",
+                "decode_attention_q8",
+                1,
+                32 * 3001 * 2 * 32 * 4 + 6 * 8 * 2 * 16 * 4,
+            ),
+        ];
+        for (storage, write_kernel, attn_kernel, bytes_per_elem, scale_bytes) in cases {
+            let config = CudaForwardConfig::stock(QuantKind::Q8_0).with_kv_storage(storage);
+            let plan = LaunchPlan::build(config, FrameSampling::upstream(), 3001).unwrap();
+            plan.validate().unwrap();
+            // Launch counts unchanged: 948 total, 80 kv_write +
+            // 80 attention under the storage-specific kernels, and
+            // no other storage's kernels present.
+            assert_eq!(plan.launches.len(), 948, "{storage:?}");
+            let by_kernel = plan.launches_by_kernel();
+            assert_eq!(by_kernel[write_kernel], 80, "{storage:?}");
+            assert_eq!(by_kernel[attn_kernel], 80, "{storage:?}");
+            assert_eq!(by_kernel.values().sum::<usize>(), 948);
+            // Exact KV bytes (temporal + depth, scales included).
+            assert_eq!(
+                plan.kv_bytes(),
+                (temporal_elems + depth_elems) * bytes_per_elem + scale_bytes,
+                "{storage:?}"
+            );
+            // Buffer shapes: cache element count is
+            // storage-invariant; element kind carries the width.
+            let k0 = plan.buffer("temporal_k_cache.0").unwrap();
+            assert_eq!(k0.elems, 3001 * 4096);
+            assert_eq!(k0.bytes(), 3001 * 4096 * bytes_per_elem);
+            assert_eq!(
+                k0.elem,
+                match storage {
+                    KvStorage::F32 => ElemKind::F32,
+                    KvStorage::F16 => ElemKind::F16,
+                    KvStorage::Q8 => ElemKind::U8,
+                }
+            );
+            let depth_v = plan.buffer("depth_v_cache.5").unwrap();
+            assert_eq!(depth_v.bytes(), 8 * 1024 * bytes_per_elem);
+            // Scale buffers exist iff Q8, per layer for K and V,
+            // temporal and depth.
+            match storage {
+                KvStorage::Q8 => {
+                    let ks = plan.buffer("temporal_k_scale.0").unwrap();
+                    assert_eq!((ks.elem, ks.elems), (ElemKind::F32, 32 * 3001));
+                    assert_eq!(ks.bytes(), 32 * 3001 * 4);
+                    let dvs = plan.buffer("depth_v_scale.5").unwrap();
+                    assert_eq!((dvs.elem, dvs.elems), (ElemKind::F32, 16 * 8));
+                    // Every kv_write/attention launch names its
+                    // scale buffers; Q8 write geometry is
+                    // block-per-head.
+                    for launch in &plan.launches {
+                        match &launch.args {
+                            LaunchArgs::KvWrite {
+                                k_scale,
+                                v_scale,
+                                storage: s,
+                                num_heads,
+                                ..
+                            } => {
+                                assert_eq!(*s, KvStorage::Q8);
+                                assert!(k_scale.is_some() && v_scale.is_some());
+                                assert_eq!(launch.geometry.grid, (*num_heads as u32, 1, 1));
+                                assert_eq!(launch.geometry.block, (128, 1, 1));
+                            }
+                            LaunchArgs::Attention {
+                                k_scale, v_scale, ..
+                            } => assert!(k_scale.is_some() && v_scale.is_some()),
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {
+                    assert!(plan.buffer("temporal_k_scale.0").is_none());
+                    assert!(plan.buffer("depth_v_scale.5").is_none());
+                    for launch in &plan.launches {
+                        match &launch.args {
+                            LaunchArgs::KvWrite {
+                                k_scale, v_scale, ..
+                            }
+                            | LaunchArgs::Attention {
+                                k_scale, v_scale, ..
+                            } => assert!(k_scale.is_none() && v_scale.is_none()),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        // The headline stock numbers (temporal+depth totals).
+        let kv = |s: KvStorage| {
+            LaunchPlan::build(
+                CudaForwardConfig::stock(QuantKind::Q8_0).with_kv_storage(s),
+                FrameSampling::default(),
+                0,
+            )
+            .unwrap()
+            .kv_bytes()
+        };
+        assert_eq!(kv(KvStorage::F32), 3_147_169_792);
+        assert_eq!(kv(KvStorage::F16), 1_573_584_896);
+        assert_eq!(kv(KvStorage::Q8), 811_382_784);
+    }
+
+    #[test]
+    fn kv_storage_tiny_and_medium_plans_validate() {
+        for storage in [KvStorage::F32, KvStorage::F16, KvStorage::Q8] {
+            let tiny = LaunchPlan::build(
+                CudaForwardConfig::tiny().with_kv_storage(storage),
+                FrameSampling::default(),
+                5,
+            )
+            .unwrap();
+            tiny.validate().unwrap();
+            assert_eq!(tiny.launches.len(), 236);
+            let medium = LaunchPlan::build(
+                CudaForwardConfig::medium(QuantKind::Q4_K).with_kv_storage(storage),
+                FrameSampling::upstream(),
+                3,
+            )
+            .unwrap();
+            medium.validate().unwrap();
+            assert_eq!(medium.launches.len(), 236);
+            // Tiny KV: temporal 2L x 64 x 64 x 2 + depth
+            // 2L x 8 x 32 x 2 elements; Q8 scales temporal
+            // 2 x 64 x 2 x 4 heads x 4 B + depth 2 x 8 x 2 x 4 x 4 B.
+            let elems: u64 = 2 * 64 * 64 * 2 + 2 * 8 * 32 * 2;
+            let want = match storage {
+                KvStorage::F32 => elems * 4,
+                KvStorage::F16 => elems * 2,
+                KvStorage::Q8 => elems + (2 * 64 * 2 * 4 * 4 + 2 * 8 * 2 * 4 * 4),
+            };
+            assert_eq!(tiny.kv_bytes(), want, "{storage:?}");
+        }
     }
 }

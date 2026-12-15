@@ -21,13 +21,16 @@ fn server_smoke_tiny() {
     std::env::set_var("AUTH_TOKEN", "test-token");
     let cfg = moshi_server::Config {
         port,
-        model_dir: dir,
+        model_dir: dir.clone(),
         max_session_secs: 30,
         auth_token: "test-token".into(),
         backend: moshi_server::Backend::Cpu,
         kv_window: None,
         kv_storage: "f16".into(),
         seed: 7,
+        weights: moshi_server::WeightsKind::Q8,
+        shard_dir: dir.join("shards"),
+        shard_verify_sha256: true,
     };
     std::thread::spawn(move || {
         let _ = moshi_server::serve(cfg);

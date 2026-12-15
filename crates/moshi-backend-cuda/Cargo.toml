@@ -14,6 +14,7 @@ cuda = ["dep:cudarc"]
 
 [dependencies]
 moshi-core = { path = "../moshi-core" }
+serde_json.workspace = true
 thiserror.workspace = true
 cudarc = { version = "0.17", optional = true, default-features = false, features = [
     "driver",

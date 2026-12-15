@@ -65,6 +65,35 @@ __device__ __forceinline__ float moshi_load_f16(const unsigned char* p) {
     return moshi_f16_to_f32(bits);
 }
 
+// f32 -> IEEE binary16 bits, round-to-nearest-even. Bit-identical to
+// moshi-core `quant::f32_to_f16` (the CPU mirror in `kv_mirror`):
+// subnormals, overflow to inf, inf/nan preserved (nan payload 0x200).
+__device__ __forceinline__ unsigned short moshi_f32_to_f16(float x) {
+    unsigned bits = __float_as_uint(x);
+    unsigned sign = (bits >> 16) & 0x8000u;
+    int exp = (int)((bits >> 23) & 0xffu);
+    unsigned frac = bits & 0x7fffffu;
+    if (exp == 0xff) {
+        return (unsigned short)(sign | 0x7c00u | (frac != 0u ? 0x200u : 0u));
+    }
+    int e = exp - 127 + 15;
+    if (e >= 31) return (unsigned short)(sign | 0x7c00u); // overflow -> inf
+    if (e <= 0) {
+        if (e < -10) return (unsigned short)sign; // underflows to zero
+        unsigned m = frac | 0x800000u;
+        int shift = 14 - e;
+        unsigned half = m >> shift;
+        unsigned rem = m & ((1u << shift) - 1u);
+        unsigned halfway = 1u << (shift - 1);
+        if (rem > halfway || (rem == halfway && (half & 1u) == 1u)) half += 1u;
+        return (unsigned short)(sign | half);
+    }
+    unsigned half = sign | ((unsigned)e << 10) | (frac >> 13);
+    unsigned rem = frac & 0x1fffu;
+    if (rem > 0x1000u || (rem == 0x1000u && (half & 1u) == 1u)) half += 1u;
+    return (unsigned short)half;
+}
+
 // ggml get_scale_min_k4: 6-bit scale/min for Q4_K sub-block j (0..8).
 // `scales` points at the superblock's scales[12].
 __device__ __forceinline__ void moshi_scale_min_k4(const unsigned char* scales, int j,
@@ -372,6 +401,298 @@ extern "C" __global__ void kv_write(const float* qkv, float* k_cache,
 }
 "#;
 
+/// f16 KV ring push: [`KV_WRITE_CU`] with binary16 caches
+/// (`unsigned short` elements, same `[num_heads, capacity, head_dim]`
+/// layout). Values round through `moshi_f32_to_f16`
+/// (round-to-nearest-even, bit-identical to moshi-core
+/// `quant::f32_to_f16`), so stored K/V match the CPU
+/// `KvStorage::F16` oracle exactly. One thread per element of `dim`;
+/// same launch geometry and scalar args as `kv_write`.
+pub const KV_WRITE_F16_CU: &str = r#"
+extern "C" __global__ void kv_write_f16(const float* qkv,
+                                        unsigned short* k_cache,
+                                        unsigned short* v_cache, int dim,
+                                        int head_dim, int capacity,
+                                        int slot, int k_off, int v_off) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= dim) return;
+    int head = i / head_dim;
+    int d = i % head_dim;
+    size_t dst = ((size_t)head * capacity + slot) * head_dim + d;
+    k_cache[dst] = moshi_f32_to_f16(qkv[k_off + i]);
+    v_cache[dst] = moshi_f32_to_f16(qkv[v_off + i]);
+}
+"#;
+
+/// Q8 KV ring push with **per-(slot, head) scales**: grid
+/// `num_heads` blocks x 128 threads (one block per head, matching
+/// `decode_attention_q8`'s block-per-head read side). Each block
+/// reduces the absmax of its head's K slice and V slice
+/// independently, stores `scale = absmax / 127` as f32 in
+/// `k_scale[head * capacity + slot]` / `v_scale[...]` (separate K
+/// and V scales, so a V outlier never coarsens K), and writes i8
+/// codes `clamp(round(x / scale), -127, 127)` (`roundf` is half
+/// away from zero, matching Rust `f32::round` in the CPU mirror)
+/// into the `[num_heads, capacity, head_dim]` i8 caches. An
+/// all-zero head slice stores scale 0 and zero codes (exact
+/// round-trip); a non-finite absmax also stores scale 0 / zero
+/// codes — packed storage cannot preserve the CPU oracle's
+/// verbatim non-finite vectors, and zeroing keeps one bad frame
+/// from poisoning the whole ring with inf/nan scales.
+///
+/// Per-head (not per-vector) scaling is the deliberate deviation
+/// from the moshi-core CPU oracle, which quantizes each whole
+/// `kv_dim` vector under one scale: per-head scales cost
+/// `num_heads` f32 per slot per K/V (stock temporal: 32 layers x
+/// 3001 slots x 2 x 32 heads x 4 B = 24,584,192 B, ~3.1% on top of
+/// the 786,694,144 B payload, vs 768,256 B per-vector) but bound
+/// each element's error by its own head's `absmax / 254` instead
+/// of the whole vector's, and need no cross-block reduction on
+/// write or extra scale loads on read (the attention block already
+/// owns exactly one head).
+pub const KV_WRITE_Q8_CU: &str = r#"
+__device__ __forceinline__ signed char moshi_kv_q8_code(float x, float scale) {
+    if (scale == 0.0f || isnan(x)) return 0;
+    float q = roundf(x / scale);
+    q = fminf(fmaxf(q, -127.0f), 127.0f);
+    return (signed char)q;
+}
+
+extern "C" __global__ void kv_write_q8(const float* qkv, signed char* k_cache,
+                                       signed char* v_cache, float* k_scale,
+                                       float* v_scale, int head_dim,
+                                       int capacity, int slot, int k_off,
+                                       int v_off) {
+    int head = blockIdx.x;
+    int tid = threadIdx.x;
+    const float* k_src = qkv + k_off + head * head_dim;
+    const float* v_src = qkv + v_off + head * head_dim;
+    float k_max = 0.0f;
+    float v_max = 0.0f;
+    for (int d = tid; d < head_dim; d += 128) {
+        k_max = fmaxf(k_max, fabsf(k_src[d]));
+        v_max = fmaxf(v_max, fabsf(v_src[d]));
+    }
+    __shared__ float partial_k[128];
+    __shared__ float partial_v[128];
+    partial_k[tid] = k_max;
+    partial_v[tid] = v_max;
+    __syncthreads();
+    for (int s = 64; s > 0; s >>= 1) {
+        if (tid < s) {
+            partial_k[tid] = fmaxf(partial_k[tid], partial_k[tid + s]);
+            partial_v[tid] = fmaxf(partial_v[tid], partial_v[tid + s]);
+        }
+        __syncthreads();
+    }
+    float ks = isfinite(partial_k[0]) ? partial_k[0] / 127.0f : 0.0f;
+    float vs = isfinite(partial_v[0]) ? partial_v[0] / 127.0f : 0.0f;
+    if (tid == 0) {
+        k_scale[(size_t)head * capacity + slot] = ks;
+        v_scale[(size_t)head * capacity + slot] = vs;
+    }
+    size_t dst = ((size_t)head * capacity + slot) * head_dim;
+    for (int d = tid; d < head_dim; d += 128) {
+        k_cache[dst + d] = moshi_kv_q8_code(k_src[d], ks);
+        v_cache[dst + d] = moshi_kv_q8_code(v_src[d], vs);
+    }
+}
+"#;
+
+/// f16 decode attention: [`DECODE_ATTENTION_CU`] reading binary16
+/// caches, dequantizing in-kernel via `moshi_f16_to_f32` (exact;
+/// note it clamps inf/nan halves to +-1e30 like the weight-scale
+/// decode, where the CPU oracle would propagate them — K/V are
+/// finite in any non-degenerate frame). Same grid, scalars, online
+/// softmax, and `head_dim <= 1024` cap as the f32 kernel; reads
+/// half the KV bytes per frame.
+pub const DECODE_ATTENTION_F16_CU: &str = r#"
+extern "C" __global__ void decode_attention_f16(const float* q,
+                                                const unsigned short* k_cache,
+                                                const unsigned short* v_cache,
+                                                float* out, int num_heads,
+                                                int head_dim, int capacity,
+                                                int seq_len, int start_pos,
+                                                float scale) {
+    int head = blockIdx.x;
+    if (head >= num_heads) return;
+    int tid = threadIdx.x;
+    const float* qh = q + head * head_dim;
+    float* outh = out + head * head_dim;
+    if (seq_len == 0) {
+        for (int d = tid; d < head_dim; d += 128) outh[d] = 0.0f;
+        return;
+    }
+    float acc[8];
+    for (int c = 0; c < 8; c++) acc[c] = 0.0f;
+    float m = -1.0e30f;
+    float l = 0.0f;
+    const unsigned short* kh = k_cache + (size_t)head * capacity * head_dim;
+    const unsigned short* vh = v_cache + (size_t)head * capacity * head_dim;
+    __shared__ float partial[128];
+    for (int t = 0; t < seq_len; t++) {
+        int slot = (start_pos + t) % capacity;
+        const unsigned short* kt = kh + (size_t)slot * head_dim;
+        const unsigned short* vt = vh + (size_t)slot * head_dim;
+        float dot = 0.0f;
+        for (int d = tid; d < head_dim; d += 128) {
+            dot += qh[d] * moshi_f16_to_f32(kt[d]);
+        }
+        partial[tid] = dot * scale;
+        __syncthreads();
+        for (int s = 64; s > 0; s >>= 1) {
+            if (tid < s) partial[tid] += partial[tid + s];
+            __syncthreads();
+        }
+        float score = partial[0];
+        float m_new = fmaxf(m, score);
+        float alpha = expf(m - m_new);
+        float prob = expf(score - m_new);
+        l = l * alpha + prob;
+        m = m_new;
+        int chunk = 0;
+        for (int d = tid; d < head_dim; d += 128) {
+            acc[chunk] = acc[chunk] * alpha + prob * moshi_f16_to_f32(vt[d]);
+            chunk++;
+        }
+        __syncthreads();
+    }
+    float inv_l = 1.0f / l;
+    int chunk = 0;
+    for (int d = tid; d < head_dim; d += 128) {
+        outh[d] = acc[chunk] * inv_l;
+        chunk++;
+    }
+}
+"#;
+
+/// Q8 decode attention: [`DECODE_ATTENTION_CU`] reading i8 caches
+/// plus the per-(slot, head) f32 scales written by
+/// [`KV_WRITE_Q8_CU`], dequantizing in-kernel. The block owns one
+/// head, so each step loads exactly one K scale and one V scale
+/// (broadcast to all 128 threads); both are factored out of the
+/// inner loops (`score = k_scale * scale * sum(q * code)`,
+/// `acc += prob * v_scale * code`), so dequant costs one
+/// int-to-float convert per element and no extra multiplies.
+/// Reads a quarter of the f32 KV payload bytes per frame, plus
+/// 8 B of scales per (layer, head, position) for K+V.
+pub const DECODE_ATTENTION_Q8_CU: &str = r#"
+extern "C" __global__ void decode_attention_q8(const float* q,
+                                               const signed char* k_cache,
+                                               const signed char* v_cache,
+                                               const float* k_scale,
+                                               const float* v_scale,
+                                               float* out, int num_heads,
+                                               int head_dim, int capacity,
+                                               int seq_len, int start_pos,
+                                               float scale) {
+    int head = blockIdx.x;
+    if (head >= num_heads) return;
+    int tid = threadIdx.x;
+    const float* qh = q + head * head_dim;
+    float* outh = out + head * head_dim;
+    if (seq_len == 0) {
+        for (int d = tid; d < head_dim; d += 128) outh[d] = 0.0f;
+        return;
+    }
+    float acc[8];
+    for (int c = 0; c < 8; c++) acc[c] = 0.0f;
+    float m = -1.0e30f;
+    float l = 0.0f;
+    const signed char* kh = k_cache + (size_t)head * capacity * head_dim;
+    const signed char* vh = v_cache + (size_t)head * capacity * head_dim;
+    const float* ksh = k_scale + (size_t)head * capacity;
+    const float* vsh = v_scale + (size_t)head * capacity;
+    __shared__ float partial[128];
+    for (int t = 0; t < seq_len; t++) {
+        int slot = (start_pos + t) % capacity;
+        const signed char* kt = kh + (size_t)slot * head_dim;
+        const signed char* vt = vh + (size_t)slot * head_dim;
+        float dot = 0.0f;
+        for (int d = tid; d < head_dim; d += 128) dot += qh[d] * (float)kt[d];
+        partial[tid] = dot * (ksh[slot] * scale);
+        __syncthreads();
+        for (int s = 64; s > 0; s >>= 1) {
+            if (tid < s) partial[tid] += partial[tid + s];
+            __syncthreads();
+        }
+        float score = partial[0];
+        float m_new = fmaxf(m, score);
+        float alpha = expf(m - m_new);
+        float prob = expf(score - m_new);
+        l = l * alpha + prob;
+        m = m_new;
+        float coeff = prob * vsh[slot];
+        int chunk = 0;
+        for (int d = tid; d < head_dim; d += 128) {
+            acc[chunk] = acc[chunk] * alpha + coeff * (float)vt[d];
+            chunk++;
+        }
+        __syncthreads();
+    }
+    float inv_l = 1.0f / l;
+    int chunk = 0;
+    for (int d = tid; d < head_dim; d += 128) {
+        outh[d] = acc[chunk] * inv_l;
+        chunk++;
+    }
+}
+"#;
+
+/// CPU mirror of the packed-KV quantize/dequantize math the
+/// `kv_write_f16` / `kv_write_q8` + `decode_attention_f16` /
+/// `decode_attention_q8` kernels implement, so the storage error
+/// bounds are unit-testable without a GPU. F16 delegates to
+/// moshi-core's conversions (the CUDA `moshi_f32_to_f16` /
+/// `moshi_f16_to_f32` helpers mirror them; the latter clamps
+/// inf/nan halves to +-1e30 where the core conversion propagates
+/// them — finite K/V are unaffected). Q8 here is per-head-slice,
+/// matching the CUDA kernels, *not* the moshi-core oracle's
+/// per-whole-vector grouping (see [`KV_WRITE_Q8_CU`]).
+pub mod kv_mirror {
+    /// F16 round-trip of one element: `f16_to_f32(f32_to_f16(x))`.
+    /// Error <= half an f16 ulp (relative <= 2^-11 normal range,
+    /// absolute <= 2^-25 near zero).
+    pub fn f16_roundtrip(x: f32) -> f32 {
+        moshi_core::quant::f16_to_f32(moshi_core::quant::f32_to_f16(x))
+    }
+
+    /// Q8-quantize one head slice: `(codes, scale)` with
+    /// `scale = absmax / 127` and
+    /// `code = clamp(round(x / scale), -127, 127)` (round half
+    /// away from zero, like CUDA `roundf`). All-zero or
+    /// non-finite-absmax slices yield scale 0 and zero codes,
+    /// exactly as `kv_write_q8` stores them.
+    pub fn q8_quantize_head(xs: &[f32]) -> (Vec<i8>, f32) {
+        let absmax = xs.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+        if absmax == 0.0 || !absmax.is_finite() {
+            return (vec![0; xs.len()], 0.0);
+        }
+        let scale = absmax / 127.0;
+        let codes = xs
+            .iter()
+            .map(|&x| (x / scale).round().clamp(-127.0, 127.0) as i8)
+            .collect();
+        (codes, scale)
+    }
+
+    /// Dequantize Q8 codes under `scale` (the attention kernels'
+    /// `code * scale`, with the scale factored out of their inner
+    /// loops).
+    pub fn q8_dequantize(codes: &[i8], scale: f32) -> Vec<f32> {
+        codes.iter().map(|&c| c as f32 * scale).collect()
+    }
+
+    /// Q8 round-trip of one head slice. Every element's absolute
+    /// error is at most `absmax / 254` (~0.394% of the head
+    /// slice's largest magnitude), up to f32 scale-arithmetic
+    /// slack.
+    pub fn q8_roundtrip_head(xs: &[f32]) -> Vec<f32> {
+        let (codes, scale) = q8_quantize_head(xs);
+        q8_dequantize(&codes, scale)
+    }
+}
+
 /// Q8_0 embedding gather-sum over one concatenated table buffer (the
 /// CUDA counterpart of WGSL `embed_gather_q8_sharded`; CUDA has no
 /// 128 MiB storage-binding cap, so no row sharding is needed — the
@@ -590,6 +911,26 @@ pub const ALL_KERNELS: &[KernelSource] = &[
         source: KV_WRITE_CU,
     },
     KernelSource {
+        name: "kv_write_f16",
+        entry_point: "kv_write_f16",
+        source: KV_WRITE_F16_CU,
+    },
+    KernelSource {
+        name: "kv_write_q8",
+        entry_point: "kv_write_q8",
+        source: KV_WRITE_Q8_CU,
+    },
+    KernelSource {
+        name: "decode_attention_f16",
+        entry_point: "decode_attention_f16",
+        source: DECODE_ATTENTION_F16_CU,
+    },
+    KernelSource {
+        name: "decode_attention_q8",
+        entry_point: "decode_attention_q8",
+        source: DECODE_ATTENTION_Q8_CU,
+    },
+    KernelSource {
         name: "embed_gather_q8",
         entry_point: "embed_gather_q8",
         source: EMBED_GATHER_Q8_CU,
@@ -672,9 +1013,15 @@ pub mod geometry {
         LaunchGeometry::new(1, 256)
     }
 
-    /// KV ring push: one thread per element of `dim`.
+    /// KV ring push (f32/f16): one thread per element of `dim`.
     pub const fn kv_write_launch(dim: u32) -> LaunchGeometry {
         elementwise_launch(dim)
+    }
+
+    /// Q8 KV ring push: one 128-thread block per head (the block
+    /// reduces its head slice's absmax for the per-head scale).
+    pub const fn kv_write_q8_launch(num_heads: u32) -> LaunchGeometry {
+        LaunchGeometry::new(num_heads, 128)
     }
 
     /// Q8 embedding gather-sum: one thread per output element.
@@ -756,6 +1103,9 @@ mod tests {
         assert_eq!(decode_attention_launch(16).grid, (16, 1, 1));
         assert_eq!(argmax_launch().grid, (1, 1, 1));
         assert_eq!(kv_write_launch(4096).grid, (16, 1, 1));
+        assert_eq!(kv_write_q8_launch(32).grid, (32, 1, 1));
+        assert_eq!(kv_write_q8_launch(32).block, (128, 1, 1));
+        assert_eq!(kv_write_q8_launch(16).grid, (16, 1, 1));
         assert_eq!(embed_gather_launch(4096).grid, (16, 1, 1));
         assert_eq!(embed_gather_launch(1024).grid, (4, 1, 1));
         assert_eq!(sample_launch().grid, (1, 1, 1));
@@ -775,9 +1125,13 @@ mod tests {
             "rms_norm",
             "rope_apply",
             "decode_attention",
+            "decode_attention_f16",
+            "decode_attention_q8",
             "silu_mul",
             "embed_sum",
             "kv_write",
+            "kv_write_f16",
+            "kv_write_q8",
             "embed_gather_q8",
             "sample_topk",
         ] {
@@ -787,5 +1141,88 @@ mod tests {
         sorted.sort_unstable();
         sorted.dedup();
         assert_eq!(sorted.len(), names.len());
+    }
+
+    #[test]
+    fn packed_kv_kernel_sources_carry_the_quant_math() {
+        // Source-level contract (no nvcc/GPU here): the write
+        // kernels quantize on write, the attention variants
+        // dequantize in-kernel, and the f32 pair is untouched.
+        assert!(CUDA_COMMON.contains("moshi_f32_to_f16"));
+        assert!(KV_WRITE_F16_CU.contains("moshi_f32_to_f16(qkv[k_off + i])"));
+        assert!(KV_WRITE_F16_CU.contains("unsigned short* k_cache"));
+        assert!(DECODE_ATTENTION_F16_CU.contains("moshi_f16_to_f32(kt[d])"));
+        assert!(DECODE_ATTENTION_F16_CU.contains("moshi_f16_to_f32(vt[d])"));
+        // Q8: per-head absmax reduction, separate K/V f32 scales,
+        // round-half-away + clamp to [-127, 127] on write.
+        assert!(KV_WRITE_Q8_CU.contains("partial_k[tid] = k_max"));
+        assert!(KV_WRITE_Q8_CU.contains("k_scale[(size_t)head * capacity + slot] = ks"));
+        assert!(KV_WRITE_Q8_CU.contains("v_scale[(size_t)head * capacity + slot] = vs"));
+        assert!(KV_WRITE_Q8_CU.contains("roundf(x / scale)"));
+        assert!(KV_WRITE_Q8_CU.contains("fminf(fmaxf(q, -127.0f), 127.0f)"));
+        assert!(KV_WRITE_Q8_CU.contains("/ 127.0f"));
+        // Q8 attention factors the per-(slot, head) scales out of
+        // both inner loops.
+        assert!(DECODE_ATTENTION_Q8_CU.contains("ksh[slot] * scale"));
+        assert!(DECODE_ATTENTION_Q8_CU.contains("prob * vsh[slot]"));
+        assert!(DECODE_ATTENTION_Q8_CU.contains("signed char* k_cache"));
+        // f32 kernels keep their exact original signatures.
+        assert!(KV_WRITE_CU.contains("float* k_cache"));
+        assert!(DECODE_ATTENTION_CU.contains("const float* k_cache"));
+    }
+
+    #[test]
+    fn kv_mirror_f16_roundtrip_error_bound() {
+        for x in [1.0f32, 0.1, -3.25, 1e-6, 100.0, -0.333, 65504.0, 6e-8] {
+            let stored = kv_mirror::f16_roundtrip(x);
+            let err = (stored - x).abs();
+            assert!(
+                err <= x.abs() * 2f32.powi(-11) + 2f32.powi(-25),
+                "{x} -> {stored} err {err}"
+            );
+        }
+        // Exactly-representable values survive untouched.
+        assert_eq!(kv_mirror::f16_roundtrip(1.0), 1.0);
+        assert_eq!(kv_mirror::f16_roundtrip(-2.5), -2.5);
+        assert_eq!(kv_mirror::f16_roundtrip(0.0), 0.0);
+    }
+
+    #[test]
+    fn kv_mirror_q8_roundtrip_error_bound_per_head() {
+        // Deterministic pseudo-random head slices at temporal
+        // (128) and depth (64) head dims, mixed magnitudes.
+        for head_dim in [128usize, 64, 16] {
+            let xs: Vec<f32> = (0..head_dim)
+                .map(|i| (((i * 37 + head_dim) % 199) as f32 - 99.0) / 17.0)
+                .collect();
+            let absmax = xs.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+            let (codes, scale) = kv_mirror::q8_quantize_head(&xs);
+            assert_eq!(scale, absmax / 127.0);
+            assert!(codes.iter().all(|c| (-127..=127).contains(c)));
+            let stored = kv_mirror::q8_dequantize(&codes, scale);
+            for (&s, &x) in stored.iter().zip(&xs) {
+                assert!(
+                    (s - x).abs() <= absmax / 254.0 + scale * 1e-6,
+                    "head_dim {head_dim}: {x} -> {s} (absmax {absmax})"
+                );
+                // Stored values are exact multiples of the scale.
+                let q = s / scale;
+                assert!((q - q.round()).abs() < 1e-4);
+            }
+            assert_eq!(kv_mirror::q8_roundtrip_head(&xs), stored);
+        }
+        // Separate K/V scales: a V outlier must not coarsen K
+        // (quantized as separate head slices, as the kernel does).
+        let k = [2.54f32, -1.27, 0.011, 0.0];
+        let (k_codes, k_scale) = kv_mirror::q8_quantize_head(&k);
+        assert_eq!(k_scale, 2.54 / 127.0);
+        assert_eq!(k_codes, vec![127, -64, 1, 0]); // -63.5 rounds away from zero
+                                                   // All-zero and non-finite slices store scale 0 / zero codes.
+        assert_eq!(kv_mirror::q8_quantize_head(&[0.0; 4]), (vec![0; 4], 0.0));
+        assert_eq!(
+            kv_mirror::q8_quantize_head(&[f32::INFINITY, 1.0]),
+            (vec![0, 0], 0.0)
+        );
+        assert_eq!(kv_mirror::q8_roundtrip_head(&[0.0; 4]), vec![0.0; 4]);
     }
 }

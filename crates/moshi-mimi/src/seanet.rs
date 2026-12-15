@@ -13,6 +13,8 @@
 //! there is no activation after the initial conv or the final conv.
 
 use crate::conv::{Conv1d, ConvTranspose1d};
+use crate::parallel::{parallel_for, SyncMutPtr};
+use crate::profile::{self, Stage};
 use crate::seq::Seq;
 
 #[derive(Debug, Clone)]
@@ -55,11 +57,16 @@ impl ResBlock {
 
 fn add(a: &Seq, b: &Seq) -> Seq {
     debug_assert_eq!((a.channels, a.t), (b.channels, b.t));
-    Seq::from_data(
-        a.channels,
-        a.t,
-        a.data.iter().zip(&b.data).map(|(x, y)| x + y).collect(),
-    )
+    let mut data = vec![0.0; a.data.len()];
+    let ptr = SyncMutPtr::new(&mut data);
+    parallel_for(data.len(), data.len(), 16_384, &|_, lo, hi| {
+        // SAFETY: chunks are disjoint.
+        let dst = unsafe { ptr.slice_mut(lo..hi) };
+        for (i, d) in dst.iter_mut().enumerate() {
+            *d = a.data[lo + i] + b.data[lo + i];
+        }
+    });
+    Seq::from_data(a.channels, a.t, data)
 }
 
 #[derive(Debug, Clone)]
@@ -83,14 +90,14 @@ impl Encoder {
     }
 
     pub fn step(&mut self, input: &Seq) -> Seq {
-        let mut xs = self.init.step(input);
+        let mut xs = profile::time(Stage::EncInitFinal, || self.init.step(input));
         for (residual, down) in &mut self.layers {
-            xs = residual.step(&xs);
+            xs = profile::time(Stage::EncRes, || residual.step(&xs));
             xs.elu();
-            xs = down.step(&xs);
+            xs = profile::time(Stage::EncDown, || down.step(&xs));
         }
         xs.elu();
-        self.final_conv.step(&xs)
+        profile::time(Stage::EncInitFinal, || self.final_conv.step(&xs))
     }
 
     pub fn reset(&mut self) {
@@ -124,14 +131,14 @@ impl Decoder {
     }
 
     pub fn step(&mut self, input: &Seq) -> Seq {
-        let mut xs = self.init.step(input);
+        let mut xs = profile::time(Stage::DecInitFinal, || self.init.step(input));
         for (up, residual) in &mut self.layers {
             xs.elu();
-            xs = up.step(&xs);
-            xs = residual.step(&xs);
+            xs = profile::time(Stage::DecUp, || up.step(&xs));
+            xs = profile::time(Stage::DecRes, || residual.step(&xs));
         }
         xs.elu();
-        self.final_conv.step(&xs)
+        profile::time(Stage::DecInitFinal, || self.final_conv.step(&xs))
     }
 
     pub fn reset(&mut self) {

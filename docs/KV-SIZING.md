@@ -122,6 +122,15 @@ planning. The rounding does not shrink this struct's CPU
 allocation (`allocated_bytes()` is f32-sized) — realising the
 saving requires the packed buffer in the backend that consumes it.
 
+The CUDA backend now has that packed buffer
+(`CudaForwardConfig::kv_storage`, server `MOSHI_KV_STORAGE`,
+`cuda_forward --kv`): F16 matches this oracle bit-for-bit; Q8
+uses per-(slot, head) f32 scales instead of per-vector (stock
+temporal scales 24,584,192 B vs 768,256 B, total Q8 KV
+811,382,784 B including depth vs the 787,462,400 B temporal-only
+per-vector row above), with a tighter per-head error bound
+(head absmax/254). See docs/CUDA-FORWARD.md.
+
 ## Window option
 
 ```rust

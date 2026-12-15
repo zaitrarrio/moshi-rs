@@ -14,7 +14,8 @@
 //! in the checkpoint as EMA state: `embedding = embedding_sum /
 //! max(cluster_usage, 1e-5)` per row.
 
-use crate::seq::{dot, matvec};
+use crate::parallel::{parallel_for, SyncMutPtr};
+use crate::seq::{dot, matvec, PAR_MIN_WORK};
 
 #[derive(Debug, Clone)]
 pub struct Rvq {
@@ -66,18 +67,36 @@ impl Rvq {
 
     fn nearest(&self, layer: usize, x: &[f32]) -> u32 {
         let cb = &self.codebooks[layer];
-        let mut best = 0usize;
-        let mut best_dist = f32::INFINITY;
-        for (i, row) in cb.chunks_exact(self.quant_dim).enumerate() {
-            // ||x-e||^2 = ||x||^2 + ||e||^2 - 2 x.e ; ||x||^2 is
-            // constant across entries.
-            let dist = self.norms[layer][i] - 2.0 * dot(x, row);
-            if dist < best_dist {
-                best_dist = dist;
-                best = i;
+        let norms = &self.norms[layer];
+        let qd = self.quant_dim;
+        // Parallel over codebook entries; each chunk reports its
+        // (dist, index) minimum and the merge is lexicographic, so
+        // ties resolve to the lowest index exactly as serially.
+        // One partial slot per chunk; unused slots keep +inf.
+        let slots = crate::parallel::threads().min(self.bins.max(1));
+        let mut partials = vec![(f32::INFINITY, usize::MAX); slots];
+        let ptr = SyncMutPtr::new(&mut partials);
+        parallel_for(self.bins, self.bins * qd, PAR_MIN_WORK, &|chunk, lo, hi| {
+            let mut best = usize::MAX;
+            let mut best_dist = f32::INFINITY;
+            for i in lo..hi {
+                // ||x-e||^2 = ||x||^2 + ||e||^2 - 2 x.e ; ||x||^2
+                // is constant across entries.
+                let dist = norms[i] - 2.0 * dot(x, &cb[i * qd..(i + 1) * qd]);
+                if dist < best_dist {
+                    best_dist = dist;
+                    best = i;
+                }
             }
-        }
-        best as u32
+            // SAFETY: distinct chunks map to distinct slots.
+            unsafe { ptr.write(chunk, (best_dist, best)) };
+        });
+        partials
+            .into_iter()
+            .filter(|&(_, i)| i != usize::MAX)
+            .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)))
+            .map(|(_, i)| i as u32)
+            .unwrap_or(0)
     }
 
     fn embedding(&self, layer: usize, token: u32) -> &[f32] {

@@ -31,8 +31,12 @@ Results, stock Q8, pad user codes:
   `LaunchPlan::validate` bounds-checks every buffer reference.
 - **`CudaForward`** (`cuda` feature): allocates the plan's buffers
   via cudarc, uploads weights from a `WeightByteSource`
-  (`GgufByteSource` over a mmap GGUF, a tensor map, or
-  `ZeroWeights` for smoke), and launches the plan on one stream.
+  (`GgufByteSource` over a mmap GGUF for Q8,
+  `ShardByteSource` over a Q4_K shard directory
+  (`manifest.json` + `moshi-q4k-*.bin`, per-shard SHA-256 verified
+  by default) for Q4_K, a tensor map, or `ZeroWeights` for smoke),
+  and launches the plan on one stream. `moshi-server` selects via
+  `MOSHI_WEIGHTS=q8|q4k` (default q8; q4k is CUDA-only).
   One token readback per frame (plus optional logits); the depth
   chain never syncs to host between slices. Launch lists are
   rebuilt per frame for the dynamic scalars (RoPE position, KV
@@ -44,7 +48,9 @@ Results, stock Q8, pad user codes:
   `full_step`. Depformer input is the **out-normed** hidden state.
 
 New kernels in `kernels.rs` (same style as the existing set):
-`kv_write` (KV ring push), `embed_gather_q8` (Q8_0 embed-sum /
+`kv_write` (KV ring push; packed variants `kv_write_f16` /
+`kv_write_q8` + `decode_attention_f16` / `decode_attention_q8`,
+see Memory), `embed_gather_q8` (Q8_0 embed-sum /
 depth embed-add with forced-token override), `sample_topk`
 (temperature/top-k/top-p, splitmix32 state on-GPU, WGSL `sample`
 semantics). `argmax` tie-breaking was fixed to lowest-index (the
@@ -81,8 +87,10 @@ launches (no RoPE), output_head, depth_sample.
 | | Q8_0 | Q4_K matrices |
 |---|---|---|
 | weights (matrices + Q8 embeddings/heads + f32 norms) | 8.169 GB | 4.556 GB |
-| KV (f32, temporal ring 3001) | 3.147 GB | 3.147 GB |
-| total resident (plan) | 11.317 GB | ~7.70 GB |
+| KV f32 (temporal ring 3001 + depth) | 3.147 GB | 3.147 GB |
+| KV f16 | 1.574 GB | 1.574 GB |
+| KV Q8 (payload + per-head scales) | 0.811 GB | 0.811 GB |
+| total resident (plan, f32 KV) | 11.317 GB | ~7.70 GB |
 
 Weight bytes equal the GGUF tensor-data size exactly at Q8 (same
 invariant as the wgpu plan) and the wgpu mixed-quant shard total
@@ -90,13 +98,25 @@ at Q4_K. An L4 (24 GB) holds either with room to spare.
 
 Deliberate differences from wgpu, following `moshi-core::model`
 where they disagree: temporal KV ring capacity is **3001**
-(context+1 attention window; wgpu uses 3000), and KV storage is
-**f32** (existing CUDA attention kernel) vs wgpu f16 — 3.15 GB vs
-1.57 GB. An f16-KV kernel pair is future work. Weight upload is
+(context+1 attention window; wgpu uses 3000). KV storage follows
+`CudaForwardConfig::kv_storage` (`KvStorage::{F32,F16,Q8}`,
+default F32; server `MOSHI_KV_STORAGE`, example `--kv`), applied
+to temporal + depth with identical launch counts (80 kv_write +
+80 attention under storage-specific kernels). Packed modes
+quantize on write and dequantize in-kernel; at a full ring the
+KV bytes above are also the bytes attention reads per frame
+(temporal: f32 3,146,776,576 / f16 1,573,388,288 / Q8
+811,278,336). Q8 scales are per-(slot, head) f32, separate for K
+and V (24,584,192 B temporal) — finer than the moshi-core CPU
+oracle's per-vector grouping, error <= head absmax/254 per
+element; see `kernels::KV_WRITE_Q8_CU`. Weight upload is
 raw-blocks only: a Q4_K config needs Q4_K matrix tensors from the
 byte source; unlike wgpu's `GgufProvider` there is no
 dequantize/requantize conversion, and `GgufByteSource` errors on a
-type mismatch instead of converting.
+type mismatch instead of converting. `ShardByteSource` is that
+source: the shard precision policy (Q4_K matrices, Q8_0
+embeddings/heads, F32 norms) matches the stock Q4_K plan's 523
+uploads exactly (plan-vs-manifest test, no GPU).
 
 ## Verified in this VM (no GPU)
 
@@ -160,7 +180,35 @@ cargo run --release -p moshi-cli -- step \
 cargo run --release -p moshi-backend-cuda --features cuda \
   --example cuda_forward -- --weights model.q8.gguf --frames 25 \
   --user 12,345,678,901,234,567,890,123
+
+# 7. Q4_K shards: convert from the SHA-verified Q8 GGUF (existing
+#    moshi-cli converter; ~4.556 GB, 9 shards + manifest.json),
+#    then greedy parity dump + bench. Shard SHA-256 verification is
+#    on by default (--no-verify-shards skips the extra read pass).
+cargo run --release -p moshi-cli -- convert-q4k \
+  --in model.q8.gguf --out-dir shards/
+cargo run --release -p moshi-backend-cuda --features cuda \
+  --example cuda_forward -- --weights model.q8.gguf --frames 100 \
+  --greedy --dump-tokens q8-tokens.tsv
+cargo run --release -p moshi-backend-cuda --features cuda \
+  --example cuda_forward -- --shards shards/ --frames 100 \
+  --greedy --dump-tokens q4k-tokens.tsv
+diff q8-tokens.tsv q4k-tokens.tsv   # header lines differ; tokens are the signal
+cargo run --release -p moshi-backend-cuda --features cuda \
+  --example cuda_forward -- --shards shards/ --greedy \
+  --warmup 10 --bench-frames 100
+# Full-ring KV timing: prefill (untimed) to position 3000, then
+# bench 100 frames against the full 3001-position ring.
+cargo run --release -p moshi-backend-cuda --features cuda \
+  --example cuda_forward -- --shards shards/ --greedy \
+  --bench-at-position 3000 --warmup 0 --bench-frames 100
 ```
+
+Bench output is one line: `bench: start_position=P warmup=M
+frames=N mean_ms=.. p50_ms=.. p95_ms=.. max_ms=.. min_ms=..`
+(nearest-rank percentiles). `--dump-tokens` writes TSV
+`position<TAB>text<TAB>audio0,...,audio7<TAB>aligned...|-` for
+every frame run, prefill/warmup included.
 
 Report back: driver/GPU, each command's outcome, frame-0 logits
 norm, first 25 greedy tokens vs the CPU run, steady-state ms/frame
@@ -169,14 +217,15 @@ norm, first 25 greedy tokens vs the CPU run, steady-state ms/frame
 ## Known gaps / not yet done
 
 - Frame time above budget at Q8 (see status). Next levers: Q4_K
-  tensor source (halves streamed bytes), f16 KV, CUDA graphs,
-  matvec occupancy tuning.
+  (shard source + server/example wiring now exist; L4 frame time
+  unmeasured), f16 KV, CUDA graphs, matvec occupancy tuning.
 - No f16 KV, no CUDA graphs, no pinned-memory staging; uploads use
   `alloc_zeros` (one-time memset of ~11 GB at stock shape) and
   pageable host copies. Frame rebuild of the launch list is
   host-side per frame.
-- Q4_K needs a Q4_K tensor source (shard files); no conversion
-  from the Q8 checkpoint.
+- Q4_K shard source exists (`ShardByteSource`, step 7 above) but
+  has not run on hardware in this track; conversion from the Q8
+  checkpoint is `moshi-cli convert-q4k` (already existed).
 - No CLI wiring (`moshi-cli` still reports CUDA as compile-checked
   only) and no Mimi/tokenizer integration — user codes in, token
   ids out, same as the CPU `step`.

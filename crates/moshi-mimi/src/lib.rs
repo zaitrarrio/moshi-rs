@@ -22,12 +22,20 @@
 //! `encode_oneshot`/`decode_oneshot` run the same modules with fresh
 //! state and must agree with frame-by-frame streaming.
 //!
+//! CPU parallelism: kernels split over output channels/rows/heads
+//! on a persistent pool (see `parallel` module); thread count from
+//! `MOSHI_MIMI_THREADS` or [`set_threads`], default
+//! `available_parallelism` capped at 8. Results are bitwise
+//! identical for any thread count.
+//!
 //! Weights: [`Mimi::load_safetensors`] /
 //! [`Mimi::from_safetensors_bytes`] for the released checkpoint
 //! (never bundled), [`Mimi::synthetic`] for seeded-noise tests.
 
 mod config;
 mod conv;
+mod parallel;
+mod profile;
 mod quantizer;
 mod seanet;
 mod seq;
@@ -35,6 +43,9 @@ mod transformer;
 mod weights;
 
 pub use config::MimiConfig;
+pub use parallel::{set_threads, threads};
+use profile::Stage;
+pub use profile::{report as profile_report, reset as profile_reset};
 pub use weights::{expected_tensors, parse_safetensors, synthetic_tensors, LoadError, TensorMap};
 
 use conv::{Conv1d, ConvTranspose1d};
@@ -155,11 +166,11 @@ impl Mimi {
             "encode_frame expects {FRAME_SAMPLES} samples"
         );
         let xs = Seq::from_data(1, FRAME_SAMPLES, pcm.to_vec());
-        let xs = self.encoder.step(&xs);
-        let xs = self.encoder_transformer.step(&xs);
-        let xs = self.downsample.step(&xs);
+        let xs = profile::time(Stage::EncSeanet, || self.encoder.step(&xs));
+        let xs = profile::time(Stage::EncTransformer, || self.encoder_transformer.step(&xs));
+        let xs = profile::time(Stage::EncDownsample, || self.downsample.step(&xs));
         debug_assert_eq!(xs.t, 1, "one latent step per frame");
-        self.quantizer.encode(&xs.column(0))
+        profile::time(Stage::EncRvq, || self.quantizer.encode(&xs.column(0)))
     }
 
     /// Decode `num_codebooks` tokens to one 80 ms frame, advancing
@@ -171,11 +182,13 @@ impl Mimi {
             "decode_frame expects {} tokens",
             self.num_codebooks()
         );
-        let latent = self.quantizer.decode(tokens, self.cfg.dimension);
+        let latent = profile::time(Stage::DecRvq, || {
+            self.quantizer.decode(tokens, self.cfg.dimension)
+        });
         let xs = Seq::from_data(self.cfg.dimension, 1, latent);
-        let xs = self.upsample.step(&xs);
-        let xs = self.decoder_transformer.step(&xs);
-        let xs = self.decoder.step(&xs);
+        let xs = profile::time(Stage::DecUpsample, || self.upsample.step(&xs));
+        let xs = profile::time(Stage::DecTransformer, || self.decoder_transformer.step(&xs));
+        let xs = profile::time(Stage::DecSeanet, || self.decoder.step(&xs));
         debug_assert_eq!(xs.t, FRAME_SAMPLES);
         xs.data
     }

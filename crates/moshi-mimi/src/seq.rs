@@ -4,6 +4,8 @@
 //! the layout that makes stride-1 convs and per-channel ops vectorize
 //! without transposes. Batch is always 1 (one duplex stream).
 
+use crate::parallel::{parallel_for, SyncMutPtr};
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Seq {
     pub channels: usize,
@@ -69,45 +71,103 @@ impl Seq {
     }
 
     pub fn elu(&mut self) {
-        for x in &mut self.data {
-            if *x < 0.0 {
-                *x = x.exp() - 1.0;
+        // Per-element map: chunking cannot change results.
+        let ptr = SyncMutPtr::new(&mut self.data);
+        parallel_for(self.data.len(), self.data.len(), 16_384, &|_, lo, hi| {
+            // SAFETY: chunks are disjoint.
+            for x in unsafe { ptr.slice_mut(lo..hi) } {
+                if *x < 0.0 {
+                    *x = x.exp() - 1.0;
+                }
             }
-        }
+        });
     }
 }
+
+/// Minimum MACs before a matvec/conv kernel goes parallel; below
+/// this the dispatch costs more than the split saves.
+pub const PAR_MIN_WORK: usize = 1 << 16;
 
 /// Dense matvec: `out[o] = sum_i weight[o * in_dim + i] * x[i]`
 /// (weight row-major `[out, in]`, the PyTorch Linear layout).
+/// Parallel over output rows; each row's dot keeps the serial
+/// accumulation order, so any thread count is bitwise identical.
 pub fn matvec(weight: &[f32], out_dim: usize, in_dim: usize, x: &[f32], out: &mut [f32]) {
+    matvec_impl(weight, out_dim, in_dim, x, out, |v| v);
+}
+
+/// Matvec with a per-element activation fused into the row loop
+/// (saves a dispatch + a pass over the output).
+pub fn matvec_act(
+    weight: &[f32],
+    out_dim: usize,
+    in_dim: usize,
+    x: &[f32],
+    out: &mut [f32],
+    act: fn(f32) -> f32,
+) {
+    matvec_impl(weight, out_dim, in_dim, x, out, act);
+}
+
+fn matvec_impl<F: Fn(f32) -> f32 + Sync>(
+    weight: &[f32],
+    out_dim: usize,
+    in_dim: usize,
+    x: &[f32],
+    out: &mut [f32],
+    act: F,
+) {
     debug_assert_eq!(weight.len(), out_dim * in_dim);
     debug_assert_eq!(x.len(), in_dim);
     debug_assert_eq!(out.len(), out_dim);
-    for o in 0..out_dim {
-        let row = &weight[o * in_dim..(o + 1) * in_dim];
-        out[o] = dot(row, x);
+    let ptr = SyncMutPtr::new(out);
+    parallel_for(out_dim, out_dim * in_dim, PAR_MIN_WORK, &|_, lo, hi| {
+        for o in lo..hi {
+            let row = &weight[o * in_dim..(o + 1) * in_dim];
+            // SAFETY: chunks are disjoint rows.
+            unsafe { ptr.write(o, act(dot(row, x))) };
+        }
+    });
+}
+
+#[inline(always)]
+pub(crate) fn fma(a: f32, b: f32, c: f32) -> f32 {
+    // mul_add without a hardware FMA is a libm call; only use it
+    // when the target has FMA (x86-64-v3+ / aarch64 always).
+    #[cfg(any(target_feature = "fma", target_arch = "aarch64"))]
+    {
+        a.mul_add(b, c)
+    }
+    #[cfg(not(any(target_feature = "fma", target_arch = "aarch64")))]
+    {
+        a * b + c
     }
 }
 
-/// Dot product with 4 partial sums so the compiler can vectorize
-/// without reassociating a single accumulator chain.
+/// Dot product with 8 partial sums: one AVX2 register of
+/// accumulators, no reassociation of a single chain. The partial
+/// order is fixed, so results do not depend on thread count.
 #[allow(clippy::chunks_exact_to_as_chunks)]
 pub fn dot(a: &[f32], b: &[f32]) -> f32 {
     debug_assert_eq!(a.len(), b.len());
-    let mut acc = [0.0f32; 4];
-    let chunks_a = a.chunks_exact(4);
+    let mut acc = [0.0f32; 8];
+    let chunks_a = a.chunks_exact(8);
     let rem_a = chunks_a.remainder();
-    let chunks_b = b.chunks_exact(4);
+    let chunks_b = b.chunks_exact(8);
     let rem_b = chunks_b.remainder();
     for (ca, cb) in chunks_a.zip(chunks_b) {
-        acc[0] += ca[0] * cb[0];
-        acc[1] += ca[1] * cb[1];
-        acc[2] += ca[2] * cb[2];
-        acc[3] += ca[3] * cb[3];
+        acc[0] = fma(ca[0], cb[0], acc[0]);
+        acc[1] = fma(ca[1], cb[1], acc[1]);
+        acc[2] = fma(ca[2], cb[2], acc[2]);
+        acc[3] = fma(ca[3], cb[3], acc[3]);
+        acc[4] = fma(ca[4], cb[4], acc[4]);
+        acc[5] = fma(ca[5], cb[5], acc[5]);
+        acc[6] = fma(ca[6], cb[6], acc[6]);
+        acc[7] = fma(ca[7], cb[7], acc[7]);
     }
-    let mut sum = (acc[0] + acc[1]) + (acc[2] + acc[3]);
+    let mut sum = ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]));
     for (x, y) in rem_a.iter().zip(rem_b) {
-        sum += x * y;
+        sum = fma(*x, *y, sum);
     }
     sum
 }

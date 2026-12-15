@@ -19,11 +19,15 @@
 
 pub mod forward;
 pub mod kernels;
+pub mod shard_source;
+pub mod stats;
 
 #[cfg(feature = "cuda")]
 pub mod device;
 
 pub use kernels::{KernelSource, LaunchGeometry};
+pub use shard_source::{ShardByteSource, ShardSourceOptions};
+pub use stats::{summarize_ms, FrameTimeStats};
 
 /// Errors from the CUDA backend (device path only).
 #[derive(Debug, thiserror::Error)]

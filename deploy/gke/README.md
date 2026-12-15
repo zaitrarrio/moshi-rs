@@ -106,6 +106,25 @@ Ready, then scale. Scale to 0 when idle. A KEDA ScaledObject
 (min 0) on a session-broker queue is the planned autoscaler once
 there is a broker metric; until then, manual `kubectl scale`.
 
+## Weights: Q8 GGUF (default) or Q4_K shards
+
+`MOSHI_WEIGHTS=q8` (default, unchanged) loads `model.q8.gguf` from
+`/models` (`MODEL_URL` download-on-start, pinned SHA-256).
+`MOSHI_WEIGHTS=q4k` loads the 4.556 GB Q4_K shard set instead —
+CUDA backend only (`MOSHI_BACKEND=cuda`, `--features cuda` image);
+the CPU model has no shard path and the server refuses the
+combination. Shards live in `MOSHI_SHARD_DIR` (default
+`/models/shards`): pre-mount/convert them there, or set
+`MOSHI_SHARD_BASE_URL` to a directory/`manifest.json` URL
+(`MODEL_URL` is read as the shard base in q4k mode when unset) and
+the server downloads `manifest.json` + `moshi-q4k-*.bin` on start,
+verifying each shard against the manifest SHA-256 (re-verified at
+load unless `MOSHI_SHARD_VERIFY_SHA256=0`). Mimi/tokenizer fetch is
+unchanged. Convert a shard set from the SHA-verified Q8 GGUF with
+`cargo run --release -p moshi-cli -- convert-q4k --in model.q8.gguf
+--out-dir shards/` (docs/Q4K-SHARDS.md). Q4_K frame time on L4 is
+not yet measured — Q8 measured ~87–93 ms/frame vs the 80 ms budget.
+
 ## Security note
 
 A whole-pod snapshot contains process memory — including

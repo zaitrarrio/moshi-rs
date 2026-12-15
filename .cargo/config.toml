@@ -1,0 +1,6 @@
+# Mimi (and the CPU LM path) are FMA/AVX2-bound f32 kernels; the
+# generic x86-64 baseline has neither. x86-64-v3 (Haswell+, 2013)
+# is safe on Cloud Run / GKE x86 hosts. Scoped to the Linux GNU
+# target so wasm and macOS builds are unaffected.
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "target-cpu=x86-64-v3"]

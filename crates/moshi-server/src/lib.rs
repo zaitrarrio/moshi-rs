@@ -18,6 +18,16 @@
 //! L4, docs/CUDA-FORWARD.md): greedy parity vs CPU, but Q8 frame time
 //! ~87-93 ms > 80 ms budget — near-realtime, not realtime, until
 //! Q4_K / kernel tuning lands. Mimi encode/decode still CPU.
+//!
+//! Weights selection: `MOSHI_WEIGHTS=q8` (default, unchanged: the
+//! Q8 GGUF at `<MOSHI_MODEL_DIR>/model.q8.gguf`, CPU or CUDA) or
+//! `MOSHI_WEIGHTS=q4k` (CUDA backend only: Q4_K shard directory at
+//! `MOSHI_SHARD_DIR`, default `<MOSHI_MODEL_DIR>/shards`, fed to the
+//! forward through `ShardByteSource`; shards are fetched from
+//! `MOSHI_SHARD_BASE_URL` — or `MODEL_URL` treated as a shard base —
+//! when set and not already present, each verified against the
+//! shard manifest's per-shard SHA-256). Produce a shard directory
+//! from the Q8 GGUF with `moshi-cli convert-q4k`.
 
 pub mod ws;
 
@@ -47,6 +57,34 @@ pub enum Backend {
     Wgpu,
 }
 
+/// Which LM weight format to load (`MOSHI_WEIGHTS`). Default `Q8`
+/// is the historical behavior; `Q4k` is CUDA-only (the CPU model
+/// reads the GGUF directly and has no shard path).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WeightsKind {
+    /// `model.q8.gguf` in the model dir (CPU or CUDA forward).
+    Q8,
+    /// Q4_K shard directory (`MOSHI_SHARD_DIR`), CUDA forward only.
+    Q4k,
+}
+
+impl WeightsKind {
+    pub fn parse(v: &str) -> Result<Self, String> {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "q8" | "q8_0" => Ok(Self::Q8),
+            "q4k" | "q4_k" => Ok(Self::Q4k),
+            other => Err(format!("MOSHI_WEIGHTS={other}: want q8|q4k")),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Q8 => "q8",
+            Self::Q4k => "q4k",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub port: u16,
@@ -57,6 +95,14 @@ pub struct Config {
     pub kv_window: Option<usize>,
     pub kv_storage: String, // f32|f16|q8 (parsed by core integration)
     pub seed: u64,
+    pub weights: WeightsKind,
+    /// Q4_K shard directory (only used when `weights == Q4k`).
+    pub shard_dir: PathBuf,
+    /// Verify each shard's SHA-256 against the shard manifest at
+    /// load (`MOSHI_SHARD_VERIFY_SHA256`, default on). Downloads are
+    /// always verified as they land; this covers pre-mounted shards
+    /// and re-checks downloaded ones.
+    pub shard_verify_sha256: bool,
 }
 
 impl Config {
@@ -67,11 +113,17 @@ impl Config {
             "wgpu" => Backend::Wgpu,
             other => return Err(format!("MOSHI_BACKEND={other}: want cpu|cuda|wgpu")),
         };
+        let model_dir = PathBuf::from(env_or("MOSHI_MODEL_DIR", "/models"));
+        let shard_dir = std::env::var("MOSHI_SHARD_DIR")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| model_dir.join("shards"));
         Ok(Self {
             port: env_or("MOSHI_PORT", "8998")
                 .parse()
                 .map_err(|_| "MOSHI_PORT not a number")?,
-            model_dir: PathBuf::from(env_or("MOSHI_MODEL_DIR", "/models")),
+            model_dir,
             max_session_secs: env_or("MOSHI_MAX_SESSION_SECS", "1800")
                 .parse()
                 .map_err(|_| "MOSHI_MAX_SESSION_SECS not a number")?,
@@ -82,6 +134,15 @@ impl Config {
                 .and_then(|v| v.parse().ok()),
             kv_storage: env_or("MOSHI_KV_STORAGE", "f16"),
             seed: env_or("MOSHI_SEED", "42").parse().unwrap_or(42),
+            weights: WeightsKind::parse(&env_or("MOSHI_WEIGHTS", "q8"))?,
+            shard_dir,
+            shard_verify_sha256: !matches!(
+                env_or("MOSHI_SHARD_VERIFY_SHA256", "1")
+                    .trim()
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "0" | "false" | "no"
+            ),
         })
     }
 }
@@ -179,13 +240,58 @@ pub fn sha256_file(path: &Path) -> std::io::Result<String> {
     Ok(h.finalize_hex())
 }
 
+/// Fetch `url` to `tmp` via curl (https/file) or
+/// `gcloud storage cp` (gs://). Caller verifies + renames.
+fn download_to(url: &str, tmp: &Path, label: &str) -> Result<(), String> {
+    let status = if url.starts_with("gs://") {
+        std::process::Command::new("gcloud")
+            .args(["storage", "cp", url, &tmp.to_string_lossy()])
+            .status()
+    } else {
+        std::process::Command::new("curl")
+            .args(["-fSL", "--retry", "3", "-o", &tmp.to_string_lossy(), url])
+            .status()
+    }
+    .map_err(|e| format!("download {label} spawn: {e}"))?;
+    if !status.success() {
+        let _ = std::fs::remove_file(tmp);
+        return Err(format!("download {label} failed ({status}) from {url}"));
+    }
+    Ok(())
+}
+
 /// Ensure weights present: cache hit (hash match) skips download;
-/// otherwise fetch via curl (https) or `gcloud storage cp` (gs://)
-/// to a temp file, verify SHA-256, atomic rename. Returns present files.
+/// otherwise fetch to a temp file, verify SHA-256, atomic rename.
+/// Returns present files. This is the Q8 set (GGUF + Mimi +
+/// tokenizer); [`ensure_weights_for`] is the config-aware entry.
 pub fn ensure_weights(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    ensure_weight_files(dir, true)
+}
+
+/// Config-aware weight fetch: Q8 mode is exactly
+/// [`ensure_weights`]; Q4_K mode skips the GGUF (Mimi + tokenizer
+/// still fetched) and ensures the shard directory instead
+/// ([`ensure_shards`]).
+pub fn ensure_weights_for(cfg: &Config) -> Result<Vec<PathBuf>, String> {
+    match cfg.weights {
+        WeightsKind::Q8 => ensure_weights(&cfg.model_dir),
+        WeightsKind::Q4k => {
+            let mut present = ensure_weight_files(&cfg.model_dir, false)?;
+            if ensure_shards(cfg)? {
+                present.push(cfg.shard_dir.join(moshi_core::shard::MANIFEST_FILE));
+            }
+            Ok(present)
+        }
+    }
+}
+
+fn ensure_weight_files(dir: &Path, include_model: bool) -> Result<Vec<PathBuf>, String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("model dir: {e}"))?;
     let mut present = Vec::new();
     for spec in WEIGHTS {
+        if !include_model && spec.env_prefix == "MODEL" {
+            continue;
+        }
         let dest = dir.join(spec.file);
         let want = std::env::var(format!("{}_SHA256", spec.env_prefix))
             .ok()
@@ -217,21 +323,7 @@ pub fn ensure_weights(dir: &Path) -> Result<Vec<PathBuf>, String> {
             continue;
         }
         let tmp = dir.join(format!(".{}.part", spec.file));
-        let status = if let Some(gs) = url.strip_prefix("gs://") {
-            let _ = gs;
-            std::process::Command::new("gcloud")
-                .args(["storage", "cp", &url, &tmp.to_string_lossy()])
-                .status()
-        } else {
-            std::process::Command::new("curl")
-                .args(["-fSL", "--retry", "3", "-o", &tmp.to_string_lossy(), &url])
-                .status()
-        }
-        .map_err(|e| format!("download {} spawn: {e}", spec.file))?;
-        if !status.success() {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(format!("download {} failed ({status})", spec.file));
-        }
+        download_to(&url, &tmp, spec.file)?;
         if let Some(w) = &want {
             let got = sha256_file(&tmp).map_err(|e| e.to_string())?;
             if &got != w {
@@ -246,6 +338,161 @@ pub fn ensure_weights(dir: &Path) -> Result<Vec<PathBuf>, String> {
         present.push(dest);
     }
     Ok(present)
+}
+
+/// Normalize a shard base URL: a directory base
+/// (`https://host/moshi/moshika-q4k/`) or the manifest URL itself
+/// (`.../manifest.json`) both become the directory base with no
+/// trailing slash, so `format!("{base}/{file}")` joins cleanly.
+pub fn normalize_shard_base(url: &str) -> String {
+    let url = url.trim().trim_end_matches('/');
+    url.strip_suffix("/manifest.json")
+        .unwrap_or(url)
+        .trim_end_matches('/')
+        .to_string()
+}
+
+/// Where Q4_K shards are fetched from when not already in
+/// `MOSHI_SHARD_DIR`: `MOSHI_SHARD_BASE_URL`, falling back to
+/// `MODEL_URL` reinterpreted as a shard base (directory or
+/// `.../manifest.json` URL) in Q4_K mode. `None` = shards must be
+/// pre-mounted / converted in place.
+fn shard_base_url() -> Option<String> {
+    for key in ["MOSHI_SHARD_BASE_URL", "MODEL_URL"] {
+        if let Ok(v) = std::env::var(key) {
+            if !v.trim().is_empty() {
+                return Some(normalize_shard_base(&v));
+            }
+        }
+    }
+    None
+}
+
+/// Ensure the Q4_K shard directory is complete: `manifest.json`
+/// parses and every shard it names is present at the manifest size.
+/// Missing/bad shards are downloaded from [`shard_base_url`] when
+/// set (each verified against the manifest's per-shard SHA-256
+/// before the atomic rename; the manifest itself is downloaded
+/// first when absent). Returns whether a complete set is present;
+/// `false` with no base URL is not an error here — `Engine::load`
+/// decides between tiny-synthetic and `MOSHI_REQUIRE_REAL` failure.
+/// Full SHA-256 verification of pre-existing shards happens at load
+/// (`MOSHI_SHARD_VERIFY_SHA256`, default on), not here, so the set
+/// is hashed once per start.
+pub fn ensure_shards(cfg: &Config) -> Result<bool, String> {
+    use moshi_core::shard::{ShardManifest, MANIFEST_FILE};
+    let dir = &cfg.shard_dir;
+    std::fs::create_dir_all(dir).map_err(|e| format!("shard dir {}: {e}", dir.display()))?;
+    let manifest_path = dir.join(MANIFEST_FILE);
+    let base = shard_base_url();
+
+    let read_manifest = |path: &Path| -> Result<Option<ShardManifest>, String> {
+        if !path.exists() {
+            return Ok(None);
+        }
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| format!("shard manifest {}: {e}", path.display()))?;
+        serde_json::from_str(&text)
+            .map(Some)
+            .map_err(|e| format!("shard manifest {}: invalid JSON: {e}", path.display()))
+    };
+
+    let mut manifest = read_manifest(&manifest_path)?;
+    if manifest.is_none() {
+        let Some(base) = &base else {
+            log(
+                "shards_absent_no_url",
+                &[("dir", &dir.display().to_string())],
+            );
+            return Ok(false);
+        };
+        let tmp = dir.join(format!(".{MANIFEST_FILE}.part"));
+        download_to(&format!("{base}/{MANIFEST_FILE}"), &tmp, MANIFEST_FILE)?;
+        // Parse before renaming: never install a manifest we cannot
+        // read (an HTML error page from a wrong base URL, say).
+        let parsed = read_manifest(&tmp)?;
+        std::fs::rename(&tmp, &manifest_path).map_err(|e| e.to_string())?;
+        log("shard_manifest_downloaded", &[("base", base)]);
+        manifest = parsed;
+    }
+    let manifest = manifest.expect("manifest present or downloaded");
+
+    // A manifest must not point outside the shard directory.
+    for shard in &manifest.plan.shards {
+        if Path::new(&shard.file)
+            .file_name()
+            .map(|n| n != shard.file.as_str())
+            .unwrap_or(true)
+        {
+            return Err(format!(
+                "shard manifest {}: file {:?} is not a plain basename",
+                manifest_path.display(),
+                shard.file
+            ));
+        }
+    }
+    let bad: Vec<usize> = manifest
+        .plan
+        .shards
+        .iter()
+        .enumerate()
+        .filter(|(_, shard)| {
+            std::fs::metadata(dir.join(&shard.file))
+                .map(|m| m.len() != shard.bytes)
+                .unwrap_or(true)
+        })
+        .map(|(i, _)| i)
+        .collect();
+    if bad.is_empty() {
+        log(
+            "shards_cache_hit",
+            &[
+                ("dir", &dir.display().to_string()),
+                ("shards", &manifest.plan.shards.len().to_string()),
+                ("bytes", &manifest.plan.total_bytes.to_string()),
+            ],
+        );
+        return Ok(true);
+    }
+    let Some(base) = &base else {
+        log(
+            "shards_incomplete_no_url",
+            &[
+                ("dir", &dir.display().to_string()),
+                ("missing_or_bad", &bad.len().to_string()),
+            ],
+        );
+        return Ok(false);
+    };
+    for i in bad {
+        let shard = &manifest.plan.shards[i];
+        let tmp = dir.join(format!(".{}.part", shard.file));
+        download_to(&format!("{base}/{}", shard.file), &tmp, &shard.file)?;
+        let len = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
+        if len != shard.bytes {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!(
+                "shard {}: downloaded {len} bytes, manifest says {}",
+                shard.file, shard.bytes
+            ));
+        }
+        match &shard.sha256 {
+            Some(want) => {
+                let got = sha256_file(&tmp).map_err(|e| e.to_string())?;
+                if !got.eq_ignore_ascii_case(want) {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(format!(
+                        "shard {}: sha256 {got} != manifest {want}",
+                        shard.file
+                    ));
+                }
+            }
+            None => log("shard_downloaded_unverified", &[("file", &shard.file)]),
+        }
+        std::fs::rename(&tmp, dir.join(&shard.file)).map_err(|e| e.to_string())?;
+        log("shard_downloaded", &[("file", &shard.file)]);
+    }
+    Ok(true)
 }
 
 // ---------------------------------------------------------------- engine
@@ -268,6 +515,9 @@ pub enum Engine {
         mimi: Mimi,
         detok: Option<Detokenizer>,
         detok_pending: Vec<u8>,
+        /// `real-weights-cuda` (Q8 GGUF) or `real-weights-cuda-q4k`
+        /// (Q4_K shards), reported in the session hello.
+        kind: &'static str,
     },
 }
 
@@ -284,42 +534,149 @@ impl Engine {
             Engine::Real { .. } => "real-weights-cpu",
             Engine::Tiny { .. } => "tiny-synthetic-not-speech",
             #[cfg(feature = "cuda")]
-            Engine::Cuda { .. } => "real-weights-cuda",
+            Engine::Cuda { kind, .. } => kind,
         }
     }
-    /// Load real weights if GGUF+Mimi present in dir, else tiny.
+    fn load_detok(cfg: &Config) -> Result<Option<Detokenizer>, String> {
+        let tok = cfg.model_dir.join("tokenizer.model");
+        if tok.exists() {
+            let bytes = std::fs::read(&tok).map_err(|e| e.to_string())?;
+            Ok(Some(
+                Detokenizer::from_model_bytes(&bytes).map_err(|e| format!("tokenizer: {e}"))?,
+            ))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Load real weights if present, else tiny. Q8 mode needs
+    /// GGUF+Mimi in the model dir; Q4_K mode needs a shard
+    /// directory (`MOSHI_SHARD_DIR`) + Mimi and the CUDA backend.
     /// `MOSHI_REQUIRE_REAL=1` makes absence a hard error (GKE pods
-    /// must never silently serve synthetic audio).
+    /// must never silently serve synthetic audio). A present but
+    /// incomplete/corrupt shard set is always a hard error, never
+    /// a silent tiny fallback.
     pub fn load(cfg: &Config) -> Result<Self, String> {
-        let gguf = cfg.model_dir.join("model.q8.gguf");
         let mimi_path = cfg.model_dir.join("mimi.safetensors");
+        if cfg.weights == WeightsKind::Q4k {
+            if cfg.backend != Backend::Cuda {
+                return Err(
+                    "MOSHI_WEIGHTS=q4k requires MOSHI_BACKEND=cuda (the CPU                      model reads the Q8 GGUF directly; Q4_K shards feed                      the CUDA forward via ShardByteSource)"
+                        .into(),
+                );
+            }
+            #[cfg(not(feature = "cuda"))]
+            return Err("MOSHI_WEIGHTS=q4k but binary built without --features cuda".into());
+            #[cfg(feature = "cuda")]
+            {
+                use moshi_backend_cuda::forward::{
+                    parse_kv_storage, CudaForward, CudaForwardConfig, FrameSampling, QuantKind,
+                };
+                use moshi_backend_cuda::{ShardByteSource, ShardSourceOptions};
+                let manifest = cfg.shard_dir.join(moshi_core::shard::MANIFEST_FILE);
+                if manifest.exists() && mimi_path.exists() {
+                    let mut source = ShardByteSource::open_with_options(
+                        &cfg.shard_dir,
+                        ShardSourceOptions {
+                            verify_sha256: cfg.shard_verify_sha256,
+                        },
+                    )
+                    .map_err(|e| format!("q4k shards: {e}"))?;
+                    log(
+                        "weights_q4k",
+                        &[
+                            ("dir", &cfg.shard_dir.display().to_string()),
+                            ("tensors", &source.tensor_count().to_string()),
+                            ("bytes", &source.total_bytes().to_string()),
+                            ("sha256_verified", &cfg.shard_verify_sha256.to_string()),
+                        ],
+                    );
+                    let mut sampling = FrameSampling::upstream();
+                    sampling.seed = cfg.seed as u32;
+                    // [kv-storage] MOSHI_KV_STORAGE applies to CUDA too
+                    // (env default f16; f32 = historical). KV_WINDOW is
+                    // CPU-only: CUDA ring fixed at context+1.
+                    let kv_storage = parse_kv_storage(&cfg.kv_storage)
+                        .map_err(|e| format!("MOSHI_KV_STORAGE: {e}"))?;
+                    let fwd = CudaForward::new(
+                        0,
+                        CudaForwardConfig::stock(QuantKind::Q4_K).with_kv_storage(kv_storage),
+                        sampling,
+                        &mut source,
+                    )
+                    .map_err(|e| format!("cuda forward (q4k): {e}"))?;
+                    log(
+                        "kv_config",
+                        &[
+                            ("backend", "cuda-q4k"),
+                            ("storage", &format!("{kv_storage:?}").to_lowercase()),
+                            ("storage_bytes", &fwd.plan().kv_bytes().to_string()),
+                        ],
+                    );
+                    let mimi = Mimi::load_safetensors(MimiConfig::v0_1(8), &mimi_path)
+                        .map_err(|e| format!("mimi: {e}"))?;
+                    return Ok(Engine::Cuda {
+                        fwd,
+                        mimi,
+                        detok: Self::load_detok(cfg)?,
+                        detok_pending: Vec::new(),
+                        kind: "real-weights-cuda-q4k",
+                    });
+                } else if std::env::var("MOSHI_REQUIRE_REAL").as_deref() == Ok("1") {
+                    return Err(format!(
+                        "MOSHI_REQUIRE_REAL=1 but Q4_K weights missing (need {} + {})",
+                        manifest.display(),
+                        mimi_path.display()
+                    ));
+                } else {
+                    log(
+                        "engine_tiny_synthetic",
+                        &[("reason", "q4k shards or mimi absent")],
+                    );
+                    return Ok(Engine::Tiny {
+                        inner: TinyDuplexEngine::tiny(),
+                    });
+                }
+            }
+        }
+        let gguf = cfg.model_dir.join("model.q8.gguf");
         if gguf.exists() && mimi_path.exists() {
             #[cfg(feature = "cuda")]
             if cfg.backend == Backend::Cuda {
                 use moshi_backend_cuda::forward::{
-                    CudaForward, CudaForwardConfig, FrameSampling, GgufByteSource, QuantKind,
+                    parse_kv_storage, CudaForward, CudaForwardConfig, FrameSampling,
+                    GgufByteSource, QuantKind,
                 };
                 let file = MmapGguf::open(&gguf).map_err(|e| format!("gguf: {e}"))?;
                 let mut sampling = FrameSampling::upstream();
                 sampling.seed = cfg.seed as u32;
                 let mut source = GgufByteSource::new(&file);
+                let kv_storage = parse_kv_storage(&cfg.kv_storage)
+                    .map_err(|e| format!("MOSHI_KV_STORAGE: {e}"))?;
                 let fwd = CudaForward::new(
                     0,
-                    CudaForwardConfig::stock(QuantKind::Q8_0),
+                    CudaForwardConfig::stock(QuantKind::Q8_0).with_kv_storage(kv_storage),
                     sampling,
                     &mut source,
                 )
                 .map_err(|e| format!("cuda forward: {e}"))?;
+                log(
+                    "kv_config",
+                    &[
+                        ("backend", "cuda"),
+                        ("storage", &format!("{kv_storage:?}").to_lowercase()),
+                        ("storage_bytes", &fwd.plan().kv_bytes().to_string()),
+                    ],
+                );
                 let mimi = Mimi::load_safetensors(MimiConfig::v0_1(8), &mimi_path)
                     .map_err(|e| format!("mimi: {e}"))?;
-                let tok = cfg.model_dir.join("tokenizer.model");
-                let detok = if tok.exists() {
-                    let bytes = std::fs::read(&tok).map_err(|e| e.to_string())?;
-                    Some(Detokenizer::from_model_bytes(&bytes).map_err(|e| format!("tokenizer: {e}"))?)
-                } else {
-                    None
-                };
-                return Ok(Engine::Cuda { fwd, mimi, detok, detok_pending: Vec::new() });
+                return Ok(Engine::Cuda {
+                    fwd,
+                    mimi,
+                    detok: Self::load_detok(cfg)?,
+                    detok_pending: Vec::new(),
+                    kind: "real-weights-cuda",
+                });
             }
             let file = MmapGguf::open(&gguf).map_err(|e| format!("gguf: {e}"))?;
             let storage = match cfg.kv_storage.to_ascii_lowercase().as_str() {
@@ -344,17 +701,10 @@ impl Engine {
             );
             let mimi = Mimi::load_safetensors(MimiConfig::v0_1(8), &mimi_path)
                 .map_err(|e| format!("mimi: {e}"))?;
-            let tok = cfg.model_dir.join("tokenizer.model");
-            let detok = if tok.exists() {
-                let bytes = std::fs::read(&tok).map_err(|e| e.to_string())?;
-                Some(Detokenizer::from_model_bytes(&bytes).map_err(|e| format!("tokenizer: {e}"))?)
-            } else {
-                None
-            };
             Ok(Engine::Real {
                 model,
                 mimi,
-                detok,
+                detok: Self::load_detok(cfg)?,
                 detok_pending: Vec::new(),
             })
         } else if std::env::var("MOSHI_REQUIRE_REAL").as_deref() == Ok("1") {
@@ -384,7 +734,12 @@ impl Engine {
             }
             Engine::Tiny { inner } => inner.reset(),
             #[cfg(feature = "cuda")]
-            Engine::Cuda { fwd, mimi, detok_pending, .. } => {
+            Engine::Cuda {
+                fwd,
+                mimi,
+                detok_pending,
+                ..
+            } => {
                 if let Err(e) = fwd.reset() {
                     log("cuda_reset_error", &[("error", &e.to_string())]);
                 }
@@ -406,7 +761,13 @@ impl Engine {
                 })
             }
             #[cfg(feature = "cuda")]
-            Engine::Cuda { fwd, mimi, detok, detok_pending } => {
+            Engine::Cuda {
+                fwd,
+                mimi,
+                detok,
+                detok_pending,
+                ..
+            } => {
                 let user_tokens = mimi.encode_frame(pcm);
                 let (out, aligned) = fwd.step(&user_tokens, false).map_err(|e| e.to_string())?;
                 let (pcm_out, audio_tokens) = match &aligned {
@@ -504,10 +865,23 @@ pub fn serve(cfg: Config) -> Result<(), String> {
         }
         Backend::Cpu => {}
     }
+    if cfg.weights == WeightsKind::Q4k && cfg.backend != Backend::Cuda {
+        return Err(
+            "MOSHI_WEIGHTS=q4k requires MOSHI_BACKEND=cuda (Q4_K shards              feed the CUDA forward; the CPU model reads the Q8 GGUF)"
+                .into(),
+        );
+    }
     if cfg.auth_token.is_empty() {
         log("auth_disabled_warning", &[("detail", "AUTH_TOKEN empty")]);
     }
-    ensure_weights(&cfg.model_dir)?;
+    log(
+        "weights_config",
+        &[
+            ("weights", cfg.weights.as_str()),
+            ("shard_dir", &cfg.shard_dir.display().to_string()),
+        ],
+    );
+    ensure_weights_for(&cfg)?;
     let mut engine = Engine::load(&cfg)?;
     // Warmup frame: readiness only after this succeeds.
     let t0 = Instant::now();
@@ -714,6 +1088,7 @@ fn run_session(
     let kind = *shared.engine_kind.lock().unwrap();
     let hello = serde_json::json!({
         "type": "session", "engine": kind, "backend": format!("{:?}", shared.cfg.backend).to_lowercase(),
+        "weights": shared.cfg.weights.as_str(),
         "frame_samples": FRAME_SAMPLES, "sample_rate": 24000, "frame_ms": FRAME_MS,
         "max_session_secs": shared.cfg.max_session_secs,
         "realtime": false,
@@ -853,6 +1228,9 @@ mod tests {
             kv_window: None,
             kv_storage: "f16".into(),
             seed: 1,
+            weights: WeightsKind::Q8,
+            shard_dir: PathBuf::from("/tmp/moshi-test-shards"),
+            shard_verify_sha256: true,
         };
         assert!(authorized(
             &cfg,
@@ -863,6 +1241,146 @@ mod tests {
         assert!(!authorized(&cfg, &[], "token=nope"));
         cfg.auth_token.clear();
         assert!(authorized(&cfg, &[], ""));
+    }
+
+    fn test_cfg(model_dir: PathBuf, shard_dir: PathBuf) -> Config {
+        Config {
+            port: 0,
+            model_dir,
+            max_session_secs: 60,
+            auth_token: String::new(),
+            backend: Backend::Cpu,
+            kv_window: None,
+            kv_storage: "f16".into(),
+            seed: 1,
+            weights: WeightsKind::Q4k,
+            shard_dir,
+            shard_verify_sha256: true,
+        }
+    }
+
+    #[test]
+    fn weights_kind_parse() {
+        assert_eq!(WeightsKind::parse("q8").unwrap(), WeightsKind::Q8);
+        assert_eq!(WeightsKind::parse("Q8_0").unwrap(), WeightsKind::Q8);
+        assert_eq!(WeightsKind::parse("q4k").unwrap(), WeightsKind::Q4k);
+        assert_eq!(WeightsKind::parse(" q4_k ").unwrap(), WeightsKind::Q4k);
+        let e = WeightsKind::parse("q6").unwrap_err();
+        assert!(e.contains("MOSHI_WEIGHTS=q6"), "{e}");
+        assert_eq!(WeightsKind::Q8.as_str(), "q8");
+        assert_eq!(WeightsKind::Q4k.as_str(), "q4k");
+    }
+
+    #[test]
+    fn shard_base_normalization() {
+        assert_eq!(
+            normalize_shard_base("https://host/moshi/moshika-q4k/"),
+            "https://host/moshi/moshika-q4k"
+        );
+        assert_eq!(
+            normalize_shard_base("https://host/moshi/moshika-q4k/manifest.json"),
+            "https://host/moshi/moshika-q4k"
+        );
+        assert_eq!(
+            normalize_shard_base("gs://bucket/shards"),
+            "gs://bucket/shards"
+        );
+    }
+
+    #[test]
+    fn q4k_weights_require_cuda_backend() {
+        let cfg = test_cfg(
+            PathBuf::from("/nonexistent-moshi-test"),
+            PathBuf::from("/nonexistent-moshi-test/shards"),
+        );
+        // Backend::Cpu + Q4k: clear error, never a silent GGUF/tiny path.
+        let e = Engine::load(&cfg).err().expect("q4k+cpu must error");
+        assert!(
+            e.contains("MOSHI_WEIGHTS=q4k requires MOSHI_BACKEND=cuda"),
+            "{e}"
+        );
+    }
+
+    /// ensure_shards against a real converted tiny shard set:
+    /// cache hit, full fetch from a base URL (file://, so no
+    /// network), and re-fetch of a truncated shard. Each downloaded
+    /// shard is verified against the manifest SHA-256 by
+    /// ensure_shards itself.
+    #[test]
+    fn ensure_shards_cache_fetch_and_repair() {
+        use moshi_core::gguf::{write_gguf, GgufFile, GgufType, TensorData};
+        use moshi_core::quant::quantize_q8_0;
+
+        let norm_b: Vec<u8> = (0..256).flat_map(|_| 1.0f32.to_le_bytes()).collect();
+        let mat_b = quantize_q8_0(&vec![0.01f32; 1024 * 256]);
+        let gguf = write_gguf(
+            2,
+            &[],
+            &[
+                TensorData {
+                    name: "transformer.layers.0.norm1.alpha",
+                    dims: &[256, 1, 1],
+                    ty: GgufType::F32,
+                    bytes: &norm_b,
+                },
+                TensorData {
+                    name: "transformer.layers.0.gating.linear_in.weight",
+                    dims: &[256, 1024],
+                    ty: GgufType::Q8_0,
+                    bytes: &mat_b,
+                },
+            ],
+        )
+        .unwrap();
+        let src = GgufFile::parse(&gguf).unwrap();
+        let root =
+            std::env::temp_dir().join(format!("moshi-server-shard-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let src_dir = root.join("src-shards");
+        let manifest = moshi_core::shard::convert_to_shards(
+            &src,
+            Some("synthetic.gguf".into()),
+            &src_dir,
+            200_000,
+            false,
+            &mut |_, _, _| {},
+        )
+        .unwrap();
+        assert!(!manifest.plan.shards.is_empty());
+
+        std::env::remove_var("MOSHI_SHARD_BASE_URL");
+        // Complete local set: cache hit, no base URL needed.
+        let cfg = test_cfg(root.clone(), src_dir.clone());
+        assert!(ensure_shards(&cfg).unwrap());
+        // Absent set, no base URL: not present, not an error.
+        let empty_dir = root.join("empty-shards");
+        let cfg = test_cfg(root.clone(), empty_dir.clone());
+        assert!(!ensure_shards(&cfg).unwrap());
+
+        // Fetch the whole set from a base URL (manifest + shards).
+        std::env::set_var(
+            "MOSHI_SHARD_BASE_URL",
+            format!("file://{}/", src_dir.display()),
+        );
+        let dest_dir = root.join("dest-shards");
+        let cfg = test_cfg(root.clone(), dest_dir.clone());
+        assert!(ensure_shards(&cfg).unwrap());
+        for shard in &manifest.plan.shards {
+            let got = std::fs::read(dest_dir.join(&shard.file)).unwrap();
+            let want = std::fs::read(src_dir.join(&shard.file)).unwrap();
+            assert_eq!(got, want, "{}", shard.file);
+        }
+        assert!(dest_dir.join("manifest.json").exists());
+
+        // Truncate a shard: ensure_shards re-fetches just the bad one.
+        let victim = dest_dir.join(&manifest.plan.shards[0].file);
+        let bytes = std::fs::read(&victim).unwrap();
+        std::fs::write(&victim, &bytes[..bytes.len() / 2]).unwrap();
+        assert!(ensure_shards(&cfg).unwrap());
+        assert_eq!(std::fs::read(&victim).unwrap(), bytes);
+
+        std::env::remove_var("MOSHI_SHARD_BASE_URL");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -876,6 +1394,9 @@ mod tests {
             kv_window: None,
             kv_storage: "f16".into(),
             seed: 1,
+            weights: WeightsKind::Q8,
+            shard_dir: PathBuf::from("/tmp/moshi-test-shards"),
+            shard_verify_sha256: true,
         };
         let mut e = Engine::load(&cfg).unwrap();
         assert_eq!(e.kind(), "tiny-synthetic-not-speech");
