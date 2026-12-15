@@ -48,6 +48,8 @@ use profile::Stage;
 pub use profile::{report as profile_report, reset as profile_reset};
 pub use weights::{expected_tensors, parse_safetensors, synthetic_tensors, LoadError, TensorMap};
 
+use std::sync::Arc;
+
 use conv::{Conv1d, ConvTranspose1d};
 use moshi_audio::{MimiCodec, FRAME_SAMPLES};
 use quantizer::SplitRvq;
@@ -160,37 +162,60 @@ impl Mimi {
     /// Encode one 80 ms frame (1920 samples) to `num_codebooks`
     /// tokens, advancing encode state.
     pub fn encode_frame(&mut self, pcm: &[f32]) -> Vec<u32> {
-        assert_eq!(
-            pcm.len(),
-            FRAME_SAMPLES,
-            "encode_frame expects {FRAME_SAMPLES} samples"
-        );
-        let xs = Seq::from_data(1, FRAME_SAMPLES, pcm.to_vec());
-        let xs = profile::time(Stage::EncSeanet, || self.encoder.step(&xs));
-        let xs = profile::time(Stage::EncTransformer, || self.encoder_transformer.step(&xs));
-        let xs = profile::time(Stage::EncDownsample, || self.downsample.step(&xs));
-        debug_assert_eq!(xs.t, 1, "one latent step per frame");
-        profile::time(Stage::EncRvq, || self.quantizer.encode(&xs.column(0)))
+        encode_frame_parts(
+            &mut self.encoder,
+            &mut self.encoder_transformer,
+            &mut self.downsample,
+            &self.quantizer,
+            pcm,
+        )
     }
 
     /// Decode `num_codebooks` tokens to one 80 ms frame, advancing
     /// decode state.
     pub fn decode_frame(&mut self, tokens: &[u32]) -> Vec<f32> {
-        assert_eq!(
-            tokens.len(),
-            self.num_codebooks(),
-            "decode_frame expects {} tokens",
-            self.num_codebooks()
-        );
-        let latent = profile::time(Stage::DecRvq, || {
-            self.quantizer.decode(tokens, self.cfg.dimension)
-        });
-        let xs = Seq::from_data(self.cfg.dimension, 1, latent);
-        let xs = profile::time(Stage::DecUpsample, || self.upsample.step(&xs));
-        let xs = profile::time(Stage::DecTransformer, || self.decoder_transformer.step(&xs));
-        let xs = profile::time(Stage::DecSeanet, || self.decoder.step(&xs));
-        debug_assert_eq!(xs.t, FRAME_SAMPLES);
-        xs.data
+        decode_frame_parts(
+            &mut self.upsample,
+            &mut self.decoder_transformer,
+            &mut self.decoder,
+            &self.quantizer,
+            self.cfg.dimension,
+            tokens,
+        )
+    }
+
+    /// Split into independently owned encode/decode halves for
+    /// pipelined use (decode of frame N on a worker thread while
+    /// frame N+1 encodes on the main thread). The halves share the
+    /// split RVQ through an `Arc` — quantizer encode/decode are
+    /// `&self` and read-only, so no locking is involved. Streaming
+    /// state carries over exactly as-is; results are identical to
+    /// the unsplit codec frame for frame.
+    ///
+    /// Thread sizing: both halves dispatch into the same global
+    /// parallel pool, whose dispatch lock serializes concurrent
+    /// dispatches (alternating, never oversubscribed). Size
+    /// `MOSHI_MIMI_THREADS` for ONE direction at a time — e.g. 7
+    /// on an 8-vCPU host leaves a core for the session/transformer
+    /// thread; do not double it for the two halves.
+    pub fn split(self) -> (MimiEncoder, MimiDecoder) {
+        let quantizer = Arc::new(self.quantizer);
+        (
+            MimiEncoder {
+                cfg: self.cfg.clone(),
+                encoder: self.encoder,
+                encoder_transformer: self.encoder_transformer,
+                downsample: self.downsample,
+                quantizer: quantizer.clone(),
+            },
+            MimiDecoder {
+                cfg: self.cfg,
+                upsample: self.upsample,
+                decoder_transformer: self.decoder_transformer,
+                decoder: self.decoder,
+                quantizer,
+            },
+        )
     }
 
     /// One-shot encode of a whole number of frames from fresh state;
@@ -236,6 +261,147 @@ impl Mimi {
         let xs = self.encoder_transformer.step(&xs);
         let xs = self.downsample.step(&xs);
         xs.column(0)
+    }
+}
+
+fn encode_frame_parts(
+    encoder: &mut Encoder,
+    encoder_transformer: &mut Transformer,
+    downsample: &mut Conv1d,
+    quantizer: &SplitRvq,
+    pcm: &[f32],
+) -> Vec<u32> {
+    assert_eq!(
+        pcm.len(),
+        FRAME_SAMPLES,
+        "encode_frame expects {FRAME_SAMPLES} samples"
+    );
+    let xs = Seq::from_data(1, FRAME_SAMPLES, pcm.to_vec());
+    let xs = profile::time(Stage::EncSeanet, || encoder.step(&xs));
+    let xs = profile::time(Stage::EncTransformer, || encoder_transformer.step(&xs));
+    let xs = profile::time(Stage::EncDownsample, || downsample.step(&xs));
+    debug_assert_eq!(xs.t, 1, "one latent step per frame");
+    profile::time(Stage::EncRvq, || quantizer.encode(&xs.column(0)))
+}
+
+fn decode_frame_parts(
+    upsample: &mut ConvTranspose1d,
+    decoder_transformer: &mut Transformer,
+    decoder: &mut Decoder,
+    quantizer: &SplitRvq,
+    dimension: usize,
+    tokens: &[u32],
+) -> Vec<f32> {
+    assert_eq!(
+        tokens.len(),
+        quantizer.num_codebooks(),
+        "decode_frame expects {} tokens",
+        quantizer.num_codebooks()
+    );
+    let latent = profile::time(Stage::DecRvq, || quantizer.decode(tokens, dimension));
+    let xs = Seq::from_data(dimension, 1, latent);
+    let xs = profile::time(Stage::DecUpsample, || upsample.step(&xs));
+    let xs = profile::time(Stage::DecTransformer, || decoder_transformer.step(&xs));
+    let xs = profile::time(Stage::DecSeanet, || decoder.step(&xs));
+    debug_assert_eq!(xs.t, FRAME_SAMPLES);
+    xs.data
+}
+
+/// Encode half of a [`Mimi::split`]: SEANet encoder + encoder
+/// transformer + downsample + shared quantizer. Owns the encode
+/// streaming state; `Send` so it can live on a different thread
+/// from the [`MimiDecoder`].
+pub struct MimiEncoder {
+    cfg: MimiConfig,
+    encoder: Encoder,
+    encoder_transformer: Transformer,
+    downsample: Conv1d,
+    quantizer: Arc<SplitRvq>,
+}
+
+impl std::fmt::Debug for MimiEncoder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MimiEncoder")
+            .field("cfg", &self.cfg)
+            .field("encode_pos", &self.encoder_transformer.position())
+            .finish()
+    }
+}
+
+impl MimiEncoder {
+    pub fn config(&self) -> &MimiConfig {
+        &self.cfg
+    }
+
+    pub fn num_codebooks(&self) -> usize {
+        self.quantizer.num_codebooks()
+    }
+
+    pub fn reset(&mut self) {
+        self.encoder.reset();
+        self.encoder_transformer.reset();
+        self.downsample.reset();
+    }
+
+    /// Encode one 80 ms frame to `num_codebooks` tokens, advancing
+    /// encode state. Identical to [`Mimi::encode_frame`].
+    pub fn encode_frame(&mut self, pcm: &[f32]) -> Vec<u32> {
+        encode_frame_parts(
+            &mut self.encoder,
+            &mut self.encoder_transformer,
+            &mut self.downsample,
+            &self.quantizer,
+            pcm,
+        )
+    }
+}
+
+/// Decode half of a [`Mimi::split`]: shared quantizer + upsample +
+/// decoder transformer + SEANet decoder. Owns the decode streaming
+/// state; `Send` so it can run on a worker thread.
+pub struct MimiDecoder {
+    cfg: MimiConfig,
+    upsample: ConvTranspose1d,
+    decoder_transformer: Transformer,
+    decoder: Decoder,
+    quantizer: Arc<SplitRvq>,
+}
+
+impl std::fmt::Debug for MimiDecoder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MimiDecoder")
+            .field("cfg", &self.cfg)
+            .field("decode_pos", &self.decoder_transformer.position())
+            .finish()
+    }
+}
+
+impl MimiDecoder {
+    pub fn config(&self) -> &MimiConfig {
+        &self.cfg
+    }
+
+    pub fn num_codebooks(&self) -> usize {
+        self.quantizer.num_codebooks()
+    }
+
+    pub fn reset(&mut self) {
+        self.upsample.reset();
+        self.decoder_transformer.reset();
+        self.decoder.reset();
+    }
+
+    /// Decode `num_codebooks` tokens to one 80 ms frame, advancing
+    /// decode state. Identical to [`Mimi::decode_frame`].
+    pub fn decode_frame(&mut self, tokens: &[u32]) -> Vec<f32> {
+        decode_frame_parts(
+            &mut self.upsample,
+            &mut self.decoder_transformer,
+            &mut self.decoder,
+            &self.quantizer,
+            self.cfg.dimension,
+            tokens,
+        )
     }
 }
 

@@ -326,3 +326,23 @@ norm, first 25 greedy tokens vs the CPU run, steady-state ms/frame
 - Sampling RNG (splitmix32) differs from moshi-core/upstream;
   greedy is the parity mode. Repetition penalty / CFG not
   implemented (same as the rest of moshi-rs).
+
+Update **2026-12-15 e2e close-out (code complete, L4 run pending)**:
+pipelined Mimi decode in moshi-server (Mimi split into
+encoder/decoder sharing the quantizer; decode worker thread,
+bounded queue cap 2, `MOSHI_PIPELINE=0` sequential fallback;
+stage + e2e-latency metrics) and CUDA graphs in the forward
+(position-independent launch list via device `frame_scalars`
+[position, slot, seq_len, start_pos, forced_pad]; capture frame 1
+on a dedicated non-blocking stream, replay after;
+`MOSHI_CUDA_GRAPHS=0` fallback, capture failure self-falls-back;
+split-K geometry pinned by ring capacity so grid dims do not bake
+short-seq splits into the graph). Workspace tests pass; graph
+capture itself is compile-checked only. Sustained verification
+(scripts/l4-verify-e2e.sh: graphs A/B short+ring, token parity,
+3500 paced server frames measuring >=3000 at full ring) was
+blocked 2026-12-15 by GCP ADC reauthentication expiry after the
+image build succeeded — **no e2e realtime claim yet**. Per-frame
+latency remains encode+step+decode; pipelining removes decode
+from the throughput critical path (encode+step), graphs target
+launch overhead in the 51 ms step.

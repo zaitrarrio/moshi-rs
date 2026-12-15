@@ -7,15 +7,24 @@ and GPU memory) to Cloud Storage; new session replicas restore
 from the snapshot instead of pulling an image and loading ~8.6 GB
 of weights.
 
-**Status: session server built, L4 verification pending.** Nothing
-has been applied to a GCP project. `moshi-server` (crates/moshi-server)
-implements the full contract — WebSocket `/api/chat`, `/healthz`,
-`/readyz` (weights + warmup), `/admin/drain`, `/metrics`, auth,
-session cap, 1 session/pod — with a functional CPU backend (real
-GGUF + Mimi; `MOSHI_REQUIRE_REAL=1` in the manifest so pods never
-serve synthetic audio). CPU is **not realtime at 7B**. The CUDA
-forward is compile-checked only and gated off until L4-verified.
-Remaining blockers below all need spend/go-ahead.
+**Status: CUDA L4-verified; e2e realtime close-out pending one
+sustained run.** Nothing has been applied to a GCP project (GKE
+blocked by GPUS_ALL_REGIONS=0; verification ran on Cloud Run L4
+jobs). Measured 2026-12-15: Q4_K transformer p95 51.0 ms at full
+KV ring / 37.7 ms short (split-K attention + fusion), server
+smoke 40/40 frames <=80 ms at short context incl. CPU Mimi.
+Sequential e2e at full ring was ~85-88 ms (Mimi CPU ~35-37 ms).
+Pipelined Mimi decode (worker thread overlapping next
+encode+step, `MOSHI_PIPELINE=1`) and CUDA graphs
+(`MOSHI_CUDA_GRAPHS=1`, device frame_scalars) are implemented and
+unit-tested; the sustained paced verification
+(scripts/l4-verify-e2e.sh: 3500 frames, measure >=3000) is
+pending — image built, run blocked on GCP ADC reauthentication
+2026-12-15. **No e2e realtime claim until that run lands.**
+Manifest defaults: backend cuda, weights q4k, KV f32 (fastest
+measured), pipeline+graphs on, Mimi threads 3 (4 vCPU pod; the
+8 vCPU verify host used 7 — CPU sizing for realtime on
+g2-standard-4 is unmeasured, see Cost).
 
 ## Shape
 
@@ -51,8 +60,12 @@ From the Dec 14, 2026 analysis (us-central1 list prices):
 - L4 node $0.707/hr + Autopilot GPU premium $0.067/hr ≈
   **$0.77/hr per concurrent session**, i.e. **~$0.35–0.39 per
   30-min session** at one session per GPU (Standard mode drops
-  the premium). Packing 2 sessions/GPU would halve it; unmeasured,
-  jitter coupling is a real risk, not assumed.
+  the premium). Measured basis caveat: frame times were measured
+  on an 8 vCPU / 32 GiB Cloud Run L4 host; the g2-standard-4 pod
+  (4 vCPU) Mimi CPU time is unmeasured — if realtime needs
+  8 vCPU, session cost rises with the larger node. 2
+  sessions/GPU: transformer p95 51 ms > 40 ms threshold, not
+  feasible; cost stays one session per GPU.
 - **Idle ≈ $0**: cluster fee $0.10/hr (~$73/mo), covered by the
   $74.40/mo free-tier credit for one zonal Autopilot cluster.
   At 0 replicas no GPU nodes exist. Snapshot storage + any load
@@ -150,13 +163,16 @@ Done 2026-12-14 (no spend):
       moshi-backend-cuda, compile-checked (docs/CUDA-FORWARD.md).
 
 Remaining — need spend / go-ahead:
-- [ ] **L4 verification**: run CUDA forward on L4 vs CPU reference,
-      measure frame ms vs 80 ms budget, wire into session loop,
-      drop the unverified gate. ~$0.77/hr GKE L4 or GPU rental.
+- [x] **L4 verification**: CUDA forward parity vs CPU, split-K
+      attention, Q4_K, server smoke (docs/CUDA-FORWARD.md).
+- [ ] **Sustained e2e verification**: pipelined decode + CUDA
+      graphs, 500 paced frames at full ring, drop rate ~0
+      (scripts/l4-verify-e2e.sh; blocked on ADC reauth 2026-12-15).
 - [ ] **gVisor GPU snapshot test**: snapshot warm pod, restore,
       measure restore + node-provision time, serve from restored pod.
 - [ ] **L4 quota** in region >= peak concurrent sessions.
-- [ ] **2 sessions/GPU?** decided by L4 frame-time measurement.
+- [x] **2 sessions/GPU?** No — single-session transformer p95
+      51 ms at full ring exceeds the 40 ms packing threshold.
 
 ## Where this slots in later
 

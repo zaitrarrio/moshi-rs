@@ -12,6 +12,9 @@
 //!   --example cuda_forward -- --weights model.q8.gguf --frames 10 --greedy
 //!
 //! `--kv f32|f16|q8` selects KV storage (default f32).
+//! `--graphs on|off` toggles CUDA-graph replay (default on, or
+//! `MOSHI_CUDA_GRAPHS`); graph status prints with the bench summary
+//! so an A/B run proves which path actually ran.
 //!
 //! # Real weights, Q4_K shards (convert first, see below), greedy,
 //! # token dump for parity diffing against the Q8 run.
@@ -76,6 +79,9 @@ fn main() {
     let mut greedy = false;
     // [kv-storage] --kv f32|f16|q8 (default f32 = historical CUDA KV)
     let mut kv_storage = KvStorage::F32;
+    // --graphs on|off (default: MOSHI_CUDA_GRAPHS env, itself
+    // default on). Applied via set_graphs_enabled after construct.
+    let mut graphs: Option<bool> = None;
     let mut frames = 10usize;
     let mut bench_frames: Option<usize> = None;
     let mut warmup: Option<usize> = None;
@@ -115,6 +121,18 @@ fn main() {
                     parse_kv_storage(&spec).unwrap_or_else(|e| usage(&format!("--kv: {e}")));
             }
             "--greedy" => greedy = true,
+            "--graphs" => {
+                i += 1;
+                let spec = args
+                    .get(i)
+                    .cloned()
+                    .unwrap_or_else(|| usage("--graphs needs on|off"));
+                graphs = Some(match spec.to_ascii_lowercase().as_str() {
+                    "on" | "1" | "true" => true,
+                    "off" | "0" | "false" => false,
+                    _ => usage("--graphs needs on|off"),
+                });
+            }
             "--frames" => {
                 i += 1;
                 frames = parse_usize(&args, i, "--frames");
@@ -227,6 +245,9 @@ fn main() {
             format!("stock Q8 from {path}"),
         )
     };
+    if let Some(enabled) = graphs {
+        fwd.set_graphs_enabled(enabled);
+    }
     let plan = fwd.plan();
     println!(
         "{label}: {} buffers, {:.2} GB resident (weights {:.2} GB, KV {:.2} GB {kv_storage:?}), \
@@ -375,6 +396,12 @@ fn main() {
     } else if let Some(stats) = summarize_ms(&times_ms) {
         println!("frame time: {}", stats.summary_line());
     }
+    let gs = fwd.graph_status();
+    println!(
+        "cuda graphs: enabled={} captured={} capture_failed={} graph_launches={} \
+         (frame 0 warmup plain, capture on frame 1 when enabled)",
+        gs.enabled, gs.captured, gs.capture_failed, gs.launches
+    );
 }
 
 #[cfg(feature = "cuda")]
@@ -391,7 +418,7 @@ fn usage(msg: &str) -> ! {
         "usage: cuda_forward (--weights <model.q8.gguf> | --shards <dir> | --zero-medium) \
          [--frames N] [--greedy] [--kv f32|f16|q8] [--user c0,c1,...,c7] \
          [--bench-frames N] [--warmup M] [--bench-at-position P] \
-         [--dump-tokens <file>] [--no-verify-shards]"
+         [--graphs on|off] [--dump-tokens <file>] [--no-verify-shards]"
     );
     std::process::exit(2);
 }

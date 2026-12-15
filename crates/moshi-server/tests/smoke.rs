@@ -31,6 +31,7 @@ fn server_smoke_tiny() {
         weights: moshi_server::WeightsKind::Q8,
         shard_dir: dir.join("shards"),
         shard_verify_sha256: true,
+        pipeline: true,
     };
     std::thread::spawn(move || {
         let _ = moshi_server::serve(cfg);

@@ -77,6 +77,21 @@
 //! one-chain depth walk, so the executor does not use it — it exists
 //! for parity debugging on hardware.
 //!
+//! CUDA graphs: the launch list is position-independent — every
+//! per-frame scalar (temporal RoPE position, KV slot/window,
+//! forced-pad warmup) lives in the 5-word `frame_scalars` device
+//! buffer ([`FrameScalars`], uploaded per frame outside the graph,
+//! like `input_tokens`), depth scalars are slice-static and stay
+//! baked, and split-K attention geometry is pinned by ring capacity
+//! (not current `seq_len`). So [`CudaForward`] captures the whole
+//! 836-launch chain once (after one warmup frame) and replays it
+//! per frame; token download + sync stay outside the graph.
+//! `MOSHI_CUDA_GRAPHS=0` (or [`CudaForward::set_graphs_enabled`])
+//! forces the plain launch loop, `MOSHI_CUDA_PROFILE=1` bypasses
+//! graphs for per-kernel events, and any capture/instantiate
+//! failure logs once and falls back to plain launches — graphs
+//! never fail a session. Status via [`CudaForward::graph_status`].
+//!
 //! COMPILE-CHECKED ONLY / UNTESTED ON HARDWARE: the dev VM has no
 //! GPU and no libcuda. The plan builder and its tests run anywhere;
 //! `CudaForward` is type-checked with
@@ -328,7 +343,11 @@ impl CudaForwardConfig {
     /// Launches in the temporal stage: embed gather +
     /// layers * 10 (f32 KV; 11 packed) + out_norm + text head + sample.
     pub fn temporal_launches(&self) -> usize {
-        let per_layer = if self.kv_storage == KvStorage::F32 { 10 } else { 11 };
+        let per_layer = if self.kv_storage == KvStorage::F32 {
+            10
+        } else {
+            11
+        };
         1 + self.temporal.num_layers * per_layer + 3
     }
 
@@ -813,11 +832,92 @@ pub struct BufferRef<'a> {
     pub elems: u64,
 }
 
+/// Device buffer holding the per-frame dynamic scalars.
+pub const FRAME_SCALARS_BUFFER: &str = "frame_scalars";
+
+/// Per-frame dynamic scalars, uploaded to [`FRAME_SCALARS_BUFFER`]
+/// before each frame's launch chain / graph replay. Temporal
+/// kernels flagged `dynamic` read these instead of their baked
+/// scalar args, which is what makes one captured CUDA graph valid
+/// at every position (incl. ring wrap and forced-pad warmup).
+/// Layout (`to_array`, matching the `MOSHI_FS_*` defines in
+/// `kernels::CUDA_COMMON`): `[position, slot, seq_len, start_pos,
+/// forced_pad]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameScalars {
+    /// Frame position (temporal RoPE angle index).
+    pub position: u32,
+    /// Temporal KV ring slot: `position % capacity`.
+    pub slot: u32,
+    /// Temporal attention window: `min(position + 1, capacity)`.
+    pub seq_len: u32,
+    /// Ring slot of the oldest attended position.
+    pub start_pos: u32,
+    /// Forced-pad warmup active (`position < acoustic_delay`):
+    /// depformer slices >= 2 embed the audio pad.
+    pub forced_pad: bool,
+}
+
+impl FrameScalars {
+    /// Words in the device buffer.
+    pub const COUNT: usize = 5;
+
+    pub fn for_position(config: &CudaForwardConfig, position: usize) -> Self {
+        let cap = config.temporal.context;
+        let seq_len = (position + 1).min(cap);
+        Self {
+            position: position as u32,
+            slot: (position % cap) as u32,
+            seq_len: seq_len as u32,
+            start_pos: ((position + 1 - seq_len) % cap) as u32,
+            forced_pad: position < config.acoustic_delay,
+        }
+    }
+
+    pub fn to_array(self) -> [u32; Self::COUNT] {
+        [
+            self.position,
+            self.slot,
+            self.seq_len,
+            self.start_pos,
+            self.forced_pad as u32,
+        ]
+    }
+}
+
+/// CUDA-graph state of a [`CudaForward`] (see
+/// [`CudaForward::graph_status`]); pure data so server/metrics
+/// code can name it without the `cuda` feature.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct GraphStatus {
+    /// Graphs allowed (`MOSHI_CUDA_GRAPHS` / setter; profile mode
+    /// still bypasses per frame).
+    pub enabled: bool,
+    /// A graph has been captured + instantiated and is replayed.
+    pub captured: bool,
+    /// Capture/instantiate failed once; plain launches from then
+    /// on (never retried — the failure is logged once).
+    pub capture_failed: bool,
+    /// Graph replays submitted (the capture frame's replay counts).
+    pub launches: u64,
+}
+
+/// Parse a `MOSHI_CUDA_GRAPHS` value: default on; `0|off|false|no`
+/// (case-insensitive) disables, anything else (incl. unset) enables.
+pub fn parse_graphs_env(value: Option<&str>) -> bool {
+    !matches!(
+        value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
 /// Typed kernel arguments for one launch. Buffer fields are buffer
-/// names from the plan; offsets are in elements. Scalar values are
-/// concrete for the plan's frame position (the executor rebuilds
-/// the launch list per frame — 836 small structs, negligible next
-/// to the GPU work; buffers/uploads are built once).
+/// names from the plan; offsets are in elements. The launch list
+/// is position-independent (identical at every frame position, so
+/// it can be captured into one CUDA graph): temporal launches
+/// carry `dynamic: true` and their baked position/slot/window
+/// scalars are ignored on device in favour of [`FrameScalars`];
+/// depth launches bake slice-static scalars (`dynamic: false`).
 #[derive(Debug, Clone, PartialEq)]
 pub enum LaunchArgs {
     Matvec {
@@ -842,8 +942,11 @@ pub enum LaunchArgs {
         x: String,
         num_heads: usize,
         head_dim: usize,
+        /// Baked RoPE position (ignored when `dynamic`).
         position: usize,
         theta: f32,
+        /// Read position from `frame_scalars` (temporal).
+        dynamic: bool,
     },
     KvWrite {
         qkv: String,
@@ -858,9 +961,13 @@ pub enum LaunchArgs {
         num_heads: usize,
         head_dim: usize,
         capacity: usize,
+        /// Baked KV slot (ignored when `dynamic`).
         slot: usize,
         k_off: usize,
         v_off: usize,
+        /// Read slot from `frame_scalars` (temporal; depth bakes
+        /// its slice index).
+        dynamic: bool,
     },
     Attention {
         q: String,
@@ -879,9 +986,13 @@ pub enum LaunchArgs {
         num_heads: usize,
         head_dim: usize,
         capacity: usize,
+        /// Baked window (ignored when `dynamic`).
         seq_len: usize,
         start_pos: usize,
         scale: f32,
+        /// Read seq_len/start_pos from `frame_scalars` (temporal;
+        /// depth bakes slice + 1 / 0).
+        dynamic: bool,
     },
     SiluMul {
         gate: String,
@@ -915,9 +1026,13 @@ pub enum LaunchArgs {
         dim: usize,
         head_dim: usize,
         capacity: usize,
+        /// Baked slot/position (ignored when `dynamic`).
         slot: usize,
         position: usize,
         theta: f32,
+        /// Read slot/position from `frame_scalars` (always true
+        /// for this temporal-only kernel; kept for uniformity).
+        dynamic: bool,
     },
     EmbedGatherQ8 {
         tables: String,
@@ -934,8 +1049,11 @@ pub enum LaunchArgs {
         row_bytes: usize,
         token_off: usize,
         add_proj: bool,
-        /// `Some(pad)` during forced-pad warmup (depth slices 2..).
-        forced_token: Option<u32>,
+        /// `Some(audio_pad)` for depth slices 2..: embed the pad
+        /// instead of the token while `frame_scalars.forced_pad`
+        /// is set (acoustic-delay warmup). Position-independent —
+        /// the warmup gate is the dynamic scalar, not this field.
+        forced_pad_token: Option<u32>,
     },
     Sample {
         logits: String,
@@ -1001,6 +1119,17 @@ impl LaunchArgs {
                 elems,
             }
         }
+        // Dynamic launches also read the frame_scalars buffer.
+        fn dyn_refs<'a>(refs: &mut Vec<BufferRef<'a>>, dynamic: bool) {
+            if dynamic {
+                refs.push(r(
+                    FRAME_SCALARS_BUFFER,
+                    Access::Read,
+                    0,
+                    FrameScalars::COUNT as u64,
+                ));
+            }
+        }
         match self {
             LaunchArgs::Matvec {
                 weights,
@@ -1028,8 +1157,13 @@ impl LaunchArgs {
                 x,
                 num_heads,
                 head_dim,
+                dynamic,
                 ..
-            } => vec![r(x, ReadWrite, 0, (*num_heads * *head_dim) as u64)],
+            } => {
+                let mut refs = vec![r(x, ReadWrite, 0, (*num_heads * *head_dim) as u64)];
+                dyn_refs(&mut refs, *dynamic);
+                refs
+            }
             LaunchArgs::KvWrite {
                 qkv,
                 k_cache,
@@ -1039,6 +1173,7 @@ impl LaunchArgs {
                 dim,
                 num_heads,
                 capacity,
+                dynamic,
                 ..
             } => {
                 // Cache element counts are storage-invariant (f32 /
@@ -1052,6 +1187,7 @@ impl LaunchArgs {
                 for scale_buf in [k_scale, v_scale].into_iter().flatten() {
                     refs.push(r(scale_buf, Write, 0, (*num_heads * *capacity) as u64));
                 }
+                dyn_refs(&mut refs, *dynamic);
                 refs
             }
             LaunchArgs::Attention {
@@ -1066,6 +1202,7 @@ impl LaunchArgs {
                 num_heads,
                 head_dim,
                 capacity,
+                dynamic,
                 ..
             } => {
                 let d = (*num_heads * *head_dim) as u64;
@@ -1084,6 +1221,7 @@ impl LaunchArgs {
                 for scale_buf in [k_scale, v_scale].into_iter().flatten() {
                     refs.push(r(scale_buf, Read, 0, (*num_heads * *capacity) as u64));
                 }
+                dyn_refs(&mut refs, *dynamic);
                 refs
             }
             LaunchArgs::SiluMul {
@@ -1124,12 +1262,17 @@ impl LaunchArgs {
                 v_cache,
                 dim,
                 capacity,
+                dynamic,
                 ..
-            } => vec![
-                r(qkv, ReadWrite, 0, (3 * *dim) as u64),
-                r(k_cache, Write, 0, (*capacity * *dim) as u64),
-                r(v_cache, Write, 0, (*capacity * *dim) as u64),
-            ],
+            } => {
+                let mut refs = vec![
+                    r(qkv, ReadWrite, 0, (3 * *dim) as u64),
+                    r(k_cache, Write, 0, (*capacity * *dim) as u64),
+                    r(v_cache, Write, 0, (*capacity * *dim) as u64),
+                ];
+                dyn_refs(&mut refs, *dynamic);
+                refs
+            }
             LaunchArgs::EmbedGatherQ8 {
                 tables,
                 table_bytes,
@@ -1140,14 +1283,21 @@ impl LaunchArgs {
                 dim,
                 num_streams,
                 token_off,
+                forced_pad_token,
                 ..
-            } => vec![
-                r(tables, Read, 0, *table_bytes),
-                r(tokens, Read, *token_off as u64, *num_streams as u64),
-                r(offsets, Read, 0, *num_streams as u64),
-                r(proj, Read, 0, *dim as u64),
-                r(out, Write, 0, *dim as u64),
-            ],
+            } => {
+                let mut refs = vec![
+                    r(tables, Read, 0, *table_bytes),
+                    r(tokens, Read, *token_off as u64, *num_streams as u64),
+                    r(offsets, Read, 0, *num_streams as u64),
+                    r(proj, Read, 0, *dim as u64),
+                    r(out, Write, 0, *dim as u64),
+                ];
+                // Slices with a forced-pad token read the dynamic
+                // forced_pad gate.
+                dyn_refs(&mut refs, forced_pad_token.is_some());
+                refs
+            }
             LaunchArgs::Sample {
                 logits,
                 logits_off,
@@ -1195,9 +1345,13 @@ impl LaunchSpec {
 pub struct LaunchPlan {
     pub config: CudaForwardConfig,
     pub sampling: FrameSampling,
-    /// Frame position this plan's dynamic scalars (RoPE position,
-    /// KV slot/window, forced pad) are computed for.
+    /// Frame position this plan was built for. Only
+    /// `frame_scalars` depends on it — `launches`/`buffers`/
+    /// `uploads` are identical at every position (graph capture
+    /// relies on this; a test pins it).
     pub position: usize,
+    /// Dynamic scalars for `position` (uploaded per frame).
+    pub frame_scalars: FrameScalars,
     pub buffers: Vec<BufferSpec>,
     pub uploads: Vec<UploadSpec>,
     pub launches: Vec<LaunchSpec>,
@@ -1208,6 +1362,9 @@ struct Planner {
     buffers: Vec<BufferSpec>,
     uploads: Vec<UploadSpec>,
     launches: Vec<LaunchSpec>,
+    /// `MOSHI_ATTN_SPLITS` override, read once per plan build
+    /// (was: env lookup per block).
+    attn_splits_override: Option<usize>,
 }
 
 impl Planner {
@@ -1490,13 +1647,17 @@ impl Planner {
             qkv,
             0,
         );
+        // Temporal scalars are dynamic (read from frame_scalars
+        // on device; baked values below are the plan-position
+        // values, ignored at runtime). Depth scalars are
+        // slice-static and baked. Either way the launch list is
+        // position-independent for temporal — except the baked
+        // values themselves, so bake the position-0 values for
+        // temporal to keep plans byte-identical across positions
+        // (graph capture + the pinning test rely on it).
+        let dynamic = stage == Stage::Temporal;
         let (slot, seq_len, start_pos) = match stage {
-            Stage::Temporal => {
-                let cap = t.context;
-                let seq_len = (position + 1).min(cap);
-                let start_pos = (position + 1 - seq_len) % cap;
-                (position % cap, seq_len, start_pos)
-            }
+            Stage::Temporal => (0, 1, 0),
             Stage::Depth => (position, position + 1, 0),
         };
         let storage = self.config.kv_storage;
@@ -1521,8 +1682,9 @@ impl Planner {
                     head_dim: t.head_dim(),
                     capacity: t.context,
                     slot,
-                    position,
+                    position: 0, // baked; dynamic reads frame_scalars
                     theta: t.rope_max_period,
+                    dynamic,
                 },
             );
         } else {
@@ -1537,8 +1699,9 @@ impl Planner {
                         x: qkv.to_string(),
                         num_heads: 2 * t.num_heads,
                         head_dim: t.head_dim(),
-                        position,
+                        position: 0, // baked; dynamic reads frame_scalars
                         theta: t.rope_max_period,
+                        dynamic,
                     },
                 );
             }
@@ -1566,17 +1729,22 @@ impl Planner {
                     slot,
                     k_off: d,
                     v_off: 2 * d,
+                    dynamic,
                 },
             );
         }
         let splits = if storage == KvStorage::F32 {
-            // MOSHI_ATTN_SPLITS overrides for tuning (clamped to the
-            // partials scratch capacity of 32).
-            std::env::var("MOSHI_ATTN_SPLITS")
-                .ok()
-                .and_then(|v| v.parse::<usize>().ok())
-                .map(|v| v.clamp(1, 32))
-                .unwrap_or_else(|| seq_len.div_ceil(384).clamp(1, 32)) // splits=8 at full ring: measured best
+            // Pinned by ring capacity, NOT current seq_len: grid
+            // geometry is baked into a captured CUDA graph, so it
+            // must not change as the ring fills. Stock temporal
+            // capacity 3001 -> splits=8 (the full-ring measured
+            // best); short windows just leave some splits empty
+            // (kernel handles t0 >= seq_len: empty partials merge
+            // to zero weight). Depth capacity 8 -> 1, as before.
+            // MOSHI_ATTN_SPLITS overrides for tuning (clamped to
+            // the partials scratch capacity of 32).
+            self.attn_splits_override
+                .unwrap_or_else(|| t.context.div_ceil(384).clamp(1, 32))
         } else {
             1
         };
@@ -1606,6 +1774,7 @@ impl Planner {
                 seq_len,
                 start_pos,
                 scale: 1.0 / (t.head_dim() as f32).sqrt(),
+                dynamic,
             },
         );
         self.matvec(
@@ -1664,8 +1833,10 @@ impl Planner {
 
 impl LaunchPlan {
     /// Build the full plan for one frame at `position` (0-based
-    /// frame index; drives RoPE position, temporal KV slot/window,
-    /// and forced-pad warmup while `position < acoustic_delay`).
+    /// frame index). Only `frame_scalars` depends on `position`
+    /// (RoPE position, temporal KV slot/window, forced-pad warmup
+    /// while `position < acoustic_delay`); the launch list is
+    /// identical at every position.
     pub fn build(
         config: CudaForwardConfig,
         sampling: FrameSampling,
@@ -1685,6 +1856,10 @@ impl LaunchPlan {
             buffers: Vec::new(),
             uploads: Vec::new(),
             launches: Vec::new(),
+            attn_splits_override: std::env::var("MOSHI_ATTN_SPLITS")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .map(|v| v.clamp(1, 32)),
         };
 
         // ---- temporal embeddings: one concatenated Q8 table ----
@@ -1744,6 +1919,12 @@ impl LaunchPlan {
             (1 + cb) as u64,
         );
         p.buffer("rng_state", BufferKind::Tokens, ElemKind::U32, 1);
+        p.buffer(
+            FRAME_SCALARS_BUFFER,
+            BufferKind::Tokens,
+            ElemKind::U32,
+            FrameScalars::COUNT as u64,
+        );
         // Split-K attention partials: max over stacks of
         // heads * 32 splits * (head_dim + 2) + head counters.
         p.scratch(
@@ -1820,7 +2001,7 @@ impl LaunchPlan {
                 row_bytes: emb_row_bytes as usize,
                 token_off: 0,
                 add_proj: false,
-                forced_token: None,
+                forced_pad_token: None,
             },
         );
         for layer in 0..config.temporal.num_layers {
@@ -1904,7 +2085,10 @@ impl LaunchPlan {
         );
 
         // ---- depth launches ----
-        let forced_pad = position < config.acoustic_delay;
+        // Forced-pad warmup is gated on device by
+        // frame_scalars.forced_pad; slices 2.. always carry the
+        // pad token (slice 1 embeds slice 0's sampled token,
+        // upstream ForcedAudioTokens).
         for s in 0..cb {
             let in_vocab = if s == 0 {
                 config.text_in_vocab
@@ -1957,7 +2141,7 @@ impl LaunchPlan {
                     // reads audio token s-1's slot.
                     token_off: s,
                     add_proj: true,
-                    forced_token: (forced_pad && s >= 2).then_some(config.audio_pad()),
+                    forced_pad_token: (s >= 2).then_some(config.audio_pad()),
                 },
             );
             for layer in 0..config.depth.num_layers {
@@ -2022,6 +2206,7 @@ impl LaunchPlan {
         }
 
         let plan = Self {
+            frame_scalars: FrameScalars::for_position(&config, position),
             config,
             sampling,
             position,
@@ -2331,8 +2516,11 @@ impl StepState {
 #[cfg(feature = "cuda")]
 mod executor {
     use std::collections::HashMap;
+    use std::sync::Arc;
 
-    use cudarc::driver::{CudaSlice, DevicePtr, LaunchConfig, PushKernelArg, SyncOnDrop};
+    use cudarc::driver::{
+        CudaGraph, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg,
+    };
 
     use super::*;
     use crate::device::CudaBackend;
@@ -2357,14 +2545,15 @@ mod executor {
     }
 
     /// One kernel argument value, alive until the launch is
-    /// submitted. Pointers are raw device addresses (buffer base +
-    /// element offset): all buffers are owned by [`CudaForward`]
-    /// for its whole lifetime, every launch runs on the backend's
-    /// single stream (stream order is the synchronization), and the
-    /// plan validator has bounds-checked every reference — so
-    /// passing addresses instead of cudarc views is sound here and
-    /// keeps the executor plan-driven. The [`SyncOnDrop`] guards
-    /// from `device_ptr` are held until after submission.
+    /// submitted. Pointers are raw device addresses (cached buffer
+    /// base + element offset): all buffers are owned by
+    /// [`CudaForward`] for its whole lifetime and never
+    /// reallocated, every launch runs on its single dedicated
+    /// stream (stream order is the synchronization), and the plan
+    /// validator has bounds-checked every reference — so passing
+    /// addresses instead of cudarc views is sound here, keeps the
+    /// executor plan-driven, and (unlike `device_ptr` guards, which
+    /// record events on drop) is safe inside CUDA-graph capture.
     enum KernelArg {
         Ptr(u64),
         I32(i32),
@@ -2379,20 +2568,54 @@ mod executor {
     /// After any driver error mid-frame the KV/token state is
     /// unspecified; call [`CudaForward::reset`] before stepping
     /// again.
+    /// `CudaGraph` is not `Send` (raw CUgraph pointers), but graph
+    /// objects only require externally serialized access (cudarc
+    /// docs): every use here is under `&mut CudaForward`, and the
+    /// server additionally holds the engine behind a Mutex, so
+    /// moving the handle between threads is sound.
+    struct GraphHandle(CudaGraph);
+    // SAFETY: see above — access is serialized by &mut/Mutex.
+    unsafe impl Send for GraphHandle {}
+
     pub struct CudaForward {
+        // Field order is drop order: the graph (which references
+        // buffer addresses + module functions) dies first, then
+        // buffers, then the stream/backend that own the context.
+        /// Captured frame graph, once captured (see module docs).
+        graph: Option<GraphHandle>,
+        buffers: HashMap<String, DevBuf>,
+        /// Cached device base address + element size per buffer.
+        ptrs: HashMap<String, (u64, u64)>,
+        /// Dedicated non-blocking stream for ALL forward work
+        /// (alloc/upload/launch/graph/download). Not the legacy
+        /// default stream: that stream cannot be captured, and
+        /// cudarc's event tracking is disabled for this context
+        /// (single-stream ordering is the synchronization; event
+        /// records inside capture would pollute/invalidate it).
+        stream: Arc<CudaStream>,
         backend: CudaBackend,
         config: CudaForwardConfig,
         sampling: FrameSampling,
-        /// Position-0 plan: buffer/upload accounting. Launch lists
-        /// are rebuilt per frame for the dynamic scalars.
+        /// Position-0 plan. Its launch list is position-
+        /// independent and reused for every frame (plain or
+        /// captured); per-frame scalars go through
+        /// `frame_scalars`.
         plan: LaunchPlan,
-        buffers: HashMap<String, DevBuf>,
         state: StepState,
         position: usize,
         /// MOSHI_CUDA_ATTN=legacy: A/B the pre-split attention.
         legacy_attn: bool,
-        /// MOSHI_CUDA_PROFILE=1: per-kernel event timing to stderr.
+        /// MOSHI_CUDA_PROFILE=1: per-kernel event timing to stderr
+        /// (bypasses graphs: events are invalid inside capture).
         profile: bool,
+        /// MOSHI_CUDA_GRAPHS (default on) / set_graphs_enabled.
+        graphs_enabled: bool,
+        /// Capture/instantiate failed once: plain launches forever.
+        graph_capture_failed: bool,
+        graph_launches: u64,
+        /// Completed frames; capture waits for one warmup frame so
+        /// every kernel is loaded/JIT-compiled before capture.
+        frames_completed: u64,
     }
 
     impl CudaForward {
@@ -2408,7 +2631,18 @@ mod executor {
         ) -> Result<Self> {
             let plan = LaunchPlan::build(config, sampling, 0).map_err(CudaError::Invalid)?;
             let backend = CudaBackend::new(ordinal)?;
-            let stream = &backend.stream;
+            // SAFETY: this context's slices are only ever used on
+            // the one dedicated stream created below, in stream
+            // order, and freed after the graph (field drop order)
+            // with no work in flight (step_frame synchronizes) —
+            // cudarc's cross-stream event tracking would only add
+            // event records, which are invalid/polluting inside
+            // graph capture.
+            unsafe { backend.context.disable_event_tracking() };
+            let stream = backend
+                .context
+                .new_stream()
+                .map_err(|e| drv("create forward stream", e))?;
             let mut buffers: HashMap<String, DevBuf> = HashMap::with_capacity(plan.buffers.len());
             for spec in &plan.buffers {
                 let elems = usize::try_from(spec.elems).map_err(|_| {
@@ -2489,18 +2723,33 @@ mod executor {
             // Static token-side buffers: embedding stream offsets,
             // zero offsets (depth gather), RNG seed.
             let offsets = plan.temporal_emb_offsets();
-            upload_u32(&backend, &mut buffers, "temporal_emb_offsets", &offsets)?;
-            upload_u32(&backend, &mut buffers, "zero_offsets", &[0])?;
-            upload_u32(&backend, &mut buffers, "rng_state", &[sampling.seed])?;
+            upload_u32(&stream, &mut buffers, "temporal_emb_offsets", &offsets)?;
+            upload_u32(&stream, &mut buffers, "zero_offsets", &[0])?;
+            upload_u32(&stream, &mut buffers, "rng_state", &[sampling.seed])?;
+            // Cache raw device addresses for launch marshaling
+            // (buffers never move/reallocate after this).
+            let mut ptrs: HashMap<String, (u64, u64)> = HashMap::with_capacity(buffers.len());
+            for (name, buf) in &buffers {
+                let (addr, _guard) = match buf {
+                    DevBuf::Bytes(slice) => slice.device_ptr(&stream),
+                    DevBuf::U16(slice) => slice.device_ptr(&stream),
+                    DevBuf::F32(slice) => slice.device_ptr(&stream),
+                    DevBuf::U32(slice) => slice.device_ptr(&stream),
+                };
+                ptrs.insert(name.clone(), (addr, buf.elem_size()));
+            }
             stream
                 .synchronize()
                 .map_err(|e| drv("synchronize after upload", e))?;
             Ok(Self {
+                graph: None,
+                buffers,
+                ptrs,
+                stream,
                 backend,
                 config,
                 sampling,
                 plan,
-                buffers,
                 state: StepState::new(&config),
                 position: 0,
                 legacy_attn: std::env::var("MOSHI_CUDA_ATTN")
@@ -2509,6 +2758,12 @@ mod executor {
                 profile: std::env::var("MOSHI_CUDA_PROFILE")
                     .map(|v| v == "1")
                     .unwrap_or(false),
+                graphs_enabled: parse_graphs_env(
+                    std::env::var("MOSHI_CUDA_GRAPHS").ok().as_deref(),
+                ),
+                graph_capture_failed: false,
+                graph_launches: 0,
+                frames_completed: 0,
             })
         }
 
@@ -2520,8 +2775,8 @@ mod executor {
             self.sampling
         }
 
-        /// Position-0 plan (buffer/upload accounting; launch count
-        /// is position-independent).
+        /// Position-0 plan (buffer/upload accounting; the launch
+        /// list itself is position-independent).
         pub fn plan(&self) -> &LaunchPlan {
             &self.plan
         }
@@ -2530,22 +2785,43 @@ mod executor {
             self.position
         }
 
+        /// CUDA-graph state for server/metrics/docs.
+        pub fn graph_status(&self) -> GraphStatus {
+            GraphStatus {
+                enabled: self.graphs_enabled,
+                captured: self.graph.is_some(),
+                capture_failed: self.graph_capture_failed,
+                launches: self.graph_launches,
+            }
+        }
+
+        /// Enable/disable CUDA-graph replay (overrides
+        /// `MOSHI_CUDA_GRAPHS`; intended before the first step, e.g.
+        /// the example's `--graphs` A/B flag). Disabling keeps any
+        /// captured graph for re-enable; a previous capture
+        /// failure is not retried.
+        pub fn set_graphs_enabled(&mut self, enabled: bool) {
+            self.graphs_enabled = enabled;
+        }
+
         /// Reset conversation state: position 0, delay timeline and
         /// text feedback cleared, RNG reseeded. KV buffers are not
         /// zeroed — temporal attention is gated by `seq_len` and
         /// depth KV is overwritten slice-by-slice each frame, so
-        /// stale slots are never read.
+        /// stale slots are never read. A captured graph stays
+        /// valid: buffer addresses are unchanged and every
+        /// per-frame input (`input_tokens`, `frame_scalars`, RNG
+        /// reseed) is uploaded outside the graph.
         pub fn reset(&mut self) -> Result<()> {
             self.state.reset();
             self.position = 0;
             upload_u32(
-                &self.backend,
+                &self.stream,
                 &mut self.buffers,
                 "rng_state",
                 &[self.sampling.seed],
             )?;
-            self.backend
-                .stream
+            self.stream
                 .synchronize()
                 .map_err(|e| drv("synchronize after reset", e))
         }
@@ -2569,25 +2845,33 @@ mod executor {
         /// RoPE/KV/forced-pad).
         pub fn step_frame(&mut self, input: &FrameInput, want_logits: bool) -> Result<FrameOutput> {
             input.validate(&self.config).map_err(CudaError::Invalid)?;
-            let plan = LaunchPlan::build(self.config, self.sampling, self.position)
-                .map_err(CudaError::Invalid)?;
-            debug_assert_eq!(plan.launches.len(), self.plan.launches.len());
+            // Per-frame inputs upload OUTSIDE the graph, on the
+            // same stream, so stream order makes them visible to
+            // the launch chain / graph replay that follows.
             upload_u32(
-                &self.backend,
+                &self.stream,
                 &mut self.buffers,
                 "input_tokens",
                 &input.stream_tokens(),
+            )?;
+            let scalars = FrameScalars::for_position(&self.config, self.position);
+            upload_u32(
+                &self.stream,
+                &mut self.buffers,
+                FRAME_SCALARS_BUFFER,
+                &scalars.to_array(),
             )?;
             let mut prof: Vec<(
                 &'static str,
                 cudarc::driver::CudaEvent,
                 cudarc::driver::CudaEvent,
             )> = Vec::new();
-            for launch in &plan.launches {
-                if self.profile {
+            if self.profile {
+                // Events are invalid inside capture: profile mode
+                // always runs the plain launch loop.
+                for launch in &self.plan.launches {
                     let ev = |s: &Self| {
-                        s.backend
-                            .stream
+                        s.stream
                             .record_event(None)
                             .map_err(|e| drv("profile event", e))
                     };
@@ -2595,9 +2879,36 @@ mod executor {
                     self.launch(launch)?;
                     let end = ev(self)?;
                     prof.push((launch.kernel(), start, end));
-                } else {
-                    self.launch(launch)?;
                 }
+            } else if self.graphs_enabled && self.graph.is_some() {
+                self.launch_graph()?;
+            } else if self.graphs_enabled
+                && !self.graph_capture_failed
+                && self.frames_completed >= 1
+            {
+                // Capture after one warmup frame (kernels loaded).
+                // Capture does not execute: the replay right after
+                // is what runs this frame, exactly once.
+                match self.capture_graph() {
+                    Ok(graph) => {
+                        self.graph = Some(graph);
+                        self.launch_graph()?;
+                    }
+                    Err(e) => {
+                        // Never fail a session for graphs: log
+                        // once, plain launches from here on. The
+                        // captured launches never executed, so
+                        // running them now is not a double-apply.
+                        eprintln!(
+                            "moshi-backend-cuda: CUDA graph capture failed ({e}); \
+                             falling back to plain launches (MOSHI_CUDA_GRAPHS=0 silences)"
+                        );
+                        self.graph_capture_failed = true;
+                        self.launch_all()?;
+                    }
+                }
+            } else {
+                self.launch_all()?;
             }
             let tokens = self.download_u32("token_out")?;
             let (text_logits, depth_logits) = if want_logits {
@@ -2609,13 +2920,11 @@ mod executor {
             } else {
                 (None, None)
             };
-            self.backend
-                .stream
+            self.stream
                 .synchronize()
                 .map_err(|e| drv("synchronize after frame", e))?;
             if self.profile {
-                let mut totals: std::collections::BTreeMap<&str, (f32, usize)> =
-                    Default::default();
+                let mut totals: std::collections::BTreeMap<&str, (f32, usize)> = Default::default();
                 for (kernel, start, end) in &prof {
                     if let Ok(ms) = start.elapsed_ms(end) {
                         let e = totals.entry(kernel).or_default();
@@ -2635,17 +2944,72 @@ mod executor {
                 audio_tokens: tokens[1..].to_vec(),
                 text_logits,
                 depth_logits,
-                launches: plan.launches.len(),
+                launches: self.plan.launches.len(),
                 position: self.position,
             };
             self.position += 1;
+            self.frames_completed += 1;
             Ok(out)
+        }
+
+        /// Plain launch loop (warmup frame, profile, fallback).
+        fn launch_all(&self) -> Result<()> {
+            for launch in &self.plan.launches {
+                self.launch(launch)?;
+            }
+            Ok(())
+        }
+
+        /// Replay the captured graph for this frame. A launch
+        /// error here is a hard driver error (execution state
+        /// unknown — re-running plainly could double-apply KV/RNG
+        /// state), unlike capture errors which fall back.
+        fn launch_graph(&mut self) -> Result<()> {
+            let graph = self.graph.as_ref().expect("launch_graph with graph");
+            graph.0.launch().map_err(|e| drv("graph launch", e))?;
+            self.graph_launches += 1;
+            Ok(())
+        }
+
+        /// Capture the plan's launch chain into an instantiated
+        /// graph. Nothing executes during capture. On any error
+        /// the stream is taken back out of capture mode (the
+        /// `end_capture` call below runs unconditionally) and the
+        /// caller falls back to plain launches for this frame.
+        fn capture_graph(&self) -> std::result::Result<GraphHandle, String> {
+            use cudarc::driver::sys::{CUgraphInstantiate_flags, CUstreamCaptureMode};
+            // Thread-local: only this thread's launches are
+            // captured; other threads' CUDA work (none expected —
+            // decode owns this stream) is neither captured nor
+            // blocked.
+            self.stream
+                .begin_capture(CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)
+                .map_err(|e| format!("begin_capture: {e:?}"))?;
+            let mut launched = Ok(());
+            for launch in &self.plan.launches {
+                if let Err(e) = self.launch(launch) {
+                    launched = Err(e.to_string());
+                    break;
+                }
+            }
+            // cudarc 0.17.8's CUgraphInstantiate_flags has no zero
+            // variant; flags=0 is the documented driver default
+            // (the enum is repr(u32) and only read as u32 by the
+            // FFI call).
+            let flags: CUgraphInstantiate_flags =
+                unsafe { std::mem::transmute::<u32, CUgraphInstantiate_flags>(0) };
+            let ended = self.stream.end_capture(flags);
+            match (launched, ended) {
+                (Ok(()), Ok(Some(graph))) => Ok(GraphHandle(graph)),
+                (Ok(()), Ok(None)) => Err("capture produced no graph".to_string()),
+                (Ok(()), Err(e)) => Err(format!("end_capture/instantiate: {e:?}")),
+                (Err(e), _) => Err(format!("launch during capture: {e}")),
+            }
         }
 
         fn download_u32(&self, name: &str) -> Result<Vec<u32>> {
             match self.buffers.get(name) {
                 Some(DevBuf::U32(slice)) => self
-                    .backend
                     .stream
                     .memcpy_dtov(slice)
                     .map_err(|e| drv(&format!("download {name}"), e)),
@@ -2656,7 +3020,6 @@ mod executor {
         fn download_f32(&self, name: &str) -> Result<Vec<f32>> {
             match self.buffers.get(name) {
                 Some(DevBuf::F32(slice)) => self
-                    .backend
                     .stream
                     .memcpy_dtov(slice)
                     .map_err(|e| drv(&format!("download {name}"), e)),
@@ -2664,33 +3027,25 @@ mod executor {
             }
         }
 
-        /// Device address of `name[offset..]`, with the cudarc
-        /// sync guard held by the caller until after launch.
-        fn buffer_ptr<'a>(&'a self, name: &str, offset: u64) -> Result<(u64, SyncOnDrop<'a>)> {
-            let buf = self
-                .buffers
+        /// Cached device address of `name[offset..]`.
+        fn buffer_ptr(&self, name: &str, offset: u64) -> Result<u64> {
+            let (base, elem_size) = self
+                .ptrs
                 .get(name)
                 .ok_or_else(|| CudaError::Invalid(format!("unknown buffer {name}")))?;
-            let stream = &self.backend.stream;
-            let (base, guard) = match buf {
-                DevBuf::Bytes(s) => s.device_ptr(stream),
-                DevBuf::U16(s) => s.device_ptr(stream),
-                DevBuf::F32(s) => s.device_ptr(stream),
-                DevBuf::U32(s) => s.device_ptr(stream),
-            };
-            Ok((base + offset * buf.elem_size(), guard))
+            Ok(base + offset * elem_size)
         }
 
-        fn push_ptr<'a>(
-            &'a self,
-            guards: &mut Vec<SyncOnDrop<'a>>,
-            args: &mut Vec<KernelArg>,
-            name: &str,
-            offset: u64,
-        ) -> Result<()> {
-            let (addr, guard) = self.buffer_ptr(name, offset)?;
-            guards.push(guard);
-            args.push(KernelArg::Ptr(addr));
+        fn push_ptr(&self, args: &mut Vec<KernelArg>, name: &str, offset: u64) -> Result<()> {
+            args.push(KernelArg::Ptr(self.buffer_ptr(name, offset)?));
+            Ok(())
+        }
+
+        /// Trailing `(frame_scalars, dynamic)` args shared by the
+        /// position-dependent kernels.
+        fn push_dynamic(&self, args: &mut Vec<KernelArg>, dynamic: bool) -> Result<()> {
+            self.push_ptr(args, FRAME_SCALARS_BUFFER, 0)?;
+            args.push(KernelArg::I32(dynamic as i32));
             Ok(())
         }
 
@@ -2716,7 +3071,6 @@ mod executor {
                 .backend
                 .function(kernel)
                 .ok_or_else(|| CudaError::Driver(format!("kernel {kernel} not loaded")))?;
-            let mut guards: Vec<SyncOnDrop<'_>> = Vec::new();
             let mut args: Vec<KernelArg> = Vec::new();
             match &launch.args {
                 LaunchArgs::Matvec {
@@ -2730,9 +3084,9 @@ mod executor {
                     row_bytes,
                     ..
                 } => {
-                    self.push_ptr(&mut guards, &mut args, weights, 0)?;
-                    self.push_ptr(&mut guards, &mut args, x, *x_off)?;
-                    self.push_ptr(&mut guards, &mut args, y, *y_off)?;
+                    self.push_ptr(&mut args, weights, 0)?;
+                    self.push_ptr(&mut args, x, *x_off)?;
+                    self.push_ptr(&mut args, y, *y_off)?;
                     args.push(KernelArg::I32(*out_dim as i32));
                     args.push(KernelArg::I32(*in_dim as i32));
                     args.push(KernelArg::I32(*row_bytes as i32));
@@ -2744,9 +3098,9 @@ mod executor {
                     dim,
                     eps,
                 } => {
-                    self.push_ptr(&mut guards, &mut args, x, 0)?;
-                    self.push_ptr(&mut guards, &mut args, gamma, 0)?;
-                    self.push_ptr(&mut guards, &mut args, y, 0)?;
+                    self.push_ptr(&mut args, x, 0)?;
+                    self.push_ptr(&mut args, gamma, 0)?;
+                    self.push_ptr(&mut args, y, 0)?;
                     args.push(KernelArg::I32(1));
                     args.push(KernelArg::I32(*dim as i32));
                     args.push(KernelArg::F32(*eps));
@@ -2757,12 +3111,14 @@ mod executor {
                     head_dim,
                     position,
                     theta,
+                    dynamic,
                 } => {
-                    self.push_ptr(&mut guards, &mut args, x, 0)?;
+                    self.push_ptr(&mut args, x, 0)?;
                     args.push(KernelArg::I32(*num_heads as i32));
                     args.push(KernelArg::I32(*head_dim as i32));
                     args.push(KernelArg::I32(*position as i32));
                     args.push(KernelArg::F32(*theta));
+                    self.push_dynamic(&mut args, *dynamic)?;
                 }
                 LaunchArgs::KvWrite {
                     qkv,
@@ -2777,15 +3133,18 @@ mod executor {
                     slot,
                     k_off,
                     v_off,
+                    dynamic,
                     ..
                 } => {
                     // kv_write / kv_write_f16: (qkv, k, v, dim,
-                    // head_dim, capacity, slot, k_off, v_off).
+                    // head_dim, capacity, slot, k_off, v_off,
+                    // frame_scalars, dynamic).
                     // kv_write_q8: (qkv, k, v, k_scale, v_scale,
-                    // head_dim, capacity, slot, k_off, v_off).
-                    self.push_ptr(&mut guards, &mut args, qkv, 0)?;
-                    self.push_ptr(&mut guards, &mut args, k_cache, 0)?;
-                    self.push_ptr(&mut guards, &mut args, v_cache, 0)?;
+                    // head_dim, capacity, slot, k_off, v_off,
+                    // frame_scalars, dynamic).
+                    self.push_ptr(&mut args, qkv, 0)?;
+                    self.push_ptr(&mut args, k_cache, 0)?;
+                    self.push_ptr(&mut args, v_cache, 0)?;
                     if *storage == KvStorage::Q8 {
                         let (ks, vs) = match (k_scale, v_scale) {
                             (Some(ks), Some(vs)) => (ks, vs),
@@ -2795,8 +3154,8 @@ mod executor {
                                 ))
                             }
                         };
-                        self.push_ptr(&mut guards, &mut args, ks, 0)?;
-                        self.push_ptr(&mut guards, &mut args, vs, 0)?;
+                        self.push_ptr(&mut args, ks, 0)?;
+                        self.push_ptr(&mut args, vs, 0)?;
                         for v in [head_dim, capacity, slot, k_off, v_off] {
                             args.push(KernelArg::I32(*v as i32));
                         }
@@ -2805,6 +3164,7 @@ mod executor {
                             args.push(KernelArg::I32(*v as i32));
                         }
                     }
+                    self.push_dynamic(&mut args, *dynamic)?;
                 }
                 LaunchArgs::Attention {
                     q,
@@ -2822,15 +3182,17 @@ mod executor {
                     seq_len,
                     start_pos,
                     scale,
+                    dynamic,
                 } => {
                     // decode_attention_split (f32): (q, k, v, out,
-                    // partials, ..., splits). Legacy f32 via
-                    // MOSHI_CUDA_ATTN=legacy: (q, k, v, out, ...).
-                    // decode_attention_q8: (q, k, v, k_scale,
-                    // v_scale, out, ...).
-                    self.push_ptr(&mut guards, &mut args, q, 0)?;
-                    self.push_ptr(&mut guards, &mut args, k_cache, 0)?;
-                    self.push_ptr(&mut guards, &mut args, v_cache, 0)?;
+                    // partials, ..., scale, splits, frame_scalars,
+                    // dynamic). Legacy f32 via
+                    // MOSHI_CUDA_ATTN=legacy / f16 / q8: same minus
+                    // partials/splits (q8 adds k_scale, v_scale
+                    // before out).
+                    self.push_ptr(&mut args, q, 0)?;
+                    self.push_ptr(&mut args, k_cache, 0)?;
+                    self.push_ptr(&mut args, v_cache, 0)?;
                     if *storage == KvStorage::Q8 {
                         let (ks, vs) = match (k_scale, v_scale) {
                             (Some(ks), Some(vs)) => (ks, vs),
@@ -2840,13 +3202,13 @@ mod executor {
                                 ))
                             }
                         };
-                        self.push_ptr(&mut guards, &mut args, ks, 0)?;
-                        self.push_ptr(&mut guards, &mut args, vs, 0)?;
+                        self.push_ptr(&mut args, ks, 0)?;
+                        self.push_ptr(&mut args, vs, 0)?;
                     }
-                    self.push_ptr(&mut guards, &mut args, out, 0)?;
+                    self.push_ptr(&mut args, out, 0)?;
                     let split = *storage == KvStorage::F32 && !self.legacy_attn;
                     if split {
-                        self.push_ptr(&mut guards, &mut args, partials, 0)?;
+                        self.push_ptr(&mut args, partials, 0)?;
                     }
                     for v in [num_heads, head_dim, capacity, seq_len, start_pos] {
                         args.push(KernelArg::I32(*v as i32));
@@ -2855,6 +3217,7 @@ mod executor {
                     if split {
                         args.push(KernelArg::I32(*splits as i32));
                     }
+                    self.push_dynamic(&mut args, *dynamic)?;
                 }
                 LaunchArgs::SiluMul {
                     gate,
@@ -2864,15 +3227,15 @@ mod executor {
                     out,
                     n,
                 } => {
-                    self.push_ptr(&mut guards, &mut args, gate, *gate_off)?;
-                    self.push_ptr(&mut guards, &mut args, up, *up_off)?;
-                    self.push_ptr(&mut guards, &mut args, out, 0)?;
+                    self.push_ptr(&mut args, gate, *gate_off)?;
+                    self.push_ptr(&mut args, up, *up_off)?;
+                    self.push_ptr(&mut args, out, 0)?;
                     args.push(KernelArg::I32(*n as i32));
                 }
                 LaunchArgs::ResidualAdd { a, b, out, n } => {
-                    self.push_ptr(&mut guards, &mut args, a, 0)?;
-                    self.push_ptr(&mut guards, &mut args, b, 0)?;
-                    self.push_ptr(&mut guards, &mut args, out, 0)?;
+                    self.push_ptr(&mut args, a, 0)?;
+                    self.push_ptr(&mut args, b, 0)?;
+                    self.push_ptr(&mut args, out, 0)?;
                     args.push(KernelArg::I32(*n as i32));
                 }
                 LaunchArgs::ResidualRmsNorm {
@@ -2884,11 +3247,11 @@ mod executor {
                     dim,
                     eps,
                 } => {
-                    self.push_ptr(&mut guards, &mut args, a, 0)?;
-                    self.push_ptr(&mut guards, &mut args, b, 0)?;
-                    self.push_ptr(&mut guards, &mut args, gamma, 0)?;
-                    self.push_ptr(&mut guards, &mut args, res, 0)?;
-                    self.push_ptr(&mut guards, &mut args, normed, 0)?;
+                    self.push_ptr(&mut args, a, 0)?;
+                    self.push_ptr(&mut args, b, 0)?;
+                    self.push_ptr(&mut args, gamma, 0)?;
+                    self.push_ptr(&mut args, res, 0)?;
+                    self.push_ptr(&mut args, normed, 0)?;
                     args.push(KernelArg::I32(*dim as i32));
                     args.push(KernelArg::F32(*eps));
                 }
@@ -2902,14 +3265,16 @@ mod executor {
                     slot,
                     position,
                     theta,
+                    dynamic,
                 } => {
-                    self.push_ptr(&mut guards, &mut args, qkv, 0)?;
-                    self.push_ptr(&mut guards, &mut args, k_cache, 0)?;
-                    self.push_ptr(&mut guards, &mut args, v_cache, 0)?;
+                    self.push_ptr(&mut args, qkv, 0)?;
+                    self.push_ptr(&mut args, k_cache, 0)?;
+                    self.push_ptr(&mut args, v_cache, 0)?;
                     for v in [dim, head_dim, capacity, slot, position] {
                         args.push(KernelArg::I32(*v as i32));
                     }
                     args.push(KernelArg::F32(*theta));
+                    self.push_dynamic(&mut args, *dynamic)?;
                 }
                 LaunchArgs::EmbedGatherQ8 {
                     tables,
@@ -2922,21 +3287,25 @@ mod executor {
                     row_bytes,
                     token_off,
                     add_proj,
-                    forced_token,
+                    forced_pad_token,
                     ..
                 } => {
-                    self.push_ptr(&mut guards, &mut args, tables, 0)?;
-                    self.push_ptr(&mut guards, &mut args, tokens, 0)?;
-                    self.push_ptr(&mut guards, &mut args, offsets, 0)?;
-                    self.push_ptr(&mut guards, &mut args, proj, 0)?;
-                    self.push_ptr(&mut guards, &mut args, out, 0)?;
+                    self.push_ptr(&mut args, tables, 0)?;
+                    self.push_ptr(&mut args, tokens, 0)?;
+                    self.push_ptr(&mut args, offsets, 0)?;
+                    self.push_ptr(&mut args, proj, 0)?;
+                    self.push_ptr(&mut args, out, 0)?;
                     for v in [dim, num_streams, row_bytes, token_off] {
                         args.push(KernelArg::I32(*v as i32));
                     }
                     args.push(KernelArg::I32(*add_proj as i32));
                     args.push(KernelArg::I32(
-                        forced_token.map(|t| t as i32 + 1).unwrap_or(0),
+                        forced_pad_token.map(|t| t as i32 + 1).unwrap_or(0),
                     ));
+                    // Dynamic iff this slice has a forced-pad
+                    // token: the kernel gates it on
+                    // frame_scalars.forced_pad.
+                    self.push_dynamic(&mut args, forced_pad_token.is_some())?;
                 }
                 LaunchArgs::Sample {
                     logits,
@@ -2951,14 +3320,14 @@ mod executor {
                     top_p,
                 } => {
                     if launch.args.is_greedy_sample() {
-                        self.push_ptr(&mut guards, &mut args, logits, *logits_off)?;
-                        self.push_ptr(&mut guards, &mut args, token_out, *token_off)?;
+                        self.push_ptr(&mut args, logits, *logits_off)?;
+                        self.push_ptr(&mut args, token_out, *token_off)?;
                         args.push(KernelArg::I32(*n as i32));
                     } else {
-                        self.push_ptr(&mut guards, &mut args, logits, 0)?;
-                        self.push_ptr(&mut guards, &mut args, scratch, 0)?;
-                        self.push_ptr(&mut guards, &mut args, token_out, 0)?;
-                        self.push_ptr(&mut guards, &mut args, rng_state, 0)?;
+                        self.push_ptr(&mut args, logits, 0)?;
+                        self.push_ptr(&mut args, scratch, 0)?;
+                        self.push_ptr(&mut args, token_out, 0)?;
+                        self.push_ptr(&mut args, rng_state, 0)?;
                         args.push(KernelArg::I32(*n as i32));
                         args.push(KernelArg::I32(*logits_off as i32));
                         args.push(KernelArg::I32(*token_off as i32));
@@ -2986,7 +3355,7 @@ mod executor {
                     shared_mem_bytes: launch.geometry.shared_mem_bytes,
                 }
             };
-            let mut builder = self.backend.stream.launch_builder(func);
+            let mut builder = self.stream.launch_builder(func);
             for arg in &args {
                 match arg {
                     KernelArg::Ptr(v) => {
@@ -3004,14 +3373,15 @@ mod executor {
             // signatures in kernels.rs (checked per-variant above);
             // every pointer is into a buffer owned by `self` and
             // bounds-checked by LaunchPlan::validate; all launches
-            // share one stream, so execution order is plan order;
-            // `args` and `guards` outlive the submission.
+            // share one stream, so execution order is plan order
+            // (also inside graph capture, where the same addresses
+            // are baked into graph nodes); `args` outlives the
+            // submission.
             unsafe {
                 builder
                     .launch(cfg)
                     .map_err(|e| drv(&format!("launch {} ({kernel})", launch.label), e))?;
             }
-            drop(guards);
             Ok(())
         }
     }
@@ -3021,7 +3391,7 @@ mod executor {
     }
 
     fn upload_u32(
-        backend: &CudaBackend,
+        stream: &Arc<CudaStream>,
         buffers: &mut HashMap<String, DevBuf>,
         name: &str,
         values: &[u32],
@@ -3029,8 +3399,7 @@ mod executor {
         match buffers.get_mut(name) {
             Some(DevBuf::U32(slice)) => {
                 let mut view = slice.slice_mut(0..values.len());
-                backend
-                    .stream
+                stream
                     .memcpy_htod(values, &mut view)
                     .map_err(|e| drv(&format!("upload {name}"), e))
             }
@@ -3067,9 +3436,39 @@ mod executor {
                     .all(|v| v.is_finite() && *v == 0.0));
                 assert_eq!(aligned.is_some(), frame >= 2);
             }
+            // CUDA graphs (default on): frame 0 warmup (plain),
+            // frame 1 capture+replay, frames 2.. replay.
+            let status = fwd.graph_status();
+            assert!(status.enabled, "graphs default on: {status:?}");
+            assert!(status.captured, "graph captured by frame 1: {status:?}");
+            assert!(!status.capture_failed, "{status:?}");
+            assert_eq!(status.launches, 3, "frames 1..4 replay: {status:?}");
             fwd.reset().expect("reset");
             let (out, _) = fwd.step(&[64; 8], false).expect("step after reset");
             assert_eq!(out.position, 0);
+            // Graph survives reset (scalars/RNG re-uploaded outside).
+            assert_eq!(fwd.graph_status().launches, 4);
+            assert_eq!(out.text_token, 0);
+        }
+
+        /// Hardware gate (L4): graphs explicitly off = plain
+        /// launches every frame, same tokens.
+        #[test]
+        #[ignore = "needs a real NVIDIA GPU"]
+        fn cuda_forward_graphs_off_steps() {
+            let config = CudaForwardConfig::medium(QuantKind::Q8_0);
+            let mut fwd = CudaForward::new(0, config, FrameSampling::default(), &mut ZeroWeights)
+                .expect("CudaForward on GPU");
+            fwd.set_graphs_enabled(false);
+            for _ in 0..3 {
+                let (out, _) = fwd.step(&[64; 8], false).expect("step");
+                assert_eq!(out.text_token, 0);
+            }
+            let status = fwd.graph_status();
+            assert!(
+                !status.enabled && !status.captured && status.launches == 0,
+                "{status:?}"
+            );
         }
 
         /// Hardware gate (L4): every KV storage mode steps the
@@ -3270,12 +3669,12 @@ mod tests {
             LaunchArgs::EmbedGatherQ8 {
                 token_off,
                 add_proj,
-                forced_token,
+                forced_pad_token,
                 num_streams,
                 ..
             } => {
                 assert_eq!((*token_off, *add_proj, *num_streams), (0, true, 1));
-                assert_eq!(*forced_token, None, "slice 0 never forced");
+                assert_eq!(*forced_pad_token, None, "slice 0 never forced");
             }
             other => panic!("embed_add args: {other:?}"),
         }
@@ -3291,7 +3690,7 @@ mod tests {
                 num_streams,
                 token_off,
                 add_proj,
-                forced_token,
+                forced_pad_token,
                 dim,
                 ..
             } => {
@@ -3299,7 +3698,7 @@ mod tests {
                     (*num_streams, *token_off, *add_proj, *dim),
                     (17, 0, false, 4096)
                 );
-                assert_eq!(*forced_token, None);
+                assert_eq!(*forced_pad_token, None);
             }
             other => panic!("embed_sum args: {other:?}"),
         }
@@ -3340,32 +3739,19 @@ mod tests {
 
     #[test]
     fn dynamic_scalars_position_and_forced_pad() {
-        // Position 0 (warmup): slices 2.. forced to audio pad 2048;
-        // slice 1 embeds slice 0 sampled token (upstream).
+        // The launch list is position-independent (one captured
+        // CUDA graph serves every frame): plans at warmup, steady
+        // state, full ring, and past wrap have identical launches
+        // (args + geometry) and buffers; only frame_scalars moves.
         let plan0 = stock_plan(QuantKind::Q8_0, 0);
-        let forced: Vec<Option<u32>> = plan0
-            .launches
-            .iter()
-            .filter(|l| l.label == "embed_add")
-            .map(|l| match &l.args {
-                LaunchArgs::EmbedGatherQ8 { forced_token, .. } => *forced_token,
-                _ => unreachable!(),
-            })
-            .collect();
-        assert_eq!(forced[0], None);
-        assert_eq!(forced[1], None);
-        assert!(forced[2..].iter().all(|f| *f == Some(2048)));
-        // Position 2 = acoustic_delay: warmup over.
-        let plan2 = stock_plan(QuantKind::Q8_0, 2);
-        assert!(plan2.launches.iter().all(|l| !matches!(
-            &l.args,
-            LaunchArgs::EmbedGatherQ8 {
-                forced_token: Some(_),
-                ..
-            }
-        )));
-        // Temporal KV window: position 5 -> slot 5, seq_len 6, start 0.
-        let attn_at = |plan: &LaunchPlan| match &plan
+        for pos in [1, 2, 5, 3000, 3001, 6002] {
+            let plan = stock_plan(QuantKind::Q8_0, pos);
+            assert_eq!(plan.launches, plan0.launches, "launches differ at {pos}");
+            assert_eq!(plan.buffers.len(), plan0.buffers.len());
+        }
+        // Split-K geometry pinned by capacity (3001 -> 8 splits)
+        // even at position 0, where seq_len = 1.
+        match &plan0
             .launches
             .iter()
             .find(|l| l.label == "attention" && l.stage == Stage::Temporal)
@@ -3373,39 +3759,66 @@ mod tests {
             .args
         {
             LaunchArgs::Attention {
-                seq_len, start_pos, ..
-            } => (*seq_len, *start_pos),
-            _ => unreachable!(),
-        };
-        assert_eq!(attn_at(&plan0), (1, 0));
-        assert_eq!(attn_at(&stock_plan(QuantKind::Q8_0, 5)), (6, 0));
-        // Wrap: capacity 3001, position 3001 -> slot 0, full window
-        // starting at position 1's slot.
-        let wrapped = stock_plan(QuantKind::Q8_0, 3001);
-        assert_eq!(attn_at(&wrapped), (3001, 1));
-        match &wrapped
-            .launches
-            .iter()
-            .find(|l| l.label == "rope_kv_write" && l.stage == Stage::Temporal)
-            .unwrap()
-            .args
-        {
-            LaunchArgs::RopeKvWrite {
-                slot,
-                capacity,
-                position,
-                head_dim,
-                theta,
-                ..
-            } => {
-                assert_eq!(
-                    (*slot, *capacity, *position, *head_dim, *theta),
-                    (0, 3001, 3001, 128, 10000.0)
-                );
-            }
+                splits, dynamic, ..
+            } => assert_eq!((*splits, *dynamic), (8, true)),
             _ => unreachable!(),
         }
-        // Depth KV: slice s writes slot s, attends over s+1.
+        // Forced-pad: slices 2.. always carry the pad token; the
+        // warmup gate is frame_scalars.forced_pad, not the plan.
+        let forced: Vec<Option<u32>> = plan0
+            .launches
+            .iter()
+            .filter(|l| l.label == "embed_add")
+            .map(|l| match &l.args {
+                LaunchArgs::EmbedGatherQ8 {
+                    forced_pad_token, ..
+                } => *forced_pad_token,
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(forced[0], None);
+        assert_eq!(forced[1], None);
+        assert!(forced[2..].iter().all(|f| *f == Some(2048)));
+        // frame_scalars values per position, incl. wrap at 3001.
+        let scalars_at = |pos: usize| stock_plan(QuantKind::Q8_0, pos).frame_scalars;
+        assert_eq!(
+            scalars_at(0),
+            FrameScalars {
+                position: 0,
+                slot: 0,
+                seq_len: 1,
+                start_pos: 0,
+                forced_pad: true,
+            }
+        );
+        // Position 1 still warmup (acoustic_delay = 2); 2 is not.
+        assert!(scalars_at(1).forced_pad);
+        assert!(!scalars_at(2).forced_pad);
+        assert_eq!(scalars_at(5).to_array(), [5, 5, 6, 0, 0]);
+        // Full ring: position 3000 fills slot 3000, window starts 0.
+        assert_eq!(scalars_at(3000).to_array(), [3000, 3000, 3001, 0, 0]);
+        // Wrap: position 3001 -> slot 0, full window from slot 1.
+        assert_eq!(scalars_at(3001).to_array(), [3001, 0, 3001, 1, 0]);
+        assert_eq!(scalars_at(6002).to_array(), [6002, 0, 3001, 3002 % 3001, 0]);
+        // Temporal launches are dynamic; depth launches bake
+        // slice-static scalars (slot = slice, seq_len = slice + 1).
+        for launch in &plan0.launches {
+            let dynamic = match &launch.args {
+                LaunchArgs::Rope { dynamic, .. }
+                | LaunchArgs::KvWrite { dynamic, .. }
+                | LaunchArgs::Attention { dynamic, .. }
+                | LaunchArgs::RopeKvWrite { dynamic, .. } => Some(*dynamic),
+                _ => None,
+            };
+            if let Some(dynamic) = dynamic {
+                assert_eq!(
+                    dynamic,
+                    launch.stage == Stage::Temporal,
+                    "{} dynamic flag",
+                    launch.label
+                );
+            }
+        }
         let depth_attn: Vec<(usize, usize)> = plan0
             .launches
             .iter()
@@ -3418,6 +3831,16 @@ mod tests {
             })
             .collect();
         assert_eq!(depth_attn, (1..=8).map(|s| (s, 0)).collect::<Vec<_>>());
+        // frame_scalars buffer is in the plan (5 u32 words).
+        let buf = plan0.buffer(FRAME_SCALARS_BUFFER).unwrap();
+        assert_eq!((buf.elems, buf.bytes()), (5, 20));
+        // MOSHI_CUDA_GRAPHS parsing: default on.
+        assert!(parse_graphs_env(None));
+        assert!(parse_graphs_env(Some("1")));
+        assert!(parse_graphs_env(Some("on")));
+        for off in ["0", "off", "OFF", "false", "no", " 0 "] {
+            assert!(!parse_graphs_env(Some(off)), "{off}");
+        }
     }
 
     #[test]
@@ -3569,7 +3992,13 @@ mod tests {
         let temporal_elems: u64 = 32 * 3001 * 4096 * 2;
         let depth_elems: u64 = 6 * 8 * 1024 * 2;
         let cases = [
-            (KvStorage::F32, "rope_kv_write", "decode_attention_split", 4u64, 0u64),
+            (
+                KvStorage::F32,
+                "rope_kv_write",
+                "decode_attention_split",
+                4u64,
+                0u64,
+            ),
             (KvStorage::F16, "kv_write_f16", "decode_attention_f16", 2, 0),
             (
                 KvStorage::Q8,

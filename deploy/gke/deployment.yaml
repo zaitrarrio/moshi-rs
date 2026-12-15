@@ -80,8 +80,8 @@ spec:
                 secretKeyRef: { name: moshi, key: auth-token }
             # Never serve synthetic audio from a pod:
             - { name: MOSHI_REQUIRE_REAL, value: "1" }
-            - { name: MOSHI_BACKEND, value: "cpu" } # cuda gated, see README
-            - { name: MOSHI_KV_STORAGE, value: "q8" }
+            - { name: MOSHI_BACKEND, value: "cuda" } # L4-verified 2026-12-15
+            - { name: MOSHI_KV_STORAGE, value: "f32" } # f32 fastest on L4 (packed KV dequant loses)
             # LM weights: q8 (default) = model.q8.gguf in /models.
             # q4k = Q4_K shard directory, CUDA backend only
             # (MOSHI_BACKEND=cuda + --features cuda image); shards
@@ -92,7 +92,13 @@ spec:
             # MOSHI_SHARD_DIR (default /models/shards). Produce a
             # shard set from the Q8 GGUF with:
             #   moshi-cli convert-q4k --in model.q8.gguf --out-dir shards/
-            - { name: MOSHI_WEIGHTS, value: "q8" } # q8|q4k
+            - { name: MOSHI_WEIGHTS, value: "q4k" } # Q4_K shards, CUDA only; set MOSHI_SHARD_BASE_URL below
+            # Pipelined Mimi decode + CUDA graphs: e2e close-out
+            # (docs/CUDA-FORWARD.md). Mimi threads sized for the
+            # 8 vCPU verify host; on g2-standard-4 (4 vCPU) use 3.
+            - { name: MOSHI_PIPELINE, value: "1" }
+            - { name: MOSHI_CUDA_GRAPHS, value: "1" }
+            - { name: MOSHI_MIMI_THREADS, value: "3" }
             # - { name: MOSHI_SHARD_DIR, value: "/models/shards" }
             # - { name: MOSHI_SHARD_BASE_URL, value: "https://.../moshika-q4k/" }
             # - { name: MOSHI_SHARD_VERIFY_SHA256, value: "1" } # default on

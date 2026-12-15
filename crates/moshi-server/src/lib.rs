@@ -19,6 +19,20 @@
 //! ~87-93 ms > 80 ms budget — near-realtime, not realtime, until
 //! Q4_K / kernel tuning lands. Mimi encode/decode still CPU.
 //!
+//! Pipeline (default on for real/CUDA engines, `MOSHI_PIPELINE=0`
+//! disables): the session thread runs read -> Mimi encode ->
+//! transformer step, then hands the aligned audio tokens to a
+//! decode worker thread (bounded queue, capacity 2) and
+//! immediately reads/encodes the next frame while the worker
+//! Mimi-decodes and writes the previous one. Decode of frame N
+//! starts as soon as step N finishes, so the pipeline adds no
+//! frame of latency — it only overlaps decode(N) with
+//! encode+step(N+1), taking Mimi decode (~18 ms measured) off the
+//! critical path. Both Mimi halves dispatch into the same global
+//! pool (dispatch lock serializes them, no oversubscription), so
+//! size `MOSHI_MIMI_THREADS` for one direction (e.g. 7 on 8 vCPU),
+//! not double. The tiny synthetic engine stays sequential.
+//!
 //! Weights selection: `MOSHI_WEIGHTS=q8` (default, unchanged: the
 //! Q8 GGUF at `<MOSHI_MODEL_DIR>/model.q8.gguf`, CPU or CUDA) or
 //! `MOSHI_WEIGHTS=q4k` (CUDA backend only: Q4_K shard directory at
@@ -38,11 +52,12 @@ use moshi_core::kv::KvStorage;
 use moshi_core::model::{GgufWeights, MoshiModel};
 use moshi_core::sha256::Sha256;
 use moshi_core::{DuplexEngine, MoshiConfig};
-use moshi_mimi::{Mimi, MimiConfig};
+use moshi_mimi::{Mimi, MimiConfig, MimiDecoder, MimiEncoder};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -103,6 +118,10 @@ pub struct Config {
     /// always verified as they land; this covers pre-mounted shards
     /// and re-checks downloaded ones.
     pub shard_verify_sha256: bool,
+    /// Overlap Mimi decode with the next frame's encode+step on a
+    /// worker thread (`MOSHI_PIPELINE`, default on; real/CUDA
+    /// engines only — tiny stays sequential either way).
+    pub pipeline: bool,
 }
 
 impl Config {
@@ -144,6 +163,13 @@ impl Config {
                     .as_str(),
                 "0" | "false" | "no"
             ),
+            pipeline: !matches!(
+                env_or("MOSHI_PIPELINE", "1")
+                    .trim()
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "0" | "false" | "no"
+            ),
         })
     }
 }
@@ -153,17 +179,36 @@ fn env_or(k: &str, d: &str) -> String {
 }
 
 // ---------------------------------------------------------------- metrics
+/// Pipeline stage whose wall time is summed in [`Metrics`].
+#[derive(Debug, Clone, Copy)]
+pub enum Stage {
+    Encode,
+    Step,
+    Decode,
+}
+
 #[derive(Default)]
 pub struct Metrics {
     pub frames_in: AtomicU64,
     pub frames_out: AtomicU64,
-    pub frames_dropped: AtomicU64, // input arrived while >2 frames behind
+    pub frames_dropped: AtomicU64, // input >2 frames behind, or decode queue full
+    /// Subset of `frames_dropped`: aligned tokens dropped because
+    /// the bounded decode queue was full (pipeline overload).
+    pub decode_dropped: AtomicU64,
     pub sessions_total: AtomicU64,
     pub sessions_rejected_busy: AtomicU64,
     pub sessions_rejected_drain: AtomicU64,
-    /// Buckets: <=10,25,40,60,80,120,200,500,>500 ms frame compute.
+    /// Buckets: <=10,25,40,60,80,120,200,500,>500 ms. Per output
+    /// frame end-to-end latency: input frame arrival -> audio
+    /// frame written (sequential path: same span, since compute
+    /// and write happen inline).
     pub frame_ms_buckets: [AtomicU64; 9],
     pub frame_ms_sum: AtomicU64,
+    /// Per-stage wall-time sums (microseconds; rendered as ms)
+    /// and counts: [encode, step, decode]. Decode counts only
+    /// real token decodes, not pad-silence frames.
+    pub stage_us_sum: [AtomicU64; 3],
+    pub stage_count: [AtomicU64; 3],
 }
 impl Metrics {
     pub fn record_frame_ms(&self, ms: u64) {
@@ -171,6 +216,15 @@ impl Metrics {
         let idx = edges.iter().position(|&e| ms <= e).unwrap_or(8);
         self.frame_ms_buckets[idx].fetch_add(1, Ordering::Relaxed);
         self.frame_ms_sum.fetch_add(ms, Ordering::Relaxed);
+    }
+    pub fn record_stage(&self, stage: Stage, dur: Duration) {
+        let idx = match stage {
+            Stage::Encode => 0,
+            Stage::Step => 1,
+            Stage::Decode => 2,
+        };
+        self.stage_us_sum[idx].fetch_add(dur.as_micros() as u64, Ordering::Relaxed);
+        self.stage_count[idx].fetch_add(1, Ordering::Relaxed);
     }
     pub fn render(&self) -> String {
         let mut s = String::new();
@@ -195,6 +249,17 @@ impl Metrics {
         }
         s += &format!("moshi_frame_ms_sum {}\n", g(&self.frame_ms_sum));
         s += &format!("moshi_frame_ms_count {}\n", cum);
+        s += &format!("moshi_decode_dropped_total {}\n", g(&self.decode_dropped));
+        for (i, stage) in ["encode", "step", "decode"].iter().enumerate() {
+            s += &format!(
+                "moshi_stage_ms_sum{{stage=\"{stage}\"}} {:.3}\n",
+                g(&self.stage_us_sum[i]) as f64 / 1000.0
+            );
+            s += &format!(
+                "moshi_stage_count{{stage=\"{stage}\"}} {}\n",
+                g(&self.stage_count[i])
+            );
+        }
         s
     }
 }
@@ -503,7 +568,11 @@ pub fn ensure_shards(cfg: &Config) -> Result<bool, String> {
 pub enum Engine {
     Real {
         model: MoshiModel<GgufWeights<MmapGguf>>,
-        mimi: Mimi,
+        enc: MimiEncoder,
+        /// `None` only while a session's decode worker owns it
+        /// (or if that worker was lost — then sessions error
+        /// loudly rather than serving without a decoder).
+        dec: Option<MimiDecoder>,
         detok: Option<Detokenizer>,
         detok_pending: Vec<u8>,
     },
@@ -513,7 +582,9 @@ pub enum Engine {
     #[cfg(feature = "cuda")]
     Cuda {
         fwd: moshi_backend_cuda::forward::CudaForward,
-        mimi: Mimi,
+        enc: MimiEncoder,
+        /// See `Real::dec`.
+        dec: Option<MimiDecoder>,
         detok: Option<Detokenizer>,
         detok_pending: Vec<u8>,
         /// `real-weights-cuda` (Q8 GGUF) or `real-weights-cuda-q4k`
@@ -616,9 +687,11 @@ impl Engine {
                     );
                     let mimi = Mimi::load_safetensors(MimiConfig::v0_1(8), &mimi_path)
                         .map_err(|e| format!("mimi: {e}"))?;
+                    let (enc, dec) = mimi.split();
                     return Ok(Engine::Cuda {
                         fwd,
-                        mimi,
+                        enc,
+                        dec: Some(dec),
                         detok: Self::load_detok(cfg)?,
                         detok_pending: Vec::new(),
                         kind: "real-weights-cuda-q4k",
@@ -671,9 +744,11 @@ impl Engine {
                 );
                 let mimi = Mimi::load_safetensors(MimiConfig::v0_1(8), &mimi_path)
                     .map_err(|e| format!("mimi: {e}"))?;
+                let (enc, dec) = mimi.split();
                 return Ok(Engine::Cuda {
                     fwd,
-                    mimi,
+                    enc,
+                    dec: Some(dec),
                     detok: Self::load_detok(cfg)?,
                     detok_pending: Vec::new(),
                     kind: "real-weights-cuda",
@@ -702,9 +777,11 @@ impl Engine {
             );
             let mimi = Mimi::load_safetensors(MimiConfig::v0_1(8), &mimi_path)
                 .map_err(|e| format!("mimi: {e}"))?;
+            let (enc, dec) = mimi.split();
             Ok(Engine::Real {
                 model,
-                mimi,
+                enc,
+                dec: Some(dec),
                 detok: Self::load_detok(cfg)?,
                 detok_pending: Vec::new(),
             })
@@ -725,106 +802,184 @@ impl Engine {
         match self {
             Engine::Real {
                 model,
-                mimi,
+                enc,
+                dec,
                 detok_pending,
                 ..
             } => {
                 model.reset(seed);
-                mimi.reset();
+                enc.reset();
+                if let Some(dec) = dec {
+                    dec.reset();
+                }
                 detok_pending.clear();
             }
             Engine::Tiny { inner } => inner.reset(),
             #[cfg(feature = "cuda")]
             Engine::Cuda {
                 fwd,
-                mimi,
+                enc,
+                dec,
                 detok_pending,
                 ..
             } => {
                 if let Err(e) = fwd.reset() {
                     log("cuda_reset_error", &[("error", &e.to_string())]);
                 }
-                mimi.reset();
+                enc.reset();
+                if let Some(dec) = dec {
+                    dec.reset();
+                }
                 detok_pending.clear();
             }
         }
     }
 
-    pub fn push_frame(&mut self, pcm: &[f32]) -> Result<FrameResult, String> {
+    /// Real/CUDA engines can pipeline (split Mimi halves); the
+    /// tiny synthetic engine is sequential-only.
+    pub fn pipeline_capable(&self) -> bool {
+        !matches!(self, Engine::Tiny { .. })
+    }
+
+    /// Hand the Mimi decoder to a session decode worker. Must be
+    /// returned via [`Engine::return_decoder`] when the worker
+    /// joins; `None` for tiny or if already taken/lost.
+    pub fn take_decoder(&mut self) -> Option<MimiDecoder> {
         match self {
-            Engine::Tiny { inner } => {
-                let out = inner.push_frame(pcm);
-                Ok(FrameResult {
-                    pcm: out.pcm,
-                    text_token: out.text_token,
-                    text: String::new(),
-                    audio_tokens: out.audio_tokens,
-                })
-            }
+            Engine::Real { dec, .. } => dec.take(),
+            Engine::Tiny { .. } => None,
             #[cfg(feature = "cuda")]
-            Engine::Cuda {
-                fwd,
-                mimi,
+            Engine::Cuda { dec, .. } => dec.take(),
+        }
+    }
+
+    pub fn return_decoder(&mut self, decoder: MimiDecoder) {
+        match self {
+            Engine::Real { dec, .. } => *dec = Some(decoder),
+            Engine::Tiny { .. } => {}
+            #[cfg(feature = "cuda")]
+            Engine::Cuda { dec, .. } => *dec = Some(decoder),
+        }
+    }
+
+    /// Stage 1: Mimi-encode one input frame to user tokens.
+    pub fn encode(&mut self, pcm: &[f32]) -> Result<Vec<u32>, String> {
+        match self {
+            Engine::Real { enc, .. } => Ok(enc.encode_frame(pcm)),
+            Engine::Tiny { .. } => Err("tiny engine has no split stages".into()),
+            #[cfg(feature = "cuda")]
+            Engine::Cuda { enc, .. } => Ok(enc.encode_frame(pcm)),
+        }
+    }
+
+    /// Stage 2: transformer step. Delay alignment (acoustic_delay
+    /// = 2) is handled inside `model.step`/`fwd.step` exactly as
+    /// before: `aligned` is `None` while the delay line fills.
+    pub fn step(&mut self, user_tokens: &[u32]) -> Result<StepResult, String> {
+        match self {
+            Engine::Real {
+                model,
                 detok,
                 detok_pending,
                 ..
             } => {
-                let user_tokens = mimi.encode_frame(pcm);
-                let (out, aligned) = fwd.step(&user_tokens, false).map_err(|e| e.to_string())?;
-                let (pcm_out, audio_tokens) = match &aligned {
-                    Some(toks) => (mimi.decode_frame(toks), toks.clone()),
-                    None => (vec![0.0; FRAME_SAMPLES], vec![2048; 8]),
-                };
-                let text = match (detok, out.text_token) {
-                    (Some(d), t) if t != 3 => {
-                        let mut s = StreamingDetokenizer::new(d);
-                        s.set_pending(std::mem::take(detok_pending));
-                        let text = s.push(t);
-                        *detok_pending = s.take_pending();
-                        text
-                    }
-                    _ => String::new(),
-                };
-                Ok(FrameResult {
-                    pcm: pcm_out,
-                    text_token: (out.text_token != 3).then_some(out.text_token),
+                let step = model.step(user_tokens).map_err(|e| e.to_string())?;
+                let (text_token, text) = detokenize(detok, detok_pending, step.text_token);
+                Ok(StepResult {
+                    text_token,
                     text,
-                    audio_tokens,
+                    aligned: step.aligned_audio_tokens,
                 })
             }
-            Engine::Real {
-                model,
-                mimi,
+            Engine::Tiny { .. } => Err("tiny engine has no split stages".into()),
+            #[cfg(feature = "cuda")]
+            Engine::Cuda {
+                fwd,
                 detok,
                 detok_pending,
+                ..
             } => {
-                let user_tokens = mimi.encode_frame(pcm);
-                let step = model.step(&user_tokens).map_err(|e| e.to_string())?;
-                let (pcm_out, audio_tokens) = match &step.aligned_audio_tokens {
-                    Some(toks) => (mimi.decode_frame(toks), toks.clone()),
-                    // Delay line filling (first acoustic_delay frames):
-                    // silence, tokens are pad.
-                    None => (vec![0.0; FRAME_SAMPLES], vec![2048; 8]),
-                };
-                let text = match (detok, step.text_token) {
-                    (Some(d), t) if t != 3 => {
-                        let mut s = StreamingDetokenizer::new(d);
-                        s.set_pending(std::mem::take(detok_pending));
-                        let out = s.push(t);
-                        *detok_pending = s.take_pending();
-                        out
-                    }
-                    _ => String::new(),
-                };
-                Ok(FrameResult {
-                    pcm: pcm_out,
-                    text_token: (step.text_token != 3).then_some(step.text_token),
+                let (out, aligned) = fwd.step(user_tokens, false).map_err(|e| e.to_string())?;
+                let (text_token, text) = detokenize(detok, detok_pending, out.text_token);
+                Ok(StepResult {
+                    text_token,
                     text,
-                    audio_tokens,
+                    aligned,
                 })
             }
         }
     }
+
+    /// Stage 3 (sequential path): Mimi-decode aligned tokens.
+    /// `None` (delay line filling) is pad silence and must NOT
+    /// advance decoder state — preserved from the original loop.
+    pub fn decode(&mut self, aligned: Option<&[u32]>) -> Result<Vec<f32>, String> {
+        let Some(tokens) = aligned else {
+            return Ok(vec![0.0; FRAME_SAMPLES]);
+        };
+        let dec = match self {
+            Engine::Real { dec, .. } => dec.as_mut(),
+            Engine::Tiny { .. } => return Err("tiny engine has no split stages".into()),
+            #[cfg(feature = "cuda")]
+            Engine::Cuda { dec, .. } => dec.as_mut(),
+        };
+        dec.map(|d| d.decode_frame(tokens))
+            .ok_or_else(|| "mimi decoder missing (decode worker lost?)".to_string())
+    }
+
+    /// Sequential whole frame (warmup, tiny engine, pipeline-off
+    /// fallback semantics). Real/CUDA go through the same stages
+    /// the pipeline uses, in order, on this thread.
+    pub fn push_frame(&mut self, pcm: &[f32]) -> Result<FrameResult, String> {
+        if let Engine::Tiny { inner } = self {
+            let out = inner.push_frame(pcm);
+            return Ok(FrameResult {
+                pcm: out.pcm,
+                text_token: out.text_token,
+                text: String::new(),
+                audio_tokens: out.audio_tokens,
+            });
+        }
+        let user_tokens = self.encode(pcm)?;
+        let step = self.step(&user_tokens)?;
+        let audio_tokens = step.aligned.clone().unwrap_or_else(|| vec![2048; 8]);
+        let pcm_out = self.decode(step.aligned.as_deref())?;
+        Ok(FrameResult {
+            pcm: pcm_out,
+            text_token: step.text_token,
+            text: step.text,
+            audio_tokens,
+        })
+    }
+}
+
+/// Output of [`Engine::step`]: text side plus the delay-aligned
+/// audio tokens to decode (`None` = pad silence, no decode call).
+pub struct StepResult {
+    pub text_token: Option<u32>,
+    pub text: String,
+    pub aligned: Option<Vec<u32>>,
+}
+
+/// Text pad token (3) yields no event; other tokens stream through
+/// the detokenizer with its pending-byte state carried across
+/// frames. Unchanged from the original sequential loop.
+fn detokenize(
+    detok: &mut Option<Detokenizer>,
+    detok_pending: &mut Vec<u8>,
+    token: u32,
+) -> (Option<u32>, String) {
+    let text = match (detok.as_ref(), token) {
+        (Some(d), t) if t != 3 => {
+            let mut s = StreamingDetokenizer::new(d);
+            s.set_pending(std::mem::take(detok_pending));
+            let out = s.push(t);
+            *detok_pending = s.take_pending();
+            out
+        }
+        _ => String::new(),
+    };
+    ((token != 3).then_some(token), text)
 }
 
 // ---------------------------------------------------------------- server
@@ -833,7 +988,7 @@ pub struct Shared {
     pub ready: AtomicBool,
     pub draining: AtomicBool,
     pub busy: AtomicBool,
-    pub metrics: Metrics,
+    pub metrics: Arc<Metrics>,
     pub engine_kind: Mutex<&'static str>,
 }
 
@@ -902,7 +1057,7 @@ pub fn serve(cfg: Config) -> Result<(), String> {
         ready: AtomicBool::new(true),
         draining: AtomicBool::new(false),
         busy: AtomicBool::new(false),
-        metrics: Metrics::default(),
+        metrics: Arc::new(Metrics::default()),
     });
     unsafe {
         libc::signal(libc::SIGTERM, on_sigterm as *const () as usize);
@@ -1064,6 +1219,95 @@ fn handle_conn(
     }
 }
 
+/// Frame-atomic WS writer shared by the session thread (text
+/// events, pong, end) and the decode worker (binary audio): the
+/// lock is held across header+payload+flush of one frame, so
+/// frames from the two threads can interleave only at frame
+/// boundaries. The reader stays on the session thread.
+type SharedWriter = Arc<Mutex<TcpStream>>;
+
+fn write_ws(writer: &SharedWriter, opcode: u8, payload: &[u8]) -> std::io::Result<()> {
+    let mut w = writer.lock().unwrap();
+    ws::write_frame(&mut *w, opcode, payload)
+}
+
+enum DecodeKind {
+    Tokens(Vec<u32>),
+    /// Delay-line pad frame: written as silence WITHOUT calling
+    /// decode, so decoder state does not advance (as sequential).
+    Silence,
+}
+
+struct DecodeJob {
+    kind: DecodeKind,
+    /// Input-frame arrival, for end-to-end latency accounting.
+    arrival: Instant,
+}
+
+/// Decode worker body, generic over the decode/write closures so
+/// ordering is unit-testable without a network or real weights.
+/// Single worker + FIFO channel = audio frames leave in enqueue
+/// order. Runs until the sender is dropped (queue drained).
+fn decode_loop<D, W>(
+    rx: Receiver<DecodeJob>,
+    mut decode: D,
+    mut write: W,
+    metrics: &Metrics,
+) -> Result<(), String>
+where
+    D: FnMut(&[u32]) -> Vec<f32>,
+    W: FnMut(&[u8]) -> std::io::Result<()>,
+{
+    while let Ok(job) = rx.recv() {
+        let pcm = match &job.kind {
+            DecodeKind::Tokens(tokens) => {
+                let t0 = Instant::now();
+                let pcm = decode(tokens);
+                metrics.record_stage(Stage::Decode, t0.elapsed());
+                pcm
+            }
+            DecodeKind::Silence => vec![0.0; FRAME_SAMPLES],
+        };
+        write(&f32_to_pcm16(&pcm)).map_err(|e| e.to_string())?;
+        // Honest e2e: input arrival -> audio frame on the wire.
+        metrics.record_frame_ms(job.arrival.elapsed().as_millis() as u64);
+        metrics.frames_out.fetch_add(1, Ordering::Relaxed);
+    }
+    Ok(())
+}
+
+/// Spawn the decode worker owning the Mimi decoder half. Bounded
+/// queue (capacity 2): the session thread never blocks on decode;
+/// a full queue means decode is >2 frames behind and the job is
+/// dropped+counted by the caller instead of growing latency.
+/// The worker returns the decoder over the done channel so the
+/// session can drain with a timeout and hand it back to the
+/// engine for the next session.
+type DecodeDone = Receiver<(MimiDecoder, Result<(), String>)>;
+
+fn spawn_decode_worker(
+    decoder: MimiDecoder,
+    writer: SharedWriter,
+    metrics: Arc<Metrics>,
+) -> (SyncSender<DecodeJob>, DecodeDone) {
+    let (tx, rx) = mpsc::sync_channel::<DecodeJob>(2);
+    let (done_tx, done_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut decoder = decoder;
+        let result = {
+            let dec = &mut decoder;
+            decode_loop(
+                rx,
+                |tokens| dec.decode_frame(tokens),
+                |bytes| write_ws(&writer, ws::OP_BINARY, bytes),
+                &metrics,
+            )
+        };
+        let _ = done_tx.send((decoder, result));
+    });
+    (tx, done_rx)
+}
+
 fn run_session(
     stream: &mut TcpStream,
     reader: &mut BufReader<TcpStream>,
@@ -1087,24 +1331,49 @@ fn run_session(
         .sessions_total
         .fetch_add(1, Ordering::Relaxed);
     let kind = *shared.engine_kind.lock().unwrap();
+    let mut engine = engine.lock().unwrap();
+    engine.reset(shared.cfg.seed);
+    // Pipeline: decode(N) on a worker overlaps encode+step(N+1)
+    // here. No added frame of latency: the job is enqueued the
+    // moment step N returns and the worker starts immediately.
+    let pipeline = shared.cfg.pipeline && engine.pipeline_capable();
+    let writer: SharedWriter = Arc::new(Mutex::new(stream.try_clone().map_err(|e| e.to_string())?));
+    let mut decode_tx: Option<SyncSender<DecodeJob>> = None;
+    let mut decode_done: Option<DecodeDone> = None;
+    if pipeline {
+        let decoder = engine
+            .take_decoder()
+            .ok_or("mimi decoder missing (decode worker lost in a prior session?)")?;
+        let (tx, done) = spawn_decode_worker(decoder, writer.clone(), shared.metrics.clone());
+        decode_tx = Some(tx);
+        decode_done = Some(done);
+    }
     let hello = serde_json::json!({
         "type": "session", "engine": kind, "backend": format!("{:?}", shared.cfg.backend).to_lowercase(),
         "weights": shared.cfg.weights.as_str(),
         "frame_samples": FRAME_SAMPLES, "sample_rate": 24000, "frame_ms": FRAME_MS,
         "max_session_secs": shared.cfg.max_session_secs,
+        "pipeline": pipeline,
+        // One pool serves both Mimi halves (dispatches serialize);
+        // sized for one direction, not doubled for the pipeline.
+        "mimi_threads": moshi_mimi::threads(),
         "realtime": false,
         "note": "cpu backend is functional, not realtime at 7B; tiny engine is synthetic, not speech"
     });
-    ws::write_frame(stream, ws::OP_TEXT, hello.to_string().as_bytes())
-        .map_err(|e| e.to_string())?;
-    log("session_started", &[("engine", kind)]);
+    if let Err(e) = write_ws(&writer, ws::OP_TEXT, hello.to_string().as_bytes()) {
+        // Still drain the worker / recover the decoder below.
+        log("session_hello_error", &[("error", &e.to_string())]);
+    }
+    log(
+        "session_started",
+        &[("engine", kind), ("pipeline", &pipeline.to_string())],
+    );
     let start = Instant::now();
     let cap = Duration::from_secs(shared.cfg.max_session_secs);
     let mut frames: u64 = 0;
-    let mut engine = engine.lock().unwrap();
-    engine.reset(shared.cfg.seed);
     let end_reason;
-    loop {
+    let mut fatal: Option<String> = None;
+    'session: loop {
         if start.elapsed() >= cap {
             end_reason = "session_cap";
             break;
@@ -1123,14 +1392,20 @@ fn run_session(
         };
         match frame.opcode {
             ws::OP_CLOSE => {
-                let _ = ws::write_frame(stream, ws::OP_CLOSE, &[]);
+                // No close reply yet: queued audio must precede
+                // the close frame; end+close go out after drain.
                 end_reason = "client_close_frame";
                 break;
             }
             ws::OP_PING => {
-                ws::write_frame(stream, ws::OP_PONG, &frame.payload).map_err(|e| e.to_string())?;
+                if let Err(e) = write_ws(&writer, ws::OP_PONG, &frame.payload) {
+                    end_reason = "write_error";
+                    fatal = Some(e.to_string());
+                    break;
+                }
             }
             ws::OP_BINARY => {
+                let arrival = Instant::now();
                 shared.metrics.frames_in.fetch_add(1, Ordering::Relaxed);
                 // Drop policy: if compute has fallen >2 frames behind
                 // wall-clock session time, drop input rather than
@@ -1145,33 +1420,163 @@ fn run_session(
                     continue;
                 }
                 let pcm = pcm16_to_f32(&frame.payload);
-                let t0 = Instant::now();
-                let out = engine.push_frame(&pcm)?;
-                shared
-                    .metrics
-                    .record_frame_ms(t0.elapsed().as_millis() as u64);
-                if let Some(tok) = out.text_token {
-                    let ev = serde_json::json!({"type":"text","token":tok,"text":out.text});
-                    ws::write_frame(stream, ws::OP_TEXT, ev.to_string().as_bytes())
-                        .map_err(|e| e.to_string())?;
+                if !engine.pipeline_capable() {
+                    // Tiny synthetic: sequential, as before.
+                    let out = match engine.push_frame(&pcm) {
+                        Ok(out) => out,
+                        Err(e) => {
+                            end_reason = "engine_error";
+                            fatal = Some(e);
+                            break 'session;
+                        }
+                    };
+                    if let Some(tok) = out.text_token {
+                        let ev = serde_json::json!({"type":"text","token":tok,"text":out.text});
+                        if let Err(e) = write_ws(&writer, ws::OP_TEXT, ev.to_string().as_bytes()) {
+                            end_reason = "write_error";
+                            fatal = Some(e.to_string());
+                            break 'session;
+                        }
+                    }
+                    if let Err(e) = write_ws(&writer, ws::OP_BINARY, &f32_to_pcm16(&out.pcm)) {
+                        end_reason = "write_error";
+                        fatal = Some(e.to_string());
+                        break 'session;
+                    }
+                    shared
+                        .metrics
+                        .record_frame_ms(arrival.elapsed().as_millis() as u64);
+                    shared.metrics.frames_out.fetch_add(1, Ordering::Relaxed);
+                    frames += 1;
+                    continue;
                 }
-                ws::write_frame(stream, ws::OP_BINARY, &f32_to_pcm16(&out.pcm))
-                    .map_err(|e| e.to_string())?;
-                shared.metrics.frames_out.fetch_add(1, Ordering::Relaxed);
+                // Real/CUDA stages: encode -> step on this thread.
+                let t0 = Instant::now();
+                let user_tokens = match engine.encode(&pcm) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        end_reason = "engine_error";
+                        fatal = Some(e);
+                        break 'session;
+                    }
+                };
+                shared.metrics.record_stage(Stage::Encode, t0.elapsed());
+                let t0 = Instant::now();
+                let step = match engine.step(&user_tokens) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        end_reason = "engine_error";
+                        fatal = Some(e);
+                        break 'session;
+                    }
+                };
+                shared.metrics.record_stage(Stage::Step, t0.elapsed());
+                if let Some(tok) = step.text_token {
+                    let ev = serde_json::json!({"type":"text","token":tok,"text":step.text});
+                    if let Err(e) = write_ws(&writer, ws::OP_TEXT, ev.to_string().as_bytes()) {
+                        end_reason = "write_error";
+                        fatal = Some(e.to_string());
+                        break 'session;
+                    }
+                }
+                if let Some(tx) = &decode_tx {
+                    // Hand decode to the worker and loop straight
+                    // back to read/encode of the next frame.
+                    let job = DecodeJob {
+                        kind: match step.aligned {
+                            Some(tokens) => DecodeKind::Tokens(tokens),
+                            None => DecodeKind::Silence,
+                        },
+                        arrival,
+                    };
+                    match tx.try_send(job) {
+                        Ok(()) => {}
+                        Err(mpsc::TrySendError::Full(_)) => {
+                            // Decode >2 frames behind: same drop
+                            // accounting as the input policy. The
+                            // decoder skips this frame (state
+                            // discontinuity like an input drop);
+                            // latency stays bounded.
+                            shared
+                                .metrics
+                                .frames_dropped
+                                .fetch_add(1, Ordering::Relaxed);
+                            shared
+                                .metrics
+                                .decode_dropped
+                                .fetch_add(1, Ordering::Relaxed);
+                            log(
+                                "pipeline_decode_dropped",
+                                &[("frames", &frames.to_string())],
+                            );
+                        }
+                        Err(mpsc::TrySendError::Disconnected(_)) => {
+                            end_reason = "decode_worker_error";
+                            fatal = Some("decode worker exited".into());
+                            break 'session;
+                        }
+                    }
+                } else {
+                    // Sequential fallback (MOSHI_PIPELINE=0).
+                    let t0 = Instant::now();
+                    let pcm_out = match engine.decode(step.aligned.as_deref()) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            end_reason = "engine_error";
+                            fatal = Some(e);
+                            break 'session;
+                        }
+                    };
+                    if step.aligned.is_some() {
+                        shared.metrics.record_stage(Stage::Decode, t0.elapsed());
+                    }
+                    if let Err(e) = write_ws(&writer, ws::OP_BINARY, &f32_to_pcm16(&pcm_out)) {
+                        end_reason = "write_error";
+                        fatal = Some(e.to_string());
+                        break 'session;
+                    }
+                    shared
+                        .metrics
+                        .record_frame_ms(arrival.elapsed().as_millis() as u64);
+                    shared.metrics.frames_out.fetch_add(1, Ordering::Relaxed);
+                }
                 frames += 1;
             }
             _ => {} // text control frames ignored for now
         }
     }
+    // Drain queued decodes before the end event so no audio frame
+    // lands after it, then recover the decoder for the next
+    // session. Queue holds at most 2 jobs + 1 in flight (~3
+    // decodes); the timeout is pure sanity against a wedged
+    // worker, after which the decoder is lost and later sessions
+    // error loudly instead of hanging.
+    drop(decode_tx);
+    if let Some(done) = decode_done {
+        match done.recv_timeout(Duration::from_secs(10)) {
+            Ok((decoder, result)) => {
+                engine.return_decoder(decoder);
+                if let Err(e) = result {
+                    log("decode_worker_error", &[("error", &e)]);
+                }
+            }
+            Err(e) => {
+                log("decode_worker_drain_timeout", &[("error", &e.to_string())]);
+            }
+        }
+    }
     let end = serde_json::json!({"type":"end","reason":end_reason,"frames":frames,
         "secs": start.elapsed().as_secs()});
-    let _ = ws::write_frame(stream, ws::OP_TEXT, end.to_string().as_bytes());
-    let _ = ws::write_frame(stream, ws::OP_CLOSE, &[]);
+    let _ = write_ws(&writer, ws::OP_TEXT, end.to_string().as_bytes());
+    let _ = write_ws(&writer, ws::OP_CLOSE, &[]);
     log(
         "session_ended",
         &[("reason", end_reason), ("frames", &frames.to_string())],
     );
-    Ok(())
+    match fatal {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
 }
 
 pub fn pcm16_to_f32(bytes: &[u8]) -> Vec<f32> {
@@ -1232,6 +1637,7 @@ mod tests {
             weights: WeightsKind::Q8,
             shard_dir: PathBuf::from("/tmp/moshi-test-shards"),
             shard_verify_sha256: true,
+            pipeline: true,
         };
         assert!(authorized(
             &cfg,
@@ -1257,6 +1663,7 @@ mod tests {
             weights: WeightsKind::Q4k,
             shard_dir,
             shard_verify_sha256: true,
+            pipeline: true,
         }
     }
 
@@ -1385,6 +1792,101 @@ mod tests {
     }
 
     #[test]
+    fn stage_metrics_render() {
+        let m = Metrics::default();
+        m.record_stage(Stage::Encode, Duration::from_micros(17_400));
+        m.record_stage(Stage::Step, Duration::from_micros(51_000));
+        m.record_stage(Stage::Decode, Duration::from_micros(17_800));
+        m.decode_dropped.fetch_add(1, Ordering::Relaxed);
+        let s = m.render();
+        assert!(
+            s.contains("moshi_stage_ms_sum{stage=\"encode\"} 17.400"),
+            "{s}"
+        );
+        assert!(
+            s.contains("moshi_stage_ms_sum{stage=\"step\"} 51.000"),
+            "{s}"
+        );
+        assert!(s.contains("moshi_stage_count{stage=\"decode\"} 1"), "{s}");
+        assert!(s.contains("moshi_decode_dropped_total 1"), "{s}");
+    }
+
+    /// Pipeline worker: FIFO order preserved through a capacity-2
+    /// queue, silence jobs written without a decode call (decoder
+    /// state must not advance for pad frames), frames_out and
+    /// decode stage counted only for real decodes.
+    #[test]
+    fn decode_loop_ordering_and_silence() {
+        let metrics = Arc::new(Metrics::default());
+        let (tx, rx) = mpsc::sync_channel::<DecodeJob>(2);
+        let written: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+        let decode_calls = Arc::new(AtomicU64::new(0));
+        let worker = {
+            let written = written.clone();
+            let decode_calls = decode_calls.clone();
+            let metrics = metrics.clone();
+            std::thread::spawn(move || {
+                decode_loop(
+                    rx,
+                    |tokens| {
+                        decode_calls.fetch_add(1, Ordering::Relaxed);
+                        // Tag the frame with its first token.
+                        vec![tokens[0] as f32 / 100.0; FRAME_SAMPLES]
+                    },
+                    |bytes| {
+                        written.lock().unwrap().push(bytes.to_vec());
+                        Ok(())
+                    },
+                    &metrics,
+                )
+            })
+        };
+        // Silence first (delay line), then token frames 1..=5.
+        tx.send(DecodeJob {
+            kind: DecodeKind::Silence,
+            arrival: Instant::now(),
+        })
+        .unwrap();
+        for i in 1..=5u32 {
+            tx.send(DecodeJob {
+                kind: DecodeKind::Tokens(vec![i; 8]),
+                arrival: Instant::now(),
+            })
+            .unwrap();
+        }
+        drop(tx); // drain + exit
+        worker.join().unwrap().unwrap();
+        let written = written.lock().unwrap();
+        assert_eq!(written.len(), 6);
+        assert!(written[0].iter().all(|&b| b == 0), "silence frame");
+        for (i, frame) in written[1..].iter().enumerate() {
+            let expect = f32_to_pcm16(&vec![(i as f32 + 1.0) / 100.0; FRAME_SAMPLES]);
+            assert_eq!(*frame, expect, "frame {} out of order", i + 1);
+        }
+        assert_eq!(decode_calls.load(Ordering::Relaxed), 5);
+        assert_eq!(metrics.frames_out.load(Ordering::Relaxed), 6);
+        assert_eq!(metrics.stage_count[2].load(Ordering::Relaxed), 5);
+        assert_eq!(
+            metrics
+                .frame_ms_buckets
+                .iter()
+                .map(|b| b.load(Ordering::Relaxed))
+                .sum::<u64>(),
+            6
+        );
+    }
+
+    #[test]
+    fn tiny_engine_not_pipeline_capable() {
+        let mut e = Engine::Tiny {
+            inner: TinyDuplexEngine::tiny(),
+        };
+        assert!(!e.pipeline_capable());
+        assert!(e.take_decoder().is_none());
+        assert!(e.encode(&vec![0.0; FRAME_SAMPLES]).is_err());
+    }
+
+    #[test]
     fn tiny_engine_frame_shape() {
         let cfg = Config {
             port: 0,
@@ -1398,6 +1900,7 @@ mod tests {
             weights: WeightsKind::Q8,
             shard_dir: PathBuf::from("/tmp/moshi-test-shards"),
             shard_verify_sha256: true,
+            pipeline: true,
         };
         let mut e = Engine::load(&cfg).unwrap();
         assert_eq!(e.kind(), "tiny-synthetic-not-speech");

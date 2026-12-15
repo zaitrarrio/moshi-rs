@@ -9,7 +9,9 @@
 //! Default build (no feature) is pure data: sources + launch geometry +
 //! the full-step launch plan in [`forward`] + tests, no CUDA
 //! dependency at all. Behind `cuda`, `forward::CudaForward` executes
-//! that plan (948 launches/frame at stock shape; docs/CUDA-FORWARD.md).
+//! that plan (836 launches/frame at stock shape, captured into one
+//! CUDA graph and replayed per frame by default —
+//! `MOSHI_CUDA_GRAPHS=0` for plain launches; docs/CUDA-FORWARD.md).
 //!
 //! COMPILE-CHECKED ONLY / UNTESTED ON HARDWARE: the dev VM has no GPU
 //! and no libcuda. The `cuda` feature is type-checked with
@@ -25,6 +27,7 @@ pub mod stats;
 #[cfg(feature = "cuda")]
 pub mod device;
 
+pub use forward::{FrameScalars, GraphStatus};
 pub use kernels::{KernelSource, LaunchGeometry};
 pub use shard_source::{ShardByteSource, ShardSourceOptions};
 pub use stats::{summarize_ms, FrameTimeStats};

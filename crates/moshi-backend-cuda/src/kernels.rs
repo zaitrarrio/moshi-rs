@@ -45,6 +45,22 @@ pub struct KernelSource {
 /// without depending on `<cuda_fp16.h>` being on NVRTC's include path,
 /// Q4_K scale/min unpacking identical to the WGSL version).
 pub const CUDA_COMMON: &str = r#"
+// Per-frame dynamic scalars (`frame_scalars` u32 buffer, uploaded by
+// the host before each frame's launch chain / CUDA-graph replay so
+// one captured graph serves every position). Kernels that consume a
+// position-dependent scalar take trailing
+// `(const unsigned int* frame_scalars, int dynamic)` args: when
+// `dynamic != 0` the baked scalar arg is ignored and the value is
+// read from `frame_scalars` instead. Temporal launches are dynamic;
+// depth launches keep slice-static baked scalars (`dynamic == 0`,
+// pointer still valid). Layout must match
+// `forward::FrameScalars::to_array`.
+#define MOSHI_FS_POSITION 0
+#define MOSHI_FS_SLOT 1
+#define MOSHI_FS_SEQ_LEN 2
+#define MOSHI_FS_START_POS 3
+#define MOSHI_FS_FORCED_PAD 4
+
 __device__ __forceinline__ float moshi_f16_to_f32(unsigned short h) {
     unsigned sign = (h >> 15) & 1u;
     unsigned exp = (h >> 10) & 0x1fu;
@@ -231,7 +247,10 @@ extern "C" __global__ void rms_norm(const float* x, const float* gamma,
 /// angle `position * theta^(-2i/head_dim)`. One thread per pair.
 pub const ROPE_APPLY_CU: &str = r#"
 extern "C" __global__ void rope_apply(float* x, int num_heads, int head_dim,
-                                      int position, float theta) {
+                                      int position, float theta,
+                                      const unsigned int* frame_scalars,
+                                      int dynamic) {
+    if (dynamic) position = (int)frame_scalars[MOSHI_FS_POSITION];
     int pairs_per_head = head_dim / 2;
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= num_heads * pairs_per_head) return;
@@ -261,7 +280,13 @@ extern "C" __global__ void decode_attention(const float* q,
                                             const float* v_cache, float* out,
                                             int num_heads, int head_dim,
                                             int capacity, int seq_len,
-                                            int start_pos, float scale) {
+                                            int start_pos, float scale,
+                                            const unsigned int* frame_scalars,
+                                            int dynamic) {
+    if (dynamic) {
+        seq_len = (int)frame_scalars[MOSHI_FS_SEQ_LEN];
+        start_pos = (int)frame_scalars[MOSHI_FS_START_POS];
+    }
     int head = blockIdx.x;
     if (head >= num_heads) return;
     int tid = threadIdx.x;
@@ -312,7 +337,6 @@ extern "C" __global__ void decode_attention(const float* q,
 }
 "#;
 
-
 /// Split-K flash-decoding attention (f32 KV), 2026-12-15 rewrite.
 /// The legacy kernel ran one 128-thread block per head, sequential
 /// over positions with a block sync per token: 32 blocks on a 58-SM
@@ -331,7 +355,11 @@ extern "C" __global__ void decode_attention_split(
         const float* q, const float* k_cache, const float* v_cache,
         float* out, float* partials, int num_heads, int head_dim,
         int capacity, int seq_len, int start_pos, float scale,
-        int splits) {
+        int splits, const unsigned int* frame_scalars, int dynamic) {
+    if (dynamic) {
+        seq_len = (int)frame_scalars[MOSHI_FS_SEQ_LEN];
+        start_pos = (int)frame_scalars[MOSHI_FS_START_POS];
+    }
     int head = blockIdx.x / splits;
     int split = blockIdx.x % splits;
     if (head >= num_heads) return;
@@ -499,7 +527,13 @@ extern "C" __global__ void rope_kv_write(float* qkv, float* k_cache,
                                          float* v_cache, int dim,
                                          int head_dim, int capacity,
                                          int slot, int position,
-                                         float theta) {
+                                         float theta,
+                                         const unsigned int* frame_scalars,
+                                         int dynamic) {
+    if (dynamic) {
+        slot = (int)frame_scalars[MOSHI_FS_SLOT];
+        position = (int)frame_scalars[MOSHI_FS_POSITION];
+    }
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     // Stage this block's Q/K elements in shared first: RoPE pairs
     // are adjacent elements, and in-place writes would race the
@@ -618,12 +652,16 @@ extern "C" __global__ void argmax(const float* logits,
 /// the fused QKV output into the per-layer caches, layout
 /// `[num_heads, capacity, head_dim]` matching [`DECODE_ATTENTION_CU`].
 /// `k_off = dim`, `v_off = 2 * dim`, `slot = position % capacity`
-/// (host-computed). One thread per element of `dim`.
+/// (baked for depth slices; read from `frame_scalars` when
+/// `dynamic`, i.e. temporal). One thread per element of `dim`.
 pub const KV_WRITE_CU: &str = r#"
 extern "C" __global__ void kv_write(const float* qkv, float* k_cache,
                                     float* v_cache, int dim, int head_dim,
                                     int capacity, int slot, int k_off,
-                                    int v_off) {
+                                    int v_off,
+                                    const unsigned int* frame_scalars,
+                                    int dynamic) {
+    if (dynamic) slot = (int)frame_scalars[MOSHI_FS_SLOT];
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= dim) return;
     int head = i / head_dim;
@@ -646,7 +684,10 @@ extern "C" __global__ void kv_write_f16(const float* qkv,
                                         unsigned short* k_cache,
                                         unsigned short* v_cache, int dim,
                                         int head_dim, int capacity,
-                                        int slot, int k_off, int v_off) {
+                                        int slot, int k_off, int v_off,
+                                        const unsigned int* frame_scalars,
+                                        int dynamic) {
+    if (dynamic) slot = (int)frame_scalars[MOSHI_FS_SLOT];
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= dim) return;
     int head = i / head_dim;
@@ -695,7 +736,10 @@ extern "C" __global__ void kv_write_q8(const float* qkv, signed char* k_cache,
                                        signed char* v_cache, float* k_scale,
                                        float* v_scale, int head_dim,
                                        int capacity, int slot, int k_off,
-                                       int v_off) {
+                                       int v_off,
+                                       const unsigned int* frame_scalars,
+                                       int dynamic) {
+    if (dynamic) slot = (int)frame_scalars[MOSHI_FS_SLOT];
     int head = blockIdx.x;
     int tid = threadIdx.x;
     const float* k_src = qkv + k_off + head * head_dim;
@@ -746,7 +790,13 @@ extern "C" __global__ void decode_attention_f16(const float* q,
                                                 float* out, int num_heads,
                                                 int head_dim, int capacity,
                                                 int seq_len, int start_pos,
-                                                float scale) {
+                                                float scale,
+                                                const unsigned int* frame_scalars,
+                                                int dynamic) {
+    if (dynamic) {
+        seq_len = (int)frame_scalars[MOSHI_FS_SEQ_LEN];
+        start_pos = (int)frame_scalars[MOSHI_FS_START_POS];
+    }
     int head = blockIdx.x;
     if (head >= num_heads) return;
     int tid = threadIdx.x;
@@ -818,7 +868,13 @@ extern "C" __global__ void decode_attention_q8(const float* q,
                                                float* out, int num_heads,
                                                int head_dim, int capacity,
                                                int seq_len, int start_pos,
-                                               float scale) {
+                                               float scale,
+                                               const unsigned int* frame_scalars,
+                                               int dynamic) {
+    if (dynamic) {
+        seq_len = (int)frame_scalars[MOSHI_FS_SEQ_LEN];
+        start_pos = (int)frame_scalars[MOSHI_FS_START_POS];
+    }
     int head = blockIdx.x;
     if (head >= num_heads) return;
     int tid = threadIdx.x;
@@ -939,7 +995,10 @@ pub mod kv_mirror {
 /// the previous slice's sample launch is consumed on-GPU with no host
 /// sync). `forced_token_plus1 != 0` overrides every stream's token
 /// with `forced_token_plus1 - 1` (depformer forced-pad warmup during
-/// the first acoustic-delay steps). `proj` is not read when
+/// the first acoustic-delay steps; with `dynamic != 0` the baked pad
+/// token applies only while `frame_scalars[MOSHI_FS_FORCED_PAD]` is
+/// set, so one captured graph covers warmup and steady state).
+/// `proj` is not read when
 /// `add_proj == 0` but must still be a valid pointer. Token ids must
 /// be in-vocab for their table (host-validated / sampled in range).
 /// One thread per output element; each dequantizes element `i` of
@@ -952,7 +1011,14 @@ extern "C" __global__ void embed_gather_q8(const unsigned char* tables,
                                            int dim, int num_streams,
                                            int row_bytes, int token_off,
                                            int add_proj,
-                                           int forced_token_plus1) {
+                                           int forced_token_plus1,
+                                           const unsigned int* frame_scalars,
+                                           int dynamic) {
+    // Dynamic forced-pad (depformer slices >= 2): the baked
+    // forced_token_plus1 is the pad token; it applies only while
+    // frame_scalars[FORCED_PAD] is set (acoustic-delay warmup).
+    if (dynamic && frame_scalars[MOSHI_FS_FORCED_PAD] == 0)
+        forced_token_plus1 = 0;
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= dim) return;
     float acc = add_proj ? proj[i] : 0.0f;
@@ -1253,10 +1319,7 @@ pub mod geometry {
     }
 
     /// Split-K flash-decoding attention: heads*splits 256-thread blocks.
-    pub const fn decode_attention_split_launch(
-        num_heads: u32,
-        splits: u32,
-    ) -> LaunchGeometry {
+    pub const fn decode_attention_split_launch(num_heads: u32, splits: u32) -> LaunchGeometry {
         LaunchGeometry::new(num_heads * splits, 256)
     }
 
@@ -1423,9 +1486,39 @@ mod tests {
         assert!(DECODE_ATTENTION_Q8_CU.contains("ksh[slot] * scale"));
         assert!(DECODE_ATTENTION_Q8_CU.contains("prob * vsh[slot]"));
         assert!(DECODE_ATTENTION_Q8_CU.contains("signed char* k_cache"));
-        // f32 kernels keep their exact original signatures.
+        // f32 kernels keep their f32 cache types.
         assert!(KV_WRITE_CU.contains("float* k_cache"));
         assert!(DECODE_ATTENTION_CU.contains("const float* k_cache"));
+        // CUDA-graph dynamic scalars: every position-dependent
+        // kernel reads frame_scalars when dynamic (layout defines
+        // in CUDA_COMMON, indices shared with forward::FrameScalars).
+        for (name, src) in [
+            ("rope_apply", ROPE_APPLY_CU),
+            ("rope_kv_write", ROPE_KV_WRITE_CU),
+            ("kv_write", KV_WRITE_CU),
+            ("kv_write_f16", KV_WRITE_F16_CU),
+            ("kv_write_q8", KV_WRITE_Q8_CU),
+            ("decode_attention", DECODE_ATTENTION_CU),
+            ("decode_attention_split", DECODE_ATTENTION_SPLIT_CU),
+            ("decode_attention_f16", DECODE_ATTENTION_F16_CU),
+            ("decode_attention_q8", DECODE_ATTENTION_Q8_CU),
+            ("embed_gather_q8", EMBED_GATHER_Q8_CU),
+        ] {
+            assert!(
+                src.contains("const unsigned int* frame_scalars"),
+                "{name}: missing frame_scalars arg"
+            );
+            assert!(src.contains("MOSHI_FS_"), "{name}: never reads scalars");
+        }
+        for define in [
+            "#define MOSHI_FS_POSITION 0",
+            "#define MOSHI_FS_SLOT 1",
+            "#define MOSHI_FS_SEQ_LEN 2",
+            "#define MOSHI_FS_START_POS 3",
+            "#define MOSHI_FS_FORCED_PAD 4",
+        ] {
+            assert!(CUDA_COMMON.contains(define), "missing {define}");
+        }
     }
 
     #[test]
