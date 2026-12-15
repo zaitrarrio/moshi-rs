@@ -19,6 +19,56 @@ Results, stock Q8, pad user codes:
   per L4 not feasible at Q8; even 1 exceeds budget.
 - Wired into moshi-server (`MOSHI_BACKEND=cuda`, Mimi still CPU).
 
+Update **2026-12-15 L4 run** (Cloud Run job `moshi-l4-verify`,
+gia-os-509918/us-central1, 1x L4, 8 CPU/32 GiB;
+`scripts/l4-verify.sh`). Q4_K shards converted in-job from the
+SHA-verified Q8 GGUF (523/523 tensors, 4.556 GB). Transformer-only
+frame time, 100 bench frames, greedy, pad user codes:
+
+| weights | KV | pos ~10-110 | pos 3000 (full ring) |
+|---|---|---|---|
+| Q4_K | f32 | p50 87.7 / p95 89.4 ms | p50 197.3 / p95 197.4 ms |
+| Q4_K | f16 | p50 88.7 / p95 90.6 ms | p50 219.1 / p95 219.3 ms |
+| Q4_K | q8 | p50 89.2 / p95 91.4 ms | p50 209.5 / p95 209.7 ms |
+| Q8 | q8 | (2026-12-14: mean 92.9 ms) | p50 212.6 / p95 212.8 ms (50f) |
+
+Verdict: **not realtime, and Q4_K/KV-quant are not the lever.**
+Halving streamed weight bytes (8.17 -> 4.56 GB) bought only
+~5 ms at short context — the frame is kernel/launch-bound
+(948 launches), not bandwidth-bound. At the full 3001-position
+ring the attention path dominates: +~110 ms vs short context,
+and f16/q8 KV make it *worse* (in-kernel dequant beats the
+bytes saved); f32 KV is fastest at every position measured.
+End-to-end p95 at frame 3000 is therefore >197 ms before Mimi —
+no realtime claim, 2 sessions/GPU infeasible. Next levers, in
+order: decode_attention kernel rewrite (split-K / flash-style
+online softmax over the ring; the current kernel is the
+bottleneck), launch fusion / CUDA graphs for the 948 launches,
+matvec occupancy. KV storage default should be f32 until the
+attention kernel changes (server env default is f16 — override
+with `MOSHI_KV_STORAGE=f32`).
+
+Also from this run:
+- Q8 vs Q4_K greedy token agreement was **not computed**: the
+  verify script's parity parser assumed tab-separated audio
+  columns but `--dump-tokens` writes comma-joined audio
+  (IndexError). Parser fixed in `scripts/l4-verify.sh`; rerun
+  needed for the agreement rate. Greedy steady-state: Q8 mean
+  87.4 ms, Q4_K mean 86.9 ms (109 frames, short context).
+- Mimi host-CPU bench **hung**: threads 1,2,4,8 produced no
+  output in 21 min (task timed out at 3600 s); a threads=4
+  retry also produced no stats within a 180 s timeout.
+  `available_parallelism=7` on the job host. Bench-example /
+  thread-pool interaction on that host is suspect — the server
+  smoke below ran Mimi fine in-process.
+- **moshi-server smoke passed** (retry execution): readyz
+  `ready`, healthz `ok`, WS 101, hello
+  `engine=real-weights-cuda-q4k`, 40 PCM frames in at 80 ms
+  pacing, 8 audio frames back, 32 dropped (drop policy working
+  as designed), frame_ms sum 908/8 = 113.5 ms mean at short
+  context including CPU Mimi. This closes the 2026-12-14
+  live-server-smoke gap.
+
 ## What exists
 
 `crates/moshi-backend-cuda/src/forward.rs`:
@@ -216,10 +266,12 @@ norm, first 25 greedy tokens vs the CPU run, steady-state ms/frame
 
 ## Known gaps / not yet done
 
-- Frame time above budget at Q8 (see status). Next levers: Q4_K
-  (shard source + server/example wiring now exist; L4 frame time
-  unmeasured), f16 KV, CUDA graphs, matvec occupancy tuning.
-- No f16 KV, no CUDA graphs, no pinned-memory staging; uploads use
+- Frame time above budget at Q8 and Q4_K (see 2026-12-15
+  update). Q4_K and f16/q8 KV measured — neither is the lever;
+  decode_attention at full ring (+~110 ms) and 948-launch
+  overhead are. Next: attention kernel rewrite, launch
+  fusion/CUDA graphs, matvec occupancy.
+- No CUDA graphs, no pinned-memory staging; uploads use
   `alloc_zeros` (one-time memset of ~11 GB at stock shape) and
   pageable host copies. Frame rebuild of the launch list is
   host-side per frame.

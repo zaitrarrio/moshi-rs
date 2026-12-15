@@ -41,7 +41,9 @@ a,b=load('/tmp/q8.tsv'),load('/tmp/q4k.tsv')
 n=min(len(a),len(b)); print(f"parity frames={n}")
 if n:
     text=sum(1 for i in range(n) if a[i][1]==b[i][1])
-    audio=sum(1 for i in range(n) for j in range(2,10) if a[i][j]==b[i][j])
+    # dump format: position<TAB>text<TAB>audio0,...,audio7<TAB>aligned
+    aa=[r[2].split(',') for r in a]; bb=[r[2].split(',') for r in b]
+    audio=sum(1 for i in range(n) for j in range(8) if aa[i][j]==bb[i][j])
     print(f"text agree {text}/{n} = {text/n:.3f}; audio slices agree {audio}/{8*n} = {audio/(8*n):.3f}")
     print("q8 text[:30] ", [r[1] for r in a[:30]])
     print("q4k text[:30]", [r[1] for r in b[:30]])
@@ -59,7 +61,10 @@ echo "== bench Q8 kv=q8 pos3000 (reference)"
 $CF --weights $W/model.q8.gguf --greedy --kv q8 --bench-at-position 3000 --warmup 0 --bench-frames 50 2>&1 | grep -E "bench:|resident"
 
 echo "== Mimi bench host CPU (threads 1,2,4,8)"
-MOSHI_MIMI_PROFILE=1 ./target/release/examples/bench $W/mimi.safetensors 60 20 1,2,4,8 2>&1 | tail -40
+# NOTE 2026-12-15: this bench hung >21 min on the Cloud Run host
+# (no output; threads=4 retry also produced no stats in 180 s).
+# Timeout + unbuffered so a hang cannot eat the whole task budget.
+timeout 240 env MOSHI_MIMI_PROFILE=1 ./target/release/examples/bench $W/mimi.safetensors 60 20 1,2,4,8 2>&1 | tail -40; echo "mimi bench pipeline exit=${PIPESTATUS[0]}"
 
 echo "== moshi-server smoke (q4k + kv q8)"
 mkdir -p $W/model && cp -r $W/shards $W/model/shards && cp $W/mimi.safetensors $W/model/mimi.safetensors
