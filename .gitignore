@@ -11,3 +11,4 @@ web-app/pkg/
 web-app/dist/
 web-app/.wrangler/
 deploy/runpod/pod.json
+__pycache__/
