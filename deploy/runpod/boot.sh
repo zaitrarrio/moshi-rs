@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Boot script for a moshi-server pod on RunPod. launch.py passes it in
-# the pod's start command (the stock CUDA image has no curl or git yet).
+# Boot script for a moshi-server pod on RunPod. launch.py passes it, and
+# the test page as /page.html, in the pod's start command (the stock CUDA
+# image has no curl or git yet).
 #
 # Env (set by launch.py on the pod):
 #   AUTH_TOKEN      session token (required; never written to disk or logs)
 #   MOSHI_REV       git commit of zaitrarrio/moshi-rs to build
 #   MOSHI_DEADLINE  unix time at which the pod terminates itself
-#   MOSHI_PAGE_B64  the test page (page.html), base64
 #   + every MOSHI_* / *_URL / *_SHA256 knob moshi-server reads
 # Injected by RunPod: RUNPOD_POD_ID, RUNPOD_API_KEY (pod-scoped key,
 # used only for podTerminate at the deadline).
@@ -20,15 +20,6 @@ mkdir -p "$S"
 exec > >(tee -a "$S/status.txt") 2>&1
 say() { echo "[$(date -u +%FT%TZ)] $*"; }
 say "boot rev=${MOSHI_REV:-?} deadline=$(date -u -d "@${MOSHI_DEADLINE:-0}" +%FT%TZ 2>/dev/null)"
-
-if [ -z "${AUTH_TOKEN:-}" ] || [ ${#AUTH_TOKEN} -lt 24 ]; then
-  say "FATAL: AUTH_TOKEN missing or shorter than 24 chars; refusing to serve"
-  sleep infinity
-fi
-
-# Status page first, so a failed build is visible.
-echo "${MOSHI_PAGE_B64:-}" | base64 -d > "$S/index.html" 2>/dev/null || true
-(cd "$S" && python3 -m http.server 8999 >/dev/null 2>&1) &
 
 terminate() {
   say "deadline reached: terminating pod ${RUNPOD_POD_ID:-?}"
@@ -45,14 +36,26 @@ terminate() {
     sleep 60
   done
 }
-# Wall-clock backstop (default 2 h if launch.py did not set one).
+# Wall-clock backstop first: every later failure parks in `sleep infinity`,
+# and the pod must still end (2 h if launch.py set no deadline).
 DEADLINE=${MOSHI_DEADLINE:-$(( $(date +%s) + 7200 ))}
 ( while [ "$(date +%s)" -lt "$DEADLINE" ]; do sleep 30; done; terminate ) &
 
+# Status page first, so every later failure is visible on port 8999.
 export DEBIAN_FRONTEND=noninteractive
 say "apt"
 apt-get update -qq && apt-get install -y -qq --no-install-recommends \
-  git curl ca-certificates build-essential pkg-config python3 >/dev/null || { say "FATAL: apt failed"; sleep infinity; }
+  git curl ca-certificates build-essential pkg-config python3 >/dev/null || say "apt failed"
+cp /page.html "$S/index.html" 2>/dev/null || true
+(cd "$S" && python3 -m http.server 8999 >/dev/null 2>&1) &
+say "status page up"
+
+if [ -z "${AUTH_TOKEN:-}" ] || [ ${#AUTH_TOKEN} -lt 24 ]; then
+  say "FATAL: AUTH_TOKEN missing or shorter than 24 chars; refusing to serve"
+  say "env keys: $(env | cut -d= -f1 | grep -E '^(MOSHI|RUNPOD|MIMI|TOKENIZER)_' | sort | tr '\n' ' ')"
+  sleep infinity
+fi
+
 say "rustup"
 curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal -q || { say "FATAL: rustup failed"; sleep infinity; }
 export PATH=$HOME/.cargo/bin:$PATH

@@ -60,9 +60,14 @@ def gql(q, timeout=90):
 
 def head_rev():
     rev = subprocess.check_output(["git", "-C", HERE, "rev-parse", "HEAD"], text=True).strip()
+    # A remote-tracking branch containing it, or (shallow / single-branch
+    # clones track few refs) a branch tip on origin equal to it.
     pushed = subprocess.run(["git", "-C", HERE, "branch", "-r", "--contains", rev], capture_output=True, text=True).stdout.strip()
     if not pushed:
-        print(f"warning: {rev[:12]} is not on any fetched remote branch; the pod can build only pushed commits", file=sys.stderr)
+        tips = subprocess.run(["git", "-C", HERE, "ls-remote", "--heads", "origin"], capture_output=True, text=True).stdout
+        pushed = any(line.split()[0] == rev for line in tips.splitlines() if line.strip())
+    if not pushed:
+        print(f"warning: could not find {rev[:12]} on origin; the pod can build only pushed commits", file=sys.stderr)
     return rev
 
 
@@ -82,9 +87,10 @@ def up(a):
     boot = open(os.path.join(HERE, "boot.sh"), "rb").read()
     page = open(os.path.join(HERE, "page.html"), "rb").read()
     env = dict(SERVER_ENV, AUTH_TOKEN=token, MOSHI_REV=rev, MOSHI_DEADLINE=str(deadline),
-               MOSHI_MIMI_THREADS=str(a.mimi_threads), MOSHI_PAGE_B64=base64.b64encode(page).decode())
+               MOSHI_MIMI_THREADS=str(a.mimi_threads))
     env_list = ", ".join(f"{{key: {s(k)}, value: {s(v)}}}" for k, v in env.items())
-    start = f"bash -c 'echo {base64.b64encode(boot).decode()} | base64 -d > /boot.sh && exec bash /boot.sh'"
+    start = (f"bash -c 'echo {base64.b64encode(page).decode()} | base64 -d > /page.html; "
+             f"echo {base64.b64encode(boot).decode()} | base64 -d > /boot.sh && exec bash /boot.sh'")
     if a.dry_run:
         print(json.dumps({"rev": rev, "gpus": a.gpu or GPUS, "hours": a.hours, "image": IMAGE,
                           "env": sorted(k for k in env if k != "AUTH_TOKEN"), "start_bytes": len(start)}, indent=1))
