@@ -38,4 +38,11 @@ session token and the test-page link.
   realtime was measured on an 8 vCPU host with `MOSHI_MIMI_THREADS=7`.
 - **First boot** = apt + rustup + `cargo build --release` + weights
   download; follow it in `status.txt`. A restart of the same pod
-  rebuilds (no volume).
+  rebuilds (no volume). Measured 2026-12-15 (L4, RunPod secure cloud,
+  US, commit e8ed85c): boot to `built` 40 s, `/readyz` 6 min after the
+  pod was created (almost all of it the 4.56 GB shard download); a 10 s
+  paced session then returned 125 / 125 frames, none dropped, 64.7 ms
+  mean per frame (encode 16.0, step 28.6, decode 20.3). An earlier pod
+  on another L4 host never reached its status page in 15 min (CPU idle,
+  cause not seen; the boot script then started the page only after its
+  checks). `launch.py down` and relaunch if `status.txt` stays dark.
