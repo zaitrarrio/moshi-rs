@@ -187,6 +187,20 @@ impl QuantKind {
             QuantKind::Q4_K => "dequant_matvec_q4_k",
         }
     }
+
+    /// Matvec v2 entry point for `rpw` rows per warp (1/2/4;
+    /// other values map to r1 — callers pass
+    /// `geometry::matvec_rpw_auto` or a forced 1/2/4).
+    pub const fn matvec_kernel_v2(self, rpw: u32) -> &'static str {
+        match (self, rpw) {
+            (QuantKind::Q8_0, 2) => "dequant_matvec_q8_0_v2_r2",
+            (QuantKind::Q8_0, 4) => "dequant_matvec_q8_0_v2_r4",
+            (QuantKind::Q8_0, _) => "dequant_matvec_q8_0_v2_r1",
+            (QuantKind::Q4_K, 2) => "dequant_matvec_q4_k_v2_r2",
+            (QuantKind::Q4_K, 4) => "dequant_matvec_q4_k_v2_r4",
+            (QuantKind::Q4_K, _) => "dequant_matvec_q4_k_v2_r1",
+        }
+    }
 }
 
 /// Dims + quant choice for one temporal+depth forward step.
@@ -909,6 +923,54 @@ pub fn parse_graphs_env(value: Option<&str>) -> bool {
         value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
         Some("0" | "off" | "false" | "no")
     )
+}
+
+/// Which dequant-matvec kernels the executor launches
+/// (`MOSHI_MATVEC`). The launch plan always describes v1; v2 is an
+/// executor-level substitution (same args, v2 kernel + geometry),
+/// exactly like `MOSHI_CUDA_ATTN=legacy` in reverse, so plan
+/// tests/counts and CUDA-graph capture are unaffected (the
+/// substitution is fixed for the life of the forward). v2 keeps
+/// v1's lane assignment and accumulation order — output should be
+/// bit-identical; see `kernels::DEQUANT_MATVEC_Q4_K_V2_CU`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MatvecMode {
+    /// Warp-per-row v1 (default; the L4-verified path).
+    #[default]
+    V1,
+    /// v2 with per-launch rows-per-warp from
+    /// `geometry::matvec_rpw_auto`.
+    V2,
+    /// v2 with rows-per-warp forced to 1/2/4 for every matvec
+    /// (tuning A/B without a rebuild).
+    V2Forced(u32),
+}
+
+impl MatvecMode {
+    /// Rows per warp for one matvec of `out_dim` rows, or `None`
+    /// for v1.
+    pub const fn rpw(self, out_dim: u32) -> Option<u32> {
+        match self {
+            MatvecMode::V1 => None,
+            MatvecMode::V2 => Some(geometry::matvec_rpw_auto(out_dim)),
+            MatvecMode::V2Forced(rpw) => Some(rpw),
+        }
+    }
+}
+
+/// Parse a `MOSHI_MATVEC` value: unset/`v2` (default, L4-verified 2026-12-15: parity exact, ring step p95 49.5->38.7 ms) is v2; `v1` is the legacy fallback;
+/// `v2` is v2-auto; `v2r1|v2r2|v2r4` force rows-per-warp.
+/// Anything else is v2 (fail-safe to the verified path; the
+/// example/server log the mode via `CudaForward::matvec_mode`).
+pub fn parse_matvec_env(value: Option<&str>) -> MatvecMode {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("v2") => MatvecMode::V2,
+        Some("v2r1") => MatvecMode::V2Forced(1),
+        Some("v2r2") => MatvecMode::V2Forced(2),
+        Some("v2r4") => MatvecMode::V2Forced(4),
+        Some("v1") => MatvecMode::V1,
+        _ => MatvecMode::V2,
+    }
 }
 
 /// Typed kernel arguments for one launch. Buffer fields are buffer
@@ -2605,6 +2667,8 @@ mod executor {
         position: usize,
         /// MOSHI_CUDA_ATTN=legacy: A/B the pre-split attention.
         legacy_attn: bool,
+        /// MOSHI_MATVEC: v2 (default) or v1 matvec substitution.
+        matvec_mode: MatvecMode,
         /// MOSHI_CUDA_PROFILE=1: per-kernel event timing to stderr
         /// (bypasses graphs: events are invalid inside capture).
         profile: bool,
@@ -2755,6 +2819,7 @@ mod executor {
                 legacy_attn: std::env::var("MOSHI_CUDA_ATTN")
                     .map(|v| v == "legacy")
                     .unwrap_or(false),
+                matvec_mode: parse_matvec_env(std::env::var("MOSHI_MATVEC").ok().as_deref()),
                 profile: std::env::var("MOSHI_CUDA_PROFILE")
                     .map(|v| v == "1")
                     .unwrap_or(false),
@@ -2802,6 +2867,20 @@ mod executor {
         /// failure is not retried.
         pub fn set_graphs_enabled(&mut self, enabled: bool) {
             self.graphs_enabled = enabled;
+        }
+
+        /// Active matvec mode (`MOSHI_MATVEC` at construction).
+        pub fn matvec_mode(&self) -> MatvecMode {
+            self.matvec_mode
+        }
+
+        /// Override the matvec mode (intended before the first
+        /// step; a captured graph keeps the kernels it captured,
+        /// so changing this after capture only affects plain /
+        /// profile launches until reset of the graph — there is
+        /// none, so set it before stepping).
+        pub fn set_matvec_mode(&mut self, mode: MatvecMode) {
+            self.matvec_mode = mode;
         }
 
         /// Reset conversation state: position 0, delay timeline and
@@ -3060,10 +3139,22 @@ mod executor {
                         ..
                     }
                 );
+            // Matvec v2 substitution (MOSHI_MATVEC): same args,
+            // v2 kernel + rows-per-warp geometry. Fixed per
+            // forward, so graph capture bakes it consistently.
+            let matvec_v2 = match &launch.args {
+                LaunchArgs::Matvec { out_dim, quant, .. } => self
+                    .matvec_mode
+                    .rpw(*out_dim as u32)
+                    .map(|rpw| (quant.matvec_kernel_v2(rpw), rpw)),
+                _ => None,
+            };
             let kernel = if launch.args.is_greedy_sample() {
                 "argmax"
             } else if legacy_attn {
                 "decode_attention"
+            } else if let Some((name, _)) = matvec_v2 {
+                name
             } else {
                 launch.kernel()
             };
@@ -3337,7 +3428,18 @@ mod executor {
                     }
                 }
             }
-            let cfg = if legacy_attn {
+            let cfg = if let Some((_, rpw)) = matvec_v2 {
+                let out_dim = match &launch.args {
+                    LaunchArgs::Matvec { out_dim, .. } => *out_dim as u32,
+                    _ => unreachable!(),
+                };
+                let geo = geometry::matvec_launch_v2(out_dim, rpw);
+                LaunchConfig {
+                    grid_dim: geo.grid,
+                    block_dim: geo.block,
+                    shared_mem_bytes: geo.shared_mem_bytes,
+                }
+            } else if legacy_attn {
                 let heads = match &launch.args {
                     LaunchArgs::Attention { num_heads, .. } => *num_heads as u32,
                     _ => unreachable!(),
@@ -3841,6 +3943,34 @@ mod tests {
         for off in ["0", "off", "OFF", "false", "no", " 0 "] {
             assert!(!parse_graphs_env(Some(off)), "{off}");
         }
+        // MOSHI_MATVEC parsing: v2 default/fail-safe, v1 legacy,
+        // v2rN forced rows-per-warp.
+        assert_eq!(parse_matvec_env(None), MatvecMode::V2);
+        assert_eq!(parse_matvec_env(Some("v1")), MatvecMode::V1);
+        assert_eq!(parse_matvec_env(Some("bogus")), MatvecMode::V2);
+        assert_eq!(parse_matvec_env(Some("v2")), MatvecMode::V2);
+        assert_eq!(parse_matvec_env(Some(" V2 ")), MatvecMode::V2);
+        assert_eq!(parse_matvec_env(Some("v2r1")), MatvecMode::V2Forced(1));
+        assert_eq!(parse_matvec_env(Some("v2r2")), MatvecMode::V2Forced(2));
+        assert_eq!(parse_matvec_env(Some("v2r4")), MatvecMode::V2Forced(4));
+        assert_eq!(MatvecMode::V1.rpw(22528), None);
+        assert_eq!(MatvecMode::V2.rpw(22528), Some(4));
+        assert_eq!(MatvecMode::V2.rpw(4096), Some(2));
+        assert_eq!(MatvecMode::V2.rpw(1024), Some(1));
+        assert_eq!(MatvecMode::V2Forced(4).rpw(1024), Some(4));
+        // v2 kernel names per quant/rpw.
+        assert_eq!(
+            QuantKind::Q4_K.matvec_kernel_v2(4),
+            "dequant_matvec_q4_k_v2_r4"
+        );
+        assert_eq!(
+            QuantKind::Q4_K.matvec_kernel_v2(2),
+            "dequant_matvec_q4_k_v2_r2"
+        );
+        assert_eq!(
+            QuantKind::Q8_0.matvec_kernel_v2(1),
+            "dequant_matvec_q8_0_v2_r1"
+        );
     }
 
     #[test]

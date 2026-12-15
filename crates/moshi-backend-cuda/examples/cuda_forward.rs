@@ -14,7 +14,9 @@
 //! `--kv f32|f16|q8` selects KV storage (default f32).
 //! `--graphs on|off` toggles CUDA-graph replay (default on, or
 //! `MOSHI_CUDA_GRAPHS`); graph status prints with the bench summary
-//! so an A/B run proves which path actually ran.
+//! so an A/B run proves which path actually ran. `MOSHI_MATVEC`
+//! (`v1` default, `v2`, `v2r1|v2r2|v2r4`) selects the matvec
+//! kernels and likewise prints with the summary.
 //!
 //! # Real weights, Q4_K shards (convert first, see below), greedy,
 //! # token dump for parity diffing against the Q8 run.
@@ -396,6 +398,7 @@ fn main() {
     } else if let Some(stats) = summarize_ms(&times_ms) {
         println!("frame time: {}", stats.summary_line());
     }
+    println!("matvec mode: {:?} (MOSHI_MATVEC)", fwd.matvec_mode());
     let gs = fwd.graph_status();
     println!(
         "cuda graphs: enabled={} captured={} capture_failed={} graph_launches={} \

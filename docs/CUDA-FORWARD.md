@@ -368,3 +368,140 @@ so capture+replay happen before ready. Retry results:
   fewer Mimi threads contending with step, matvec tuning,
   encode/step overlap across frames is not possible (step
   needs encode output), but decode already overlaps.
+
+Update **2026-12-15 matvec v2 (Track C, compile-checked only, L4
+A/B pending)**: `MOSHI_MATVEC=v2` substitutes v2 dequant-matvec
+kernels at executor level (plan, launch counts, and graph capture
+unchanged; default remains v1, `v2r1|v2r2|v2r4` force
+rows-per-warp). Design and exact-numerics contract are documented
+on `kernels::DEQUANT_MATVEC_Q4_K_V2_CU`; summary:
+
+- **Diagnosis**: at short context the Q4_K step is 35.5 ms p95
+  while streamed weight bytes are ~3.84 GB (temporal Q4_K 3.70 GB
+  + Q8 text head 0.14 GB; depth matrices ~43 MB re-streamed 8x
+  from L2), a ~12.8 ms floor at L4 300 GB/s — so matvecs run at
+  roughly 110-140 GB/s effective, not bandwidth-saturated. The
+  largest avoidable term is v1 warp-per-row re-reading `x` for
+  every row: `sum(rows*in_dim)*4 B ~= 29.5 GB/frame` of L1/L2
+  traffic (temporal 26.3 + depth 2.7 + text head 0.5), ~8x the
+  weight bytes, with weight streaming evicting the 16 KiB `x`
+  from L1. Secondary: 14 load instructions per Q4_K sub-block
+  (6 header byte loads + 8 packed `uint` loads) and 2 `ldexpf`
+  f16 decodes per sub-block per lane.
+- **v2**: one warp computes RPW adjacent rows (auto: out_dim
+  >= 8192 -> 4, >= 2048 -> 2, else 1; stock grids 256-2000 blocks,
+  still >> 58 SMs), loading each `float4` of `x` once into
+  registers for all RPW rows (~29.5 -> ~10.3 GB/frame x traffic)
+  with RPW independent accumulator chains. Q4_K header + `qs`
+  halves load as `uint4` via `__ldcs` (evict-first, protect `x`
+  in L1; 14 -> 3 load instructions per sub-block), `x` via
+  `__ldg`, f16 scales decode by exact bit re-biasing (fallback
+  for zero/subnormal/inf/nan), `__launch_bounds__(128)` +
+  `__restrict__`. Q8_0 v2 (heads) gets RPW/`__ldg`/fast scale;
+  packed loads stay `memcpy` (34-byte blocks are 2-byte aligned).
+- **Numerics**: lane->sub-block assignment, per-sub-block `q`
+  order, accumulation expression, and shuffle tree are identical
+  to v1, and the f16/scale extraction is bit-exact (exhaustive
+  f16 mirror test + scale-packing mirror test in `kernels.rs`).
+  v2 greedy tokens should therefore be **bit-identical** to v1;
+  any diff in the A/B dump is a bug or FMA-contraction change,
+  not an accepted reassociation. No split-K (grids already
+  >= 256 blocks; would change reduction order), no smem x tiling
+  (register sharing is better at batch 1), no factored dequant
+  or dp4a/int8-x (both change numerics; next lever if v2 falls
+  short, gated on parity measurement). Gate/up is already one
+  fused matvec; silu fusion would need offset row pairing + plan
+  changes for 80 graph-cheap launches.
+- **Expected gain (estimate, not measured)**: removing ~19 GB of
+  L1/L2 x traffic plus load/decode instructions; if that traffic
+  is exposed at ~1-2 TB/s effective, 4-10 ms of step time.
+  Risks: RPW=4 register pressure/occupancy (unmeasured, no
+  min-blocks bound forced), qkv grid 768 blocks ~1.1 resident
+  waves (tail effect; `v2r2` A/B covers it), `__ldcs` evict-first
+  interacting with depth-weight L2 reuse.
+- **Verified in VM**: `cargo test -p moshi-backend-cuda` (30
+  passed), `--features cuda` (31 passed, 3 ignored),
+  `cargo check --features cuda`, clippy clean both feature sets,
+  full NVRTC module source syntax-checked as host C++ with
+  stubbed CUDA intrinsics (templates instantiate; `__ldcs`/
+  `__ldg` overloads and `__launch_bounds__` placement remain
+  NVRTC/L4-gated). New known-answer smoke
+  `CudaBackend::smoke_matvec_v2` (Q4_K + Q8_0, r1/r2/r4, odd
+  row count) runs from the existing `cuda_smoke` test on GPU.
+
+L4 A/B (exact commands, Q4_K shards as in step 7 above):
+
+```bash
+# 0. Kernel smoke incl. v2 known answers (must pass first).
+cargo test -p moshi-backend-cuda --features cuda cuda_smoke -- --nocapture
+
+# 1. Greedy parity: v2 tokens must be identical to v1.
+cargo run --release -p moshi-backend-cuda --features cuda \
+  --example cuda_forward -- --shards shards/ --frames 110 \
+  --greedy --dump-tokens q4k-v1-tokens.tsv
+MOSHI_MATVEC=v2 cargo run --release -p moshi-backend-cuda \
+  --features cuda --example cuda_forward -- --shards shards/ \
+  --frames 110 --greedy --dump-tokens q4k-v2-tokens.tsv
+diff q4k-v1-tokens.tsv q4k-v2-tokens.tsv   # expect: no token diffs
+
+# 2. Bench short + full ring, v1 vs v2 (graphs on, f32 KV).
+cargo run --release -p moshi-backend-cuda --features cuda \
+  --example cuda_forward -- --shards shards/ --greedy \
+  --warmup 10 --bench-frames 100
+MOSHI_MATVEC=v2 cargo run --release -p moshi-backend-cuda \
+  --features cuda --example cuda_forward -- --shards shards/ \
+  --greedy --warmup 10 --bench-frames 100
+cargo run --release -p moshi-backend-cuda --features cuda \
+  --example cuda_forward -- --shards shards/ --greedy \
+  --bench-at-position 3000 --warmup 0 --bench-frames 100
+MOSHI_MATVEC=v2 cargo run --release -p moshi-backend-cuda \
+  --features cuda --example cuda_forward -- --shards shards/ \
+  --greedy --bench-at-position 3000 --warmup 0 --bench-frames 100
+
+# 3. Tuning sweep if v2-auto is not clearly best (same bench).
+for m in v2r1 v2r2 v2r4; do
+  MOSHI_MATVEC=$m cargo run --release -p moshi-backend-cuda \
+    --features cuda --example cuda_forward -- --shards shards/ \
+    --greedy --warmup 10 --bench-frames 100
+done
+
+# 4. Per-kernel profile (bypasses graphs) to attribute the gain
+#    to dequant_matvec_* vs attention/other.
+MOSHI_CUDA_PROFILE=1 cargo run --release -p moshi-backend-cuda \
+  --features cuda --example cuda_forward -- --shards shards/ \
+  --greedy --warmup 2 --bench-frames 20
+MOSHI_MATVEC=v2 MOSHI_CUDA_PROFILE=1 cargo run --release \
+  -p moshi-backend-cuda --features cuda --example cuda_forward \
+  -- --shards shards/ --greedy --warmup 2 --bench-frames 20
+```
+
+Adopt v2 as default only if: smoke passes, token diff is empty,
+and short+ring p95 both improve (target: step p95 ring
+48.6 -> <= 43 ms, short 35.5 -> <= 30 ms, closing most of the
+e2e p95 gap with Mimi). If v2r2 beats v2-auto, retune
+`geometry::matvec_rpw_auto` thresholds from the profile, not by
+guesswork.
+
+Update **2026-12-15 remaining-win (strict gate MET on 8 vCPU)**:
+three tracks integrated — per-direction Mimi pools
+(`MOSHI_MIMI_ENC/DEC_THREADS`, no cross-serialization), matvec v2
+(rows-per-warp register x-reuse, now default; `MOSHI_MATVEC=v1`
+fallback), Mimi SEANet on GPU hybrid (`MOSHI_MIMI_GPU=1`, opt-in).
+Server metrics now report exact last-500/last-2000 latency
+percentiles (last500 = full-ring window of a 3500-frame run).
+L4 A/B (Cloud Run, Q4_K f32, graphs+pipeline, 3500 paced frames):
+
+- Matvec v2 parity EXACT vs v1 (110f tokens); step p95 short
+  36.7->26.4 ms, ring 49.5->38.7 ms (v2r2 ring 37.4).
+- Mimi-GPU parity: tokens 1600/1600 exact, latent diff 1.2e-7.
+- Sustained last500 (ring) p50/p95, 8 vCPU: baseline enc3/dec4
+  v1 93/95; threads2/4 91/96; threads4/3 93/95 (narrower pools
+  hurt vs old alternating 7); **matvec v2 enc3/dec4 76/77 ms,
+  3499/3500, 1 drop — strict e2e p95<80 MET**; Mimi-GPU v1
+  73/80; combined v2+Mimi-GPU 79/97 (tail regression, SM
+  contention suspected — Mimi-GPU stays opt-in).
+- 4 vCPU/16 GiB: CPU Mimi enc2/dec2 v2 p95 112; combined
+  (Mimi-GPU) p50/p95 78/81, last2000 p95 79 — borderline fail.
+  **Min spec for strict gate: 8 vCPU / 32 GiB + L4** (g2-standard-8
+  class, est. ~$0.43-0.48/30-min session at list; 4 vCPU combined
+  is ~1 ms over and may pass with tuning).

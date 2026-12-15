@@ -6,10 +6,23 @@
 //! RVQ 512 bins x 128 — every parallel kernel (conv microkernel,
 //! dot GEMM, conv-transpose, matvec, attention heads, RVQ nearest,
 //! ELU/add) is exercised. Thread counts 3 (uneven chunks) and 4
-//! are compared against 1.
+//! are compared against 1. Asymmetric per-direction pool sizes
+//! (enc != dec), including split halves running concurrently the
+//! way the server pipeline drives them, are compared against the
+//! serial reference too.
+
+use std::sync::Mutex;
 
 use moshi_audio::FRAME_SAMPLES;
 use moshi_mimi::{Mimi, MimiConfig};
+
+/// Pool thread counts are process-global; tests in this binary
+/// that mutate them must not run concurrently.
+static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+fn test_guard() -> std::sync::MutexGuard<'static, ()> {
+    TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 fn medium() -> MimiConfig {
     MimiConfig {
@@ -69,7 +82,8 @@ fn run(threads: usize, pcm: &[f32]) -> (Vec<Vec<u32>>, Vec<u32>) {
 
 #[test]
 fn threaded_bitwise_equals_serial() {
-    let prev = moshi_mimi::threads();
+    let _guard = test_guard();
+    let (prev_enc, prev_dec) = (moshi_mimi::encode_threads(), moshi_mimi::decode_threads());
     let pcm = chirp(4);
     let (tokens1, pcm1) = run(1, &pcm);
     for threads in [3, 4] {
@@ -100,5 +114,67 @@ fn threaded_bitwise_equals_serial() {
         .map(|x| x.to_bits())
         .collect();
     assert_bits_eq(&oneshot_bits, &oneshot_bits1, "oneshot decode PCM bits");
-    moshi_mimi::set_threads(prev);
+    moshi_mimi::set_encode_threads(prev_enc);
+    moshi_mimi::set_decode_threads(prev_dec);
+}
+
+/// Per-direction pools at asymmetric sizes: sequential unsplit
+/// (enc 2 / dec 4) and the server pipeline shape — split halves,
+/// decoder on a worker thread fed through a bounded channel while
+/// the main thread keeps encoding (enc 3 / dec 2) — must both be
+/// bitwise identical to the fully serial codec. This is the
+/// regression test for cross-direction dispatch: encode and
+/// decode kernels now run concurrently on separate pools, and
+/// chunking differs per direction, yet no output bit may move.
+#[test]
+fn asymmetric_pools_concurrent_bitwise_equals_serial() {
+    let _guard = test_guard();
+    let (prev_enc, prev_dec) = (moshi_mimi::encode_threads(), moshi_mimi::decode_threads());
+    let pcm = chirp(6);
+    let (tokens1, pcm1) = run(1, &pcm);
+
+    // Sequential, asymmetric the other way round.
+    moshi_mimi::set_encode_threads(2);
+    moshi_mimi::set_decode_threads(4);
+    let mut mimi = Mimi::synthetic(medium(), 42);
+    let tokens: Vec<Vec<u32>> = pcm
+        .chunks(FRAME_SAMPLES)
+        .map(|f| mimi.encode_frame(f))
+        .collect();
+    assert_eq!(tokens, tokens1, "tokens differ at enc=2/dec=4");
+    let decoded: Vec<u32> = tokens
+        .iter()
+        .flat_map(|t| mimi.decode_frame(t))
+        .map(|x| x.to_bits())
+        .collect();
+    assert_bits_eq(&decoded, &pcm1, "decode PCM bits at enc=2/dec=4");
+
+    // Concurrent split halves (pipeline shape), enc=3/dec=2.
+    moshi_mimi::set_encode_threads(3);
+    moshi_mimi::set_decode_threads(2);
+    let (mut enc, mut dec) = Mimi::synthetic(medium(), 42).split();
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u32>>(2);
+    let worker = std::thread::spawn(move || {
+        let mut out = Vec::new();
+        while let Ok(tokens) = rx.recv() {
+            out.extend(dec.decode_frame(&tokens).iter().map(|x| x.to_bits()));
+        }
+        out
+    });
+    let mut got_tokens = Vec::new();
+    for frame in pcm.chunks(FRAME_SAMPLES) {
+        let tokens = enc.encode_frame(frame);
+        tx.send(tokens.clone()).unwrap();
+        got_tokens.push(tokens);
+    }
+    drop(tx);
+    let got_pcm = worker.join().unwrap();
+    assert_eq!(
+        got_tokens, tokens1,
+        "concurrent tokens differ at enc=3/dec=2"
+    );
+    assert_bits_eq(&got_pcm, &pcm1, "concurrent decode PCM bits at enc=3/dec=2");
+
+    moshi_mimi::set_encode_threads(prev_enc);
+    moshi_mimi::set_decode_threads(prev_dec);
 }

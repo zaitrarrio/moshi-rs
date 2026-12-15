@@ -469,6 +469,13 @@ impl ConvTranspose1d {
         self.prev_ys = None;
     }
 
+    /// Phase-major weight transpose `[kernel, out_c, in_c]`
+    /// (groups == 1; empty otherwise). For the hybrid SEANet
+    /// weight export (`hybrid` module).
+    pub(crate) fn weight_t(&self) -> &[f32] {
+        &self.weight_t
+    }
+
     /// Raw transposed conv: output length `(t-1)*stride + kernel`.
     /// Parallel over output channels; per element the accumulation
     /// order is bias, then (ic, t) contributions in order — the

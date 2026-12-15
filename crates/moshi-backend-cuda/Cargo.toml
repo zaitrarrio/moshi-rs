@@ -14,6 +14,8 @@ cuda = ["dep:cudarc"]
 
 [dependencies]
 moshi-core = { path = "../moshi-core" }
+# Hybrid GPU Mimi: SEANet weights export + CPU tail/head boundary.
+moshi-mimi = { path = "../moshi-mimi" }
 serde_json.workspace = true
 thiserror.workspace = true
 cudarc = { version = "0.17", optional = true, default-features = false, features = [

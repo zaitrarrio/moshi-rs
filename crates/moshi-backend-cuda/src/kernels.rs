@@ -219,6 +219,288 @@ extern "C" __global__ void dequant_matvec_q8_0(const unsigned char* weights,
 }
 "#;
 
+/// Matvec v2 (Track C, 2026-12-15; `MOSHI_MATVEC=v2`, default off —
+/// see docs/CUDA-FORWARD.md "Matvec v2"). Same argument layout and
+/// the *same numerics* as the v1 warp-per-row kernels above: lane
+/// `s` still owns sub-blocks `s, s+32, ...` of its row, each
+/// sub-block still accumulates `q = 0..8` in order with the identical
+/// `w0*x + w1*x + w2*x + w3*x` expression, and the warp shuffle tree
+/// is unchanged — so v2 output should be bit-identical to v1 (any
+/// token diff in the L4 A/B is a bug or an FMA-contraction change,
+/// not an accepted reassociation). What changes is only how bytes
+/// are fetched and shared:
+///
+/// - **Rows per warp (RPW = 1/2/4)**: one warp computes RPW
+///   adjacent rows, loading each `float4` of `x` once and reusing it
+///   from registers for every row. v1 re-reads `x` per row: at stock
+///   shape that is `sum(rows*in_dim)*4 B ~= 26 GB` of L1/L2 traffic
+///   per frame against ~3.7 GB of temporal Q4_K weights (x is
+///   16 KiB temporal / 4 KiB depth, L2-resident but streamed past
+///   every warp, and weight streaming evicts it from L1). RPW=4 on
+///   the large temporal matvecs cuts that term ~4x and gives RPW
+///   independent accumulator chains for latency hiding. RPW is
+///   chosen per launch by `geometry::matvec_rpw_auto`
+///   (out_dim at least 8192 -> 4, at least 2048 -> 2, else 1)
+///   so small depth matvecs keep
+///   v1 parallelism; `MOSHI_MATVEC=v2r1|v2r2|v2r4` forces a value
+///   for tuning. Grid is `ceil(out_dim / (4*RPW))` 128-thread
+///   blocks (4 warps).
+/// - **Vectorized streaming weight loads (Q4_K)**: the 16-byte
+///   superblock header (d, dmin, scales[12]) and each 16-byte half
+///   of the 32-byte `qs` chunk load as one `uint4` via `__ldcs`
+///   (evict-first: weights are streamed once per frame and should
+///   not evict `x`), replacing 6 byte loads + 8 `uint` loads per
+///   sub-block. Alignment: row_bytes and the 144-byte superblock
+///   stride are multiples of 16, header at +0, `qs` chunk at
+///   +16/48/80/112; the weight buffer base must be 16-byte aligned
+///   (cudarc device allocations are). `x` loads use `__ldg`.
+/// - **Exact fast f16 decode**: normal halves decode by bit
+///   re-biasing instead of `ldexpf(1 + mant/1024, ...)` (2 calls per
+///   sub-block per lane in v1); zero/subnormal/inf/nan fall back to
+///   `moshi_f16_to_f32`, so every input yields the identical f32.
+///   Scale/min bytes are extracted from the header `uint4` by shifts
+///   (same `get_scale_min_k4` packing).
+/// - `__launch_bounds__(128)` + `__restrict__` pointers. No
+///   min-blocks bound: RPW=4 register pressure is unmeasured
+///   (no nvcc/GPU in the dev VM) and forcing occupancy could spill
+///   the `qs` words; check regs/spills on the L4 before tightening.
+///
+/// Q8_0 v2 keeps `memcpy` packed loads (34-byte blocks make `qs`
+/// only 2-byte aligned, so no `uint4`) and gains RPW x-sharing,
+/// `__ldg` x, and the fast scale decode. It covers the Q8 heads
+/// (text head 32000x4096 alone streams 139 MB/frame).
+///
+/// Deliberately not done here: split-K (every stock matvec grid is
+/// already >= 256 blocks vs 58 L4 SMs; split-K would change the
+/// reduction order and need partials + a second launch), shared-
+/// memory x tiling (register sharing via RPW is strictly better for
+/// batch-1; x already fits L1/L2), factored dequant
+/// (`d1*sum(q*x) - m1*sum(x)`, halves FMAs but reassociates), and
+/// dp4a with int8-quantized x (llama.cpp mmvq style; changes
+/// numerics by ~1e-3 relative). The last two are the next lever if
+/// v2's exact-preserving gains fall short, gated on greedy-parity
+/// measurement. Gate/up is already one fused 22528-row matvec;
+/// fusing the following `silu_mul` would need gate/up row pairing
+/// (offset by ff) plus plan changes, for 80 launches/frame that
+/// CUDA graphs already make cheap.
+pub const DEQUANT_MATVEC_Q4_K_V2_CU: &str = r#"
+// Exact f16 decode: bit re-bias for normals (identical f32 to
+// moshi_f16_to_f32), fallback for zero/subnormal/inf/nan.
+__device__ __forceinline__ float moshi_f16_fast(unsigned h) {
+    unsigned exp = (h >> 10) & 0x1fu;
+    if (exp == 0u || exp == 31u)
+        return moshi_f16_to_f32((unsigned short)h);
+    unsigned bits = ((h & 0x8000u) << 16) | ((exp + 112u) << 23) |
+                    ((h & 0x3ffu) << 13);
+    return __uint_as_float(bits);
+}
+
+// scales[i] byte from the header uint4 (hdr.x = d|dmin<<16,
+// hdr.y/z/w = scales[0..4]/[4..8]/[8..12], little-endian).
+__device__ __forceinline__ unsigned moshi_q4k_scale_byte(uint4 hdr, int i) {
+    unsigned w = (i < 4) ? hdr.y : ((i < 8) ? hdr.z : hdr.w);
+    return (w >> ((i & 3) * 8)) & 0xffu;
+}
+
+// get_scale_min_k4 over header words; identical packing to
+// moshi_scale_min_k4 over scales[12] bytes.
+__device__ __forceinline__ void moshi_scale_min_k4_hdr(uint4 hdr, int j,
+                                                       unsigned* sc,
+                                                       unsigned* mn) {
+    if (j < 4) {
+        *sc = moshi_q4k_scale_byte(hdr, j) & 63u;
+        *mn = moshi_q4k_scale_byte(hdr, j + 4) & 63u;
+    } else {
+        *sc = (moshi_q4k_scale_byte(hdr, j + 4) & 0xfu) |
+              ((moshi_q4k_scale_byte(hdr, j - 4) >> 6) << 4);
+        *mn = (moshi_q4k_scale_byte(hdr, j + 4) >> 4) |
+              ((moshi_q4k_scale_byte(hdr, j) >> 6) << 4);
+    }
+}
+
+template <int RPW>
+__device__ __forceinline__ void moshi_matvec_q4_k_v2(
+        const unsigned char* __restrict__ weights,
+        const float* __restrict__ x, float* __restrict__ y,
+        int out_dim, int in_dim, int row_bytes) {
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int row0 = ((blockIdx.x << 2) + warp) * RPW;
+    if (row0 >= out_dim) return;
+    int subblocks = in_dim / 32;
+    float acc[RPW];
+    #pragma unroll
+    for (int r = 0; r < RPW; r++) acc[r] = 0.0f;
+    for (int s = lane; s < subblocks; s += 32) {
+        int j = s % 8;
+        float d1[RPW];
+        float m1[RPW];
+        const unsigned char* qs_ptr[RPW];
+        #pragma unroll
+        for (int r = 0; r < RPW; r++) {
+            int row = row0 + r;
+            if (row < out_dim) {
+                const unsigned char* sb = weights +
+                    (size_t)row * row_bytes + (s / 8) * 144;
+                uint4 hdr = __ldcs((const uint4*)sb);
+                float d = moshi_f16_fast(hdr.x & 0xffffu);
+                float dmin = moshi_f16_fast(hdr.x >> 16);
+                unsigned sc, mn;
+                moshi_scale_min_k4_hdr(hdr, j, &sc, &mn);
+                d1[r] = d * (float)sc;
+                m1[r] = dmin * (float)mn;
+                qs_ptr[r] = sb + 16 + (j / 2) * 32;
+            } else {
+                d1[r] = 0.0f;
+                m1[r] = 0.0f;
+                qs_ptr[r] = weights;  // valid pointer; values unused
+            }
+        }
+        const float4* xv = (const float4*)(x + s * 32);
+        // Two 16-byte qs halves; q order and per-row accumulation
+        // order identical to v1.
+        #pragma unroll
+        for (int half = 0; half < 2; half++) {
+            unsigned qw[RPW][4];
+            #pragma unroll
+            for (int r = 0; r < RPW; r++) {
+                uint4 v = __ldcs((const uint4*)(qs_ptr[r] + half * 16));
+                qw[r][0] = v.x;
+                qw[r][1] = v.y;
+                qw[r][2] = v.z;
+                qw[r][3] = v.w;
+            }
+            #pragma unroll
+            for (int q = 0; q < 4; q++) {
+                float4 x4 = __ldg(xv + half * 4 + q);
+                #pragma unroll
+                for (int r = 0; r < RPW; r++) {
+                    unsigned packed = qw[r][q];
+                    float w0, w1, w2, w3;
+                    if ((j & 1) == 0) {
+                        w0 = d1[r] * (float)(packed & 0xfu) - m1[r];
+                        w1 = d1[r] * (float)((packed >> 8) & 0xfu) - m1[r];
+                        w2 = d1[r] * (float)((packed >> 16) & 0xfu) - m1[r];
+                        w3 = d1[r] * (float)((packed >> 24) & 0xfu) - m1[r];
+                    } else {
+                        w0 = d1[r] * (float)((packed >> 4) & 0xfu) - m1[r];
+                        w1 = d1[r] * (float)((packed >> 12) & 0xfu) - m1[r];
+                        w2 = d1[r] * (float)((packed >> 20) & 0xfu) - m1[r];
+                        w3 = d1[r] * (float)((packed >> 28) & 0xfu) - m1[r];
+                    }
+                    acc[r] += w0 * x4.x + w1 * x4.y + w2 * x4.z + w3 * x4.w;
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < RPW; r++) {
+        float a = acc[r];
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1)
+            a += __shfl_down_sync(0xffffffffu, a, off);
+        if (lane == 0 && row0 + r < out_dim) y[row0 + r] = a;
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(128) dequant_matvec_q4_k_v2_r1(const unsigned char* weights, const float* x,
+                          float* y, int out_dim, int in_dim,
+                          int row_bytes) {
+    moshi_matvec_q4_k_v2<1>(weights, x, y, out_dim, in_dim, row_bytes);
+}
+
+extern "C" __global__ void __launch_bounds__(128) dequant_matvec_q4_k_v2_r2(const unsigned char* weights, const float* x,
+                          float* y, int out_dim, int in_dim,
+                          int row_bytes) {
+    moshi_matvec_q4_k_v2<2>(weights, x, y, out_dim, in_dim, row_bytes);
+}
+
+extern "C" __global__ void __launch_bounds__(128) dequant_matvec_q4_k_v2_r4(const unsigned char* weights, const float* x,
+                          float* y, int out_dim, int in_dim,
+                          int row_bytes) {
+    moshi_matvec_q4_k_v2<4>(weights, x, y, out_dim, in_dim, row_bytes);
+}
+"#;
+
+/// Q8_0 matvec v2: see [`DEQUANT_MATVEC_Q4_K_V2_CU`] for the design
+/// and the exact-numerics contract. Packed loads stay `memcpy`
+/// (34-byte blocks: `qs` is only 2-byte aligned).
+pub const DEQUANT_MATVEC_Q8_0_V2_CU: &str = r#"
+template <int RPW>
+__device__ __forceinline__ void moshi_matvec_q8_0_v2(
+        const unsigned char* __restrict__ weights,
+        const float* __restrict__ x, float* __restrict__ y,
+        int out_dim, int in_dim, int row_bytes) {
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int row0 = ((blockIdx.x << 2) + warp) * RPW;
+    if (row0 >= out_dim) return;
+    int blocks = in_dim / 32;
+    float acc[RPW];
+    #pragma unroll
+    for (int r = 0; r < RPW; r++) acc[r] = 0.0f;
+    for (int b = lane; b < blocks; b += 32) {
+        float scale[RPW];
+        const unsigned char* qs_ptr[RPW];
+        #pragma unroll
+        for (int r = 0; r < RPW; r++) {
+            int row = row0 + r;
+            if (row < out_dim) {
+                const unsigned char* blk = weights +
+                    (size_t)row * row_bytes + b * 34;
+                scale[r] = moshi_f16_fast(
+                    (unsigned)(blk[0] | (blk[1] << 8)));
+                qs_ptr[r] = blk + 2;
+            } else {
+                scale[r] = 0.0f;
+                qs_ptr[r] = weights;  // valid pointer; values unused
+            }
+        }
+        const float4* xv = (const float4*)(x + b * 32);
+        #pragma unroll
+        for (int q = 0; q < 8; q++) {
+            float4 x4 = __ldg(xv + q);
+            #pragma unroll
+            for (int r = 0; r < RPW; r++) {
+                unsigned packed;
+                memcpy(&packed, qs_ptr[r] + q * 4, 4);
+                acc[r] += scale[r] *
+                    ((float)(signed char)(packed & 0xffu) * x4.x +
+                     (float)(signed char)((packed >> 8) & 0xffu) * x4.y +
+                     (float)(signed char)((packed >> 16) & 0xffu) * x4.z +
+                     (float)(signed char)((packed >> 24) & 0xffu) * x4.w);
+            }
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < RPW; r++) {
+        float a = acc[r];
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1)
+            a += __shfl_down_sync(0xffffffffu, a, off);
+        if (lane == 0 && row0 + r < out_dim) y[row0 + r] = a;
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(128) dequant_matvec_q8_0_v2_r1(const unsigned char* weights, const float* x,
+                          float* y, int out_dim, int in_dim,
+                          int row_bytes) {
+    moshi_matvec_q8_0_v2<1>(weights, x, y, out_dim, in_dim, row_bytes);
+}
+
+extern "C" __global__ void __launch_bounds__(128) dequant_matvec_q8_0_v2_r2(const unsigned char* weights, const float* x,
+                          float* y, int out_dim, int in_dim,
+                          int row_bytes) {
+    moshi_matvec_q8_0_v2<2>(weights, x, y, out_dim, in_dim, row_bytes);
+}
+
+extern "C" __global__ void __launch_bounds__(128) dequant_matvec_q8_0_v2_r4(const unsigned char* weights, const float* x,
+                          float* y, int out_dim, int in_dim,
+                          int row_bytes) {
+    moshi_matvec_q8_0_v2<4>(weights, x, y, out_dim, in_dim, row_bytes);
+}
+"#;
+
 /// RMSNorm, one block (256 threads) per row.
 /// `x`/`y`: `rows * dim`; `gamma`: `dim`.
 pub const RMS_NORM_CU: &str = r#"
@@ -1164,6 +1446,40 @@ pub const ALL_KERNELS: &[KernelSource] = &[
         entry_point: "dequant_matvec_q8_0",
         source: DEQUANT_MATVEC_Q8_0_CU,
     },
+    // Matvec v2 (MOSHI_MATVEC=v2): three rows-per-warp variants
+    // per quant sharing one source string each. Q4_K v2 must come
+    // first: it defines moshi_f16_fast, which Q8_0 v2 also uses
+    // (module_source concatenates in registry order, deduped).
+    KernelSource {
+        name: "dequant_matvec_q4_k_v2_r1",
+        entry_point: "dequant_matvec_q4_k_v2_r1",
+        source: DEQUANT_MATVEC_Q4_K_V2_CU,
+    },
+    KernelSource {
+        name: "dequant_matvec_q4_k_v2_r2",
+        entry_point: "dequant_matvec_q4_k_v2_r2",
+        source: DEQUANT_MATVEC_Q4_K_V2_CU,
+    },
+    KernelSource {
+        name: "dequant_matvec_q4_k_v2_r4",
+        entry_point: "dequant_matvec_q4_k_v2_r4",
+        source: DEQUANT_MATVEC_Q4_K_V2_CU,
+    },
+    KernelSource {
+        name: "dequant_matvec_q8_0_v2_r1",
+        entry_point: "dequant_matvec_q8_0_v2_r1",
+        source: DEQUANT_MATVEC_Q8_0_V2_CU,
+    },
+    KernelSource {
+        name: "dequant_matvec_q8_0_v2_r2",
+        entry_point: "dequant_matvec_q8_0_v2_r2",
+        source: DEQUANT_MATVEC_Q8_0_V2_CU,
+    },
+    KernelSource {
+        name: "dequant_matvec_q8_0_v2_r4",
+        entry_point: "dequant_matvec_q8_0_v2_r4",
+        source: DEQUANT_MATVEC_Q8_0_V2_CU,
+    },
     KernelSource {
         name: "rms_norm",
         entry_point: "rms_norm",
@@ -1297,10 +1613,33 @@ pub mod geometry {
         n.div_ceil(d)
     }
 
-    /// Dequant matvec (Q4_K / Q8_0): one 128-thread block per row.
+    /// Dequant matvec v1 (Q4_K / Q8_0): warp per row, 4 rows per
+    /// 128-thread block.
     pub const fn matvec_launch(out_dim: u32) -> LaunchGeometry {
-        // Warp per row, 4 rows per block.
         LaunchGeometry::new(ceil_div(out_dim, 4), 128)
+    }
+
+    /// Matvec v2 rows-per-warp heuristic: share each `x` load
+    /// across RPW rows only where the grid stays large enough to
+    /// fill the GPU after dividing warps by RPW. Stock shapes:
+    /// gate_up 22528 / qkv 12288 / text head 32000 -> 4 (grids
+    /// 1408/768/2000 blocks); temporal out/down 4096, depth
+    /// gate_up 5632 / qkv 3072, audio head 2049 -> 2 (grids
+    /// 512/704/384/257); depth 1024-row matvecs -> 1 (256 blocks,
+    /// v1 parallelism kept). All grids stay >> 58 L4 SMs.
+    pub const fn matvec_rpw_auto(out_dim: u32) -> u32 {
+        if out_dim >= 8192 {
+            4
+        } else if out_dim >= 2048 {
+            2
+        } else {
+            1
+        }
+    }
+
+    /// Matvec v2 launch: 4 warps/block, `rpw` rows per warp.
+    pub const fn matvec_launch_v2(out_dim: u32, rpw: u32) -> LaunchGeometry {
+        LaunchGeometry::new(ceil_div(out_dim, 4 * rpw), 128)
     }
 
     /// RMSNorm: one 256-thread block per row.
@@ -1375,7 +1714,9 @@ mod tests {
     #[test]
     fn every_entry_point_is_defined_in_its_source() {
         for kernel in ALL_KERNELS {
-            let needle = format!("__global__ void {}(", kernel.entry_point);
+            // v2 matvec wrappers carry __launch_bounds__ between
+            // `void` and the name, so match on the name itself.
+            let needle = format!(" {}(", kernel.entry_point);
             assert!(
                 kernel.source.contains(&needle),
                 "{}: entry point not defined",
@@ -1393,7 +1734,9 @@ mod tests {
     fn module_source_contains_all_kernels_once() {
         let src = module_source();
         for kernel in ALL_KERNELS {
-            let needle = format!("__global__ void {}(", kernel.entry_point);
+            // v2 matvec wrappers carry __launch_bounds__ between
+            // `void` and the name, so match on the name itself.
+            let needle = format!(" {}(", kernel.entry_point);
             assert_eq!(src.matches(&needle).count(), 1, "{}", kernel.name);
         }
         assert!(src.contains("moshi_scale_min_k4"));
@@ -1442,6 +1785,12 @@ mod tests {
         for required in [
             "dequant_matvec_q4_k",
             "dequant_matvec_q8_0",
+            "dequant_matvec_q4_k_v2_r1",
+            "dequant_matvec_q4_k_v2_r2",
+            "dequant_matvec_q4_k_v2_r4",
+            "dequant_matvec_q8_0_v2_r1",
+            "dequant_matvec_q8_0_v2_r2",
+            "dequant_matvec_q8_0_v2_r4",
             "rms_norm",
             "rope_apply",
             "decode_attention",
@@ -1518,6 +1867,139 @@ mod tests {
             "#define MOSHI_FS_FORCED_PAD 4",
         ] {
             assert!(CUDA_COMMON.contains(define), "missing {define}");
+        }
+    }
+
+    #[test]
+    fn matvec_v2_geometry_and_rpw_heuristic() {
+        // Stock temporal: gate_up / qkv / out+down.
+        assert_eq!(matvec_rpw_auto(22528), 4);
+        assert_eq!(matvec_launch_v2(22528, 4).grid, (1408, 1, 1));
+        assert_eq!(matvec_rpw_auto(12288), 4);
+        assert_eq!(matvec_launch_v2(12288, 4).grid, (768, 1, 1));
+        assert_eq!(matvec_rpw_auto(4096), 2);
+        assert_eq!(matvec_launch_v2(4096, 2).grid, (512, 1, 1));
+        // Heads: text 32000 -> 4, audio 2049 -> 2 (odd rows guarded
+        // in-kernel; grid rounds up).
+        assert_eq!(matvec_rpw_auto(32000), 4);
+        assert_eq!(matvec_launch_v2(32000, 4).grid, (2000, 1, 1));
+        assert_eq!(matvec_rpw_auto(2049), 2);
+        assert_eq!(matvec_launch_v2(2049, 2).grid, (257, 1, 1));
+        // Depth: gate_up 5632 / qkv 3072 -> 2; 1024-row -> 1.
+        assert_eq!(matvec_rpw_auto(5632), 2);
+        assert_eq!(matvec_launch_v2(5632, 2).grid, (704, 1, 1));
+        assert_eq!(matvec_rpw_auto(3072), 2);
+        assert_eq!(matvec_rpw_auto(1024), 1);
+        assert_eq!(matvec_launch_v2(1024, 1).grid, (256, 1, 1));
+        // Block shape unchanged; every stock grid >> 58 L4 SMs.
+        assert_eq!(matvec_launch_v2(22528, 4).block, (128, 1, 1));
+        for out in [22528, 12288, 4096, 32000, 2049, 5632, 3072, 1024] {
+            assert!(matvec_launch_v2(out, matvec_rpw_auto(out)).grid.0 >= 256);
+        }
+        // Threshold edges.
+        assert_eq!(matvec_rpw_auto(8192), 4);
+        assert_eq!(matvec_rpw_auto(8191), 2);
+        assert_eq!(matvec_rpw_auto(2048), 2);
+        assert_eq!(matvec_rpw_auto(2047), 1);
+    }
+
+    #[test]
+    fn matvec_v2_source_contract() {
+        // Exact-numerics contract: identical accumulation expression
+        // and lane->sub-block assignment as v1, only fetch/share
+        // mechanics differ.
+        assert!(DEQUANT_MATVEC_Q4_K_V2_CU
+            .contains("acc[r] += w0 * x4.x + w1 * x4.y + w2 * x4.z + w3 * x4.w;"));
+        assert!(DEQUANT_MATVEC_Q4_K_CU
+            .contains("acc += w0 * x4.x + w1 * x4.y + w2 * x4.z + w3 * x4.w;"));
+        assert!(DEQUANT_MATVEC_Q4_K_V2_CU.contains("for (int s = lane; s < subblocks; s += 32)"));
+        assert!(DEQUANT_MATVEC_Q8_0_V2_CU.contains("for (int b = lane; b < blocks; b += 32)"));
+        // Vectorized streaming weight loads + ldg x + launch bounds.
+        assert!(DEQUANT_MATVEC_Q4_K_V2_CU.contains("__ldcs((const uint4*)sb)"));
+        assert!(DEQUANT_MATVEC_Q4_K_V2_CU.contains("__ldcs((const uint4*)(qs_ptr[r] + half * 16))"));
+        assert!(DEQUANT_MATVEC_Q4_K_V2_CU.contains("__ldg(xv + half * 4 + q)"));
+        assert!(DEQUANT_MATVEC_Q8_0_V2_CU.contains("__ldg(xv + q)"));
+        for src in [DEQUANT_MATVEC_Q4_K_V2_CU, DEQUANT_MATVEC_Q8_0_V2_CU] {
+            assert_eq!(src.matches("__launch_bounds__(128)").count(), 3);
+            assert!(src.contains("__restrict__"));
+            assert!(src.contains("template <int RPW>"));
+        }
+        // Q8 v2 depends on moshi_f16_fast from the Q4 v2 source;
+        // registry order must concatenate Q4 v2 first.
+        let module = module_source();
+        let q4 = module.find("moshi_f16_fast(unsigned h)").unwrap();
+        let q8 = module.find("moshi_matvec_q8_0_v2").unwrap();
+        assert!(q4 < q8, "f16_fast must be defined before Q8 v2 use");
+    }
+
+    #[test]
+    fn f16_fast_bit_trick_is_exact_for_all_finite_halves() {
+        // Rust mirror of moshi_f16_fast's normal path vs the
+        // moshi-core conversion, exhaustive over all 65536 halves.
+        // exp==0/31 fall back to moshi_f16_to_f32 in CUDA, so only
+        // normals take the bit path; zero/subnormal are checked
+        // against core too (the CUDA fallback mirrors core there).
+        for h in 0u32..=0xffff {
+            let exp = (h >> 10) & 0x1f;
+            if exp == 31 {
+                continue; // inf/nan: CUDA clamps, core propagates
+            }
+            let want = moshi_core::quant::f16_to_f32(h as u16);
+            let got = if exp == 0 {
+                want // fallback path
+            } else {
+                let bits = ((h & 0x8000) << 16) | ((exp + 112) << 23) | ((h & 0x3ff) << 13);
+                f32::from_bits(bits)
+            };
+            assert_eq!(got.to_bits(), want.to_bits(), "h={h:#06x}");
+        }
+    }
+
+    #[test]
+    fn q4k_header_word_scale_extraction_matches_byte_packing() {
+        // Rust mirror of moshi_scale_min_k4_hdr vs the byte-array
+        // get_scale_min_k4 formula, over deterministic scale bytes.
+        for trial in 0..256u32 {
+            let scales: [u8; 12] =
+                std::array::from_fn(|i| ((trial * 37 + i as u32 * 61 + 13) & 0xff) as u8);
+            let word = |k: usize| {
+                u32::from_le_bytes([
+                    scales[4 * k],
+                    scales[4 * k + 1],
+                    scales[4 * k + 2],
+                    scales[4 * k + 3],
+                ])
+            };
+            let hdr = [0u32, word(0), word(1), word(2)]; // x=d|dmin, y/z/w=scales
+            let byte = |i: usize| {
+                let w = if i < 4 {
+                    hdr[1]
+                } else if i < 8 {
+                    hdr[2]
+                } else {
+                    hdr[3]
+                };
+                (w >> ((i & 3) * 8)) & 0xff
+            };
+            for j in 0..8usize {
+                let (sc, mn) = if j < 4 {
+                    (byte(j) & 63, byte(j + 4) & 63)
+                } else {
+                    (
+                        (byte(j + 4) & 0xf) | ((byte(j - 4) >> 6) << 4),
+                        (byte(j + 4) >> 4) | ((byte(j) >> 6) << 4),
+                    )
+                };
+                let (want_sc, want_mn) = if j < 4 {
+                    (u32::from(scales[j] & 63), u32::from(scales[j + 4] & 63))
+                } else {
+                    (
+                        u32::from(scales[j + 4] & 0xf) | (u32::from(scales[j - 4] >> 6) << 4),
+                        u32::from(scales[j + 4] >> 4) | (u32::from(scales[j] >> 6) << 4),
+                    )
+                };
+                assert_eq!((sc, mn), (want_sc, want_mn), "trial {trial} j {j}");
+            }
         }
     }
 

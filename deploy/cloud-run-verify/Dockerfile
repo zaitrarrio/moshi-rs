@@ -11,6 +11,6 @@ WORKDIR /app
 COPY . /app
 RUN cargo build --release -p moshi-cli \
  && cargo build --release -p moshi-server --features cuda \
- && cargo build --release -p moshi-backend-cuda --features cuda --example cuda_forward \
+ && cargo build --release -p moshi-backend-cuda --features cuda --example cuda_forward --example mimi_gpu_parity \
  && cargo build --release -p moshi-mimi --example bench
 CMD ["bash", "scripts/l4-verify-e2e.sh"]

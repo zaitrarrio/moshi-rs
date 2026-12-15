@@ -7,8 +7,8 @@ and GPU memory) to Cloud Storage; new session replicas restore
 from the snapshot instead of pulling an image and loading ~8.6 GB
 of weights.
 
-**Status: sustained throughput realtime on L4; per-frame e2e
-latency p95 still slightly over 80 ms at full ring.** Nothing
+**Status: strict e2e p95<80 ms at full ring MET on 8 vCPU
+(matvec v2, enc3/dec4: last500 p95 77 ms, 3499/3500).** Nothing
 has been applied to a GCP project (GKE blocked by
 GPUS_ALL_REGIONS=0; verification ran on Cloud Run L4 jobs).
 Sustained run 2026-12-15 (scripts/l4-verify-e2e.sh, 3500 paced
@@ -25,15 +25,14 @@ Graphs: captured cleanly, token parity exact (110/110 text,
 and fixed a drop-policy latch bug (transient stall dropped the
 rest of the session; now resyncs, regression-tested) and moved
 graph capture into warmup.
-Manifest defaults: backend cuda, weights q4k, KV f32 (fastest
-measured), pipeline+graphs on, Mimi threads 3 (4 vCPU pod; the
-8 vCPU verify host used 7 — CPU sizing for realtime on
-g2-standard-4 is unmeasured, see Cost).
+Manifest defaults: backend cuda, weights q4k, KV f32, matvec v2,
+pipeline+graphs on, Mimi enc3/dec4 on an 8 vCPU pod (measured
+min spec; 4 vCPU combined p95 81 ms, CPU-Mimi 112 ms).
 
 ## Shape
 
 - **Autopilot, one NVIDIA L4 (24 GB) per session pod**
-  (g2-standard-4 class: 4 vCPU / 16 GiB). L4 is the GPU Kyutai
+  (g2-standard-8 class: 8 vCPU / 32 GiB). L4 is the GPU Kyutai
   quotes ~200 ms practical latency on and the smallest GKE GPU
   that comfortably holds Moshi (Q8 ~8.5 GB resident incl. Mimi).
   T4 (16 GB) is unproven for Moshi and Turing-generation; not
@@ -61,17 +60,14 @@ g2-standard-4 is unmeasured, see Cost).
 
 From the Dec 14, 2026 analysis (us-central1 list prices):
 
-- L4 node $0.707/hr + Autopilot GPU premium $0.067/hr ≈
-  **$0.77/hr per concurrent session**, i.e. **~$0.35–0.39 per
-  30-min session** at one session per GPU (Standard mode drops
-  the premium). Measured basis caveat: sustained throughput was
-  verified on an 8 vCPU / 32 GiB Cloud Run L4 host (Mimi
-  threads=7, encode+decode ~31 ms/frame CPU); the
-  g2-standard-4 pod (4 vCPU, threads=3) Mimi CPU time is
-  unmeasured — if realtime needs 8 vCPU, session cost rises
-  with the larger node (g2-standard-8 class). 2 sessions/GPU:
-  transformer p95 ~49-51 ms > 40 ms threshold, not feasible;
-  cost stays one session per GPU.
+- Strict-gate min spec measured 2026-12-15 is 8 vCPU / 32 GiB
+  + L4 (g2-standard-8 class): est. **~$0.43–0.48 per 30-min
+  session** at list (node+premium; Standard drops premium).
+  The earlier $0.35–0.39 assumed g2-standard-4, which measured
+  p95 81 ms (combined Mimi-GPU) to 112 ms (CPU Mimi) — ~1 ms
+  over with Mimi-GPU, may pass with tuning, not claimed.
+  2 sessions/GPU: step p95 ~39 ms ring but e2e/Mimi contention
+  untested; cost stays one session per GPU.
 - **Idle ≈ $0**: cluster fee $0.10/hr (~$73/mo), covered by the
   $74.40/mo free-tier credit for one zonal Autopilot cluster.
   At 0 replicas no GPU nodes exist. Snapshot storage + any load

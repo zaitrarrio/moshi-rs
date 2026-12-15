@@ -18,16 +18,21 @@
 //! `cargo check -p moshi-backend-cuda --features cuda`; runtime
 //! correctness vs the moshi-core CPU reference remains an open gate on
 //! a real NVIDIA machine.
+//!
+//! [`mimi`] is the hybrid GPU Mimi SEANet (SEANet convs on CUDA,
+//! transformer + RVQ on CPU behind `MOSHI_MIMI_GPU=1`, default off;
+//! docs/MIMI-GPU.md).
 
 pub mod forward;
 pub mod kernels;
+pub mod mimi;
 pub mod shard_source;
 pub mod stats;
 
 #[cfg(feature = "cuda")]
 pub mod device;
 
-pub use forward::{FrameScalars, GraphStatus};
+pub use forward::{parse_matvec_env, FrameScalars, GraphStatus, MatvecMode};
 pub use kernels::{KernelSource, LaunchGeometry};
 pub use shard_source::{ShardByteSource, ShardSourceOptions};
 pub use stats::{summarize_ms, FrameTimeStats};

@@ -32,6 +32,7 @@ fn server_smoke_tiny() {
         shard_dir: dir.join("shards"),
         shard_verify_sha256: true,
         pipeline: true,
+        mimi_gpu: false,
     };
     std::thread::spawn(move || {
         let _ = moshi_server::serve(cfg);

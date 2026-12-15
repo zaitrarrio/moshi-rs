@@ -93,12 +93,15 @@ spec:
             # shard set from the Q8 GGUF with:
             #   moshi-cli convert-q4k --in model.q8.gguf --out-dir shards/
             - { name: MOSHI_WEIGHTS, value: "q4k" } # Q4_K shards, CUDA only; set MOSHI_SHARD_BASE_URL below
-            # Pipelined Mimi decode + CUDA graphs: e2e close-out
-            # (docs/CUDA-FORWARD.md). Mimi threads sized for the
-            # 8 vCPU verify host; on g2-standard-4 (4 vCPU) use 3.
+            # Pipelined Mimi decode + CUDA graphs + matvec v2
+            # (default): strict e2e p95<80 at full ring verified
+            # 2026-12-15 on 8 vCPU (last500 p95 77 ms, enc3/dec4).
+            # 4 vCPU measured p95 81-112 ms: 8 vCPU is the min
+            # spec. Legacy MOSHI_MIMI_THREADS sizes EACH direction.
             - { name: MOSHI_PIPELINE, value: "1" }
             - { name: MOSHI_CUDA_GRAPHS, value: "1" }
-            - { name: MOSHI_MIMI_THREADS, value: "3" }
+            - { name: MOSHI_MIMI_ENC_THREADS, value: "3" }
+            - { name: MOSHI_MIMI_DEC_THREADS, value: "4" }
             # - { name: MOSHI_SHARD_DIR, value: "/models/shards" }
             # - { name: MOSHI_SHARD_BASE_URL, value: "https://.../moshika-q4k/" }
             # - { name: MOSHI_SHARD_VERIFY_SHA256, value: "1" } # default on
@@ -114,9 +117,10 @@ spec:
             limits:
               nvidia.com/gpu: 1
             requests:
-              # g2-standard-4 class: 4 vCPU / 16 GiB / 1x L4 (24 GB).
-              cpu: "4"
-              memory: "16Gi"
+              # g2-standard-8 class: 8 vCPU / 32 GiB / 1x L4 (24 GB) —
+              # measured min spec for strict p95<80 (4 vCPU fails).
+              cpu: "8"
+              memory: "32Gi"
               # Weights land in emptyDir on first start (Q8 GGUF
               # 8.17 GB + Mimi 0.39 GB); the snapshot also captures
               # rootfs/emptyDir, so restored replicas skip the

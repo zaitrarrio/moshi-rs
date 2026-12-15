@@ -47,12 +47,26 @@ fn main() {
     let src = args.get(1).map(String::as_str).unwrap_or("synthetic");
     let frames: usize = args.get(2).map(|s| s.parse().unwrap()).unwrap_or(40);
     let warmup: usize = args.get(3).map(|s| s.parse().unwrap()).unwrap_or(60);
-    // Optional 4th arg: comma thread list, e.g. 1,2,4,8. Each
-    // count re-runs warmup+timed from reset state in-process.
-    let thread_list: Vec<usize> = args
+    // Optional 4th arg: comma thread list, e.g. 1,2,4,8 (both
+    // pools) or encxdec pairs, e.g. 2x4,3x3,3x4,4x3. Each entry
+    // re-runs warmup+timed from reset state in-process. Note this
+    // bench is sequential (encode then decode), so it sizes each
+    // direction in isolation; concurrent contention only shows
+    // in the pipelined server e2e.
+    let thread_list: Vec<(usize, usize)> = args
         .get(4)
-        .map(|s| s.split(',').map(|v| v.trim().parse().unwrap()).collect())
-        .unwrap_or_else(|| vec![moshi_mimi::threads()]);
+        .map(|s| {
+            s.split(',')
+                .map(|v| match v.trim().split_once('x') {
+                    Some((e, d)) => (e.trim().parse().unwrap(), d.trim().parse().unwrap()),
+                    None => {
+                        let n: usize = v.trim().parse().unwrap();
+                        (n, n)
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_else(|| vec![(moshi_mimi::encode_threads(), moshi_mimi::decode_threads())]);
 
     let t0 = Instant::now();
     let mut mimi = if src == "synthetic" {
@@ -61,17 +75,25 @@ fn main() {
         Mimi::load_safetensors(MimiConfig::v0_1(8), src).expect("load weights")
     };
     println!(
-        "source={src} loaded/built in {:.2?}; threads env={:?} available_parallelism={:?}",
+        "source={src} loaded/built in {:.2?}; enc_threads={} dec_threads={} spin={} \
+         env(enc/dec/legacy/spin)={:?}/{:?}/{:?}/{:?} available_parallelism={:?}",
         t0.elapsed(),
+        moshi_mimi::encode_threads(),
+        moshi_mimi::decode_threads(),
+        moshi_mimi::spin_iterations(),
+        std::env::var("MOSHI_MIMI_ENC_THREADS").ok(),
+        std::env::var("MOSHI_MIMI_DEC_THREADS").ok(),
         std::env::var("MOSHI_MIMI_THREADS").ok(),
+        std::env::var("MOSHI_MIMI_SPIN").ok(),
         std::thread::available_parallelism().map(|n| n.get())
     );
 
     let pcm = signal(warmup + frames);
-    for &threads in &thread_list {
-        moshi_mimi::set_threads(threads);
+    for &(enc_threads, dec_threads) in &thread_list {
+        moshi_mimi::set_encode_threads(enc_threads);
+        moshi_mimi::set_decode_threads(dec_threads);
         mimi.reset();
-        println!("--- threads={threads} ---");
+        println!("--- enc_threads={enc_threads} dec_threads={dec_threads} ---");
         // Warmup: prime streaming state and grow KV caches toward the
         // 250-position context (2 positions/frame).
         let mut tokens: Vec<Vec<u32>> = Vec::new();

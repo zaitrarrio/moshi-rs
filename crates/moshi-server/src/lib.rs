@@ -17,7 +17,9 @@
 //! wired into the session loop and L4-verified 2026-12-14 (Cloud Run
 //! L4, docs/CUDA-FORWARD.md): greedy parity vs CPU, but Q8 frame time
 //! ~87-93 ms > 80 ms budget — near-realtime, not realtime, until
-//! Q4_K / kernel tuning lands. Mimi encode/decode still CPU.
+//! Q4_K / kernel tuning lands. Mimi encode/decode CPU by default;
+//! `MOSHI_MIMI_GPU=1` (CUDA backend + feature) moves the SEANet conv
+//! stacks to GPU, transformer+RVQ stay CPU (docs/MIMI-GPU.md).
 //!
 //! Pipeline (default on for real/CUDA engines, `MOSHI_PIPELINE=0`
 //! disables): the session thread runs read -> Mimi encode ->
@@ -28,10 +30,17 @@
 //! starts as soon as step N finishes, so the pipeline adds no
 //! frame of latency — it only overlaps decode(N) with
 //! encode+step(N+1), taking Mimi decode (~18 ms measured) off the
-//! critical path. Both Mimi halves dispatch into the same global
-//! pool (dispatch lock serializes them, no oversubscription), so
-//! size `MOSHI_MIMI_THREADS` for one direction (e.g. 7 on 8 vCPU),
-//! not double. The tiny synthetic engine stays sequential.
+//! critical path. Each Mimi half dispatches into its own pool
+//! (encode / decode), so their kernels run concurrently instead
+//! of serializing on one dispatch lock; size the pools so
+//! enc + dec fits the core count — e.g. enc 3 / dec 4 via
+//! `MOSHI_MIMI_ENC_THREADS`/`MOSHI_MIMI_DEC_THREADS` on 8 vCPU
+//! (the session thread is
+//! the encode caller and also runs the step; decode also overlaps
+//! the step, when the encode pool is idle). The legacy
+//! `MOSHI_MIMI_THREADS` now sizes EACH direction, so 7 alone
+//! would oversubscribe that host 7+7. The tiny synthetic engine
+//! stays sequential.
 //!
 //! Weights selection: `MOSHI_WEIGHTS=q8` (default, unchanged: the
 //! Q8 GGUF at `<MOSHI_MODEL_DIR>/model.q8.gguf`, CPU or CUDA) or
@@ -122,6 +131,10 @@ pub struct Config {
     /// worker thread (`MOSHI_PIPELINE`, default on; real/CUDA
     /// engines only — tiny stays sequential either way).
     pub pipeline: bool,
+    /// Hybrid GPU Mimi SEANet (`MOSHI_MIMI_GPU=1`, default off).
+    /// Requires `MOSHI_BACKEND=cuda` and the `cuda` feature;
+    /// transformer + RVQ remain CPU either way.
+    pub mimi_gpu: bool,
 }
 
 impl Config {
@@ -163,6 +176,7 @@ impl Config {
                     .as_str(),
                 "0" | "false" | "no"
             ),
+            mimi_gpu: moshi_backend_cuda::mimi::mimi_gpu_enabled(),
             pipeline: !matches!(
                 env_or("MOSHI_PIPELINE", "1")
                     .trim()
@@ -196,7 +210,10 @@ pub struct DropPolicy {
 }
 impl DropPolicy {
     pub fn new(start: Instant) -> Self {
-        Self { epoch: start, epoch_frame: 0 }
+        Self {
+            epoch: start,
+            epoch_frame: 0,
+        }
     }
     /// True if frame `frames` (0-based count of frames seen,
     /// dropped included) should be dropped at time `now`.
@@ -247,6 +264,11 @@ pub struct Metrics {
     /// real token decodes, not pad-silence frames.
     pub stage_us_sum: [AtomicU64; 3],
     pub stage_count: [AtomicU64; 3],
+    /// Last 2000 per-frame e2e latencies (ms, arrival order) for
+    /// exact tail percentiles; render() reports last-500 (the
+    /// full-ring window of a 3500-frame sustained run) and
+    /// last-2000 p50/p95/max.
+    pub frame_ms_samples: Mutex<std::collections::VecDeque<u64>>,
 }
 impl Metrics {
     pub fn record_frame_ms(&self, ms: u64) {
@@ -254,6 +276,12 @@ impl Metrics {
         let idx = edges.iter().position(|&e| ms <= e).unwrap_or(8);
         self.frame_ms_buckets[idx].fetch_add(1, Ordering::Relaxed);
         self.frame_ms_sum.fetch_add(ms, Ordering::Relaxed);
+        if let Ok(mut q) = self.frame_ms_samples.lock() {
+            if q.len() >= 2000 {
+                q.pop_front();
+            }
+            q.push_back(ms);
+        }
     }
     pub fn record_stage(&self, stage: Stage, dur: Duration) {
         let idx = match stage {
@@ -288,6 +316,24 @@ impl Metrics {
         s += &format!("moshi_frame_ms_sum {}\n", g(&self.frame_ms_sum));
         s += &format!("moshi_frame_ms_count {}\n", cum);
         s += &format!("moshi_decode_dropped_total {}\n", g(&self.decode_dropped));
+        if let Ok(q) = self.frame_ms_samples.lock() {
+            for window in [500usize, 2000] {
+                let start = q.len().saturating_sub(window);
+                let mut v: Vec<u64> = q.iter().skip(start).copied().collect();
+                if v.is_empty() {
+                    continue;
+                }
+                v.sort_unstable();
+                let pct = |p: usize| v[((v.len() * p).div_ceil(100)).saturating_sub(1).min(v.len() - 1)];
+                s += &format!(
+                    "moshi_frame_ms_last{window}_count {}\nmoshi_frame_ms_last{window}_p50 {}\nmoshi_frame_ms_last{window}_p95 {}\nmoshi_frame_ms_last{window}_max {}\n",
+                    v.len(),
+                    pct(50),
+                    pct(95),
+                    v[v.len() - 1]
+                );
+            }
+        }
         for (i, stage) in ["encode", "step", "decode"].iter().enumerate() {
             s += &format!(
                 "moshi_stage_ms_sum{{stage=\"{stage}\"}} {:.3}\n",
@@ -600,17 +646,125 @@ pub fn ensure_shards(cfg: &Config) -> Result<bool, String> {
 }
 
 // ---------------------------------------------------------------- engine
+
+// ---------------------------------------------------------------- codec
+/// Mimi encode half: CPU, or hybrid GPU SEANet + CPU tail
+/// (`MOSHI_MIMI_GPU=1`). Same tokens contract either way; GPU
+/// errors surface as `Err` (state unspecified until reset).
+pub enum CodecEncoder {
+    Cpu(Box<MimiEncoder>),
+    #[cfg(feature = "cuda")]
+    Gpu(Box<moshi_backend_cuda::mimi::GpuMimiEncoder>),
+}
+
+impl CodecEncoder {
+    fn encode_frame(&mut self, pcm: &[f32]) -> Result<Vec<u32>, String> {
+        match self {
+            CodecEncoder::Cpu(enc) => Ok(enc.encode_frame(pcm)),
+            #[cfg(feature = "cuda")]
+            CodecEncoder::Gpu(enc) => enc
+                .encode_frame(pcm)
+                .map_err(|e| format!("mimi gpu encode: {e}")),
+        }
+    }
+
+    fn reset(&mut self) {
+        match self {
+            CodecEncoder::Cpu(enc) => enc.reset(),
+            #[cfg(feature = "cuda")]
+            CodecEncoder::Gpu(enc) => {
+                if let Err(e) = enc.reset() {
+                    log("mimi_gpu_reset_error", &[("error", &e.to_string())]);
+                }
+            }
+        }
+    }
+}
+
+/// Mimi decode half; see [`CodecEncoder`]. `Send` in both variants
+/// so the pipeline decode worker can own it.
+pub enum CodecDecoder {
+    Cpu(Box<MimiDecoder>),
+    #[cfg(feature = "cuda")]
+    Gpu(Box<moshi_backend_cuda::mimi::GpuMimiDecoder>),
+}
+
+impl CodecDecoder {
+    fn decode_frame(&mut self, tokens: &[u32]) -> Result<Vec<f32>, String> {
+        match self {
+            CodecDecoder::Cpu(dec) => Ok(dec.decode_frame(tokens)),
+            #[cfg(feature = "cuda")]
+            CodecDecoder::Gpu(dec) => dec
+                .decode_frame(tokens)
+                .map_err(|e| format!("mimi gpu decode: {e}")),
+        }
+    }
+
+    fn reset(&mut self) {
+        match self {
+            CodecDecoder::Cpu(dec) => dec.reset(),
+            #[cfg(feature = "cuda")]
+            CodecDecoder::Gpu(dec) => {
+                if let Err(e) = dec.reset() {
+                    log("mimi_gpu_reset_error", &[("error", &e.to_string())]);
+                }
+            }
+        }
+    }
+}
+
+/// Split Mimi into codec halves, GPU SEANet when configured.
+/// Fails loudly (never silently CPU) when `MOSHI_MIMI_GPU=1` but
+/// the backend/feature cannot honor it.
+fn make_codec(mimi: Mimi, cfg: &Config) -> Result<(CodecEncoder, CodecDecoder), String> {
+    let (enc, dec) = mimi.split();
+    if !cfg.mimi_gpu {
+        return Ok((
+            CodecEncoder::Cpu(Box::new(enc)),
+            CodecDecoder::Cpu(Box::new(dec)),
+        ));
+    }
+    if cfg.backend != Backend::Cuda {
+        return Err("MOSHI_MIMI_GPU=1 requires MOSHI_BACKEND=cuda".into());
+    }
+    #[cfg(not(feature = "cuda"))]
+    return Err("MOSHI_MIMI_GPU=1 but binary built without --features cuda".into());
+    #[cfg(feature = "cuda")]
+    {
+        use moshi_backend_cuda::mimi::{GpuMimiDecoder, GpuMimiEncoder};
+        let enc = GpuMimiEncoder::new(0, enc).map_err(|e| format!("mimi gpu encoder: {e}"))?;
+        let dec = GpuMimiDecoder::new(0, dec).map_err(|e| format!("mimi gpu decoder: {e}"))?;
+        log(
+            "mimi_gpu",
+            &[
+                ("enc_launches", &enc.plan().launch_count().to_string()),
+                ("dec_launches", &dec.plan().launch_count().to_string()),
+                ("enc_macs", &enc.plan().macs.to_string()),
+                ("dec_macs", &dec.plan().macs.to_string()),
+                (
+                    "resident_bytes",
+                    &(enc.plan().resident_bytes() + dec.plan().resident_bytes()).to_string(),
+                ),
+            ],
+        );
+        Ok((
+            CodecEncoder::Gpu(Box::new(enc)),
+            CodecDecoder::Gpu(Box::new(dec)),
+        ))
+    }
+}
+
 /// Session engine: real weights (GGUF temporal/depformer + Mimi +
 /// detokenizer) or tiny synthetic (labelled, not speech).
 #[allow(clippy::large_enum_variant)] // one engine per process; boxing buys nothing
 pub enum Engine {
     Real {
         model: MoshiModel<GgufWeights<MmapGguf>>,
-        enc: MimiEncoder,
+        enc: CodecEncoder,
         /// `None` only while a session's decode worker owns it
         /// (or if that worker was lost — then sessions error
         /// loudly rather than serving without a decoder).
-        dec: Option<MimiDecoder>,
+        dec: Option<CodecDecoder>,
         detok: Option<Detokenizer>,
         detok_pending: Vec<u8>,
     },
@@ -620,9 +774,9 @@ pub enum Engine {
     #[cfg(feature = "cuda")]
     Cuda {
         fwd: moshi_backend_cuda::forward::CudaForward,
-        enc: MimiEncoder,
+        enc: CodecEncoder,
         /// See `Real::dec`.
-        dec: Option<MimiDecoder>,
+        dec: Option<CodecDecoder>,
         detok: Option<Detokenizer>,
         detok_pending: Vec<u8>,
         /// `real-weights-cuda` (Q8 GGUF) or `real-weights-cuda-q4k`
@@ -667,6 +821,13 @@ impl Engine {
     /// incomplete/corrupt shard set is always a hard error, never
     /// a silent tiny fallback.
     pub fn load(cfg: &Config) -> Result<Self, String> {
+        if cfg.mimi_gpu && cfg.backend != Backend::Cuda {
+            return Err("MOSHI_MIMI_GPU=1 requires MOSHI_BACKEND=cuda".into());
+        }
+        #[cfg(not(feature = "cuda"))]
+        if cfg.mimi_gpu {
+            return Err("MOSHI_MIMI_GPU=1 but binary built without --features cuda".into());
+        }
         let mimi_path = cfg.model_dir.join("mimi.safetensors");
         if cfg.weights == WeightsKind::Q4k {
             if cfg.backend != Backend::Cuda {
@@ -725,7 +886,7 @@ impl Engine {
                     );
                     let mimi = Mimi::load_safetensors(MimiConfig::v0_1(8), &mimi_path)
                         .map_err(|e| format!("mimi: {e}"))?;
-                    let (enc, dec) = mimi.split();
+                    let (enc, dec) = make_codec(mimi, cfg)?;
                     return Ok(Engine::Cuda {
                         fwd,
                         enc,
@@ -782,7 +943,7 @@ impl Engine {
                 );
                 let mimi = Mimi::load_safetensors(MimiConfig::v0_1(8), &mimi_path)
                     .map_err(|e| format!("mimi: {e}"))?;
-                let (enc, dec) = mimi.split();
+                let (enc, dec) = make_codec(mimi, cfg)?;
                 return Ok(Engine::Cuda {
                     fwd,
                     enc,
@@ -815,7 +976,7 @@ impl Engine {
             );
             let mimi = Mimi::load_safetensors(MimiConfig::v0_1(8), &mimi_path)
                 .map_err(|e| format!("mimi: {e}"))?;
-            let (enc, dec) = mimi.split();
+            let (enc, dec) = make_codec(mimi, cfg)?;
             Ok(Engine::Real {
                 model,
                 enc,
@@ -882,7 +1043,7 @@ impl Engine {
     /// Hand the Mimi decoder to a session decode worker. Must be
     /// returned via [`Engine::return_decoder`] when the worker
     /// joins; `None` for tiny or if already taken/lost.
-    pub fn take_decoder(&mut self) -> Option<MimiDecoder> {
+    pub fn take_decoder(&mut self) -> Option<CodecDecoder> {
         match self {
             Engine::Real { dec, .. } => dec.take(),
             Engine::Tiny { .. } => None,
@@ -891,7 +1052,7 @@ impl Engine {
         }
     }
 
-    pub fn return_decoder(&mut self, decoder: MimiDecoder) {
+    pub fn return_decoder(&mut self, decoder: CodecDecoder) {
         match self {
             Engine::Real { dec, .. } => *dec = Some(decoder),
             Engine::Tiny { .. } => {}
@@ -903,10 +1064,10 @@ impl Engine {
     /// Stage 1: Mimi-encode one input frame to user tokens.
     pub fn encode(&mut self, pcm: &[f32]) -> Result<Vec<u32>, String> {
         match self {
-            Engine::Real { enc, .. } => Ok(enc.encode_frame(pcm)),
+            Engine::Real { enc, .. } => enc.encode_frame(pcm),
             Engine::Tiny { .. } => Err("tiny engine has no split stages".into()),
             #[cfg(feature = "cuda")]
-            Engine::Cuda { enc, .. } => Ok(enc.encode_frame(pcm)),
+            Engine::Cuda { enc, .. } => enc.encode_frame(pcm),
         }
     }
 
@@ -961,8 +1122,10 @@ impl Engine {
             #[cfg(feature = "cuda")]
             Engine::Cuda { dec, .. } => dec.as_mut(),
         };
-        dec.map(|d| d.decode_frame(tokens))
-            .ok_or_else(|| "mimi decoder missing (decode worker lost?)".to_string())
+        match dec {
+            Some(d) => d.decode_frame(tokens),
+            None => Err("mimi decoder missing (decode worker lost?)".to_string()),
+        }
     }
 
     /// Sequential whole frame (warmup, tiny engine, pipeline-off
@@ -1326,10 +1489,10 @@ where
 /// The worker returns the decoder over the done channel so the
 /// session can drain with a timeout and hand it back to the
 /// engine for the next session.
-type DecodeDone = Receiver<(MimiDecoder, Result<(), String>)>;
+type DecodeDone = Receiver<(CodecDecoder, Result<(), String>)>;
 
 fn spawn_decode_worker(
-    decoder: MimiDecoder,
+    decoder: CodecDecoder,
     writer: SharedWriter,
     metrics: Arc<Metrics>,
 ) -> (SyncSender<DecodeJob>, DecodeDone) {
@@ -1341,7 +1504,13 @@ fn spawn_decode_worker(
             let dec = &mut decoder;
             decode_loop(
                 rx,
-                |tokens| dec.decode_frame(tokens),
+                |tokens| match dec.decode_frame(tokens) {
+                    Ok(pcm) => pcm,
+                    Err(e) => {
+                        log("mimi_decode_error", &[("error", &e)]);
+                        vec![0.0; FRAME_SAMPLES]
+                    }
+                },
                 |bytes| write_ws(&writer, ws::OP_BINARY, bytes),
                 &metrics,
             )
@@ -1397,9 +1566,13 @@ fn run_session(
         "frame_samples": FRAME_SAMPLES, "sample_rate": 24000, "frame_ms": FRAME_MS,
         "max_session_secs": shared.cfg.max_session_secs,
         "pipeline": pipeline,
-        // One pool serves both Mimi halves (dispatches serialize);
-        // sized for one direction, not doubled for the pipeline.
+        // Per-direction Mimi pools; enc + dec should fit the core
+        // count. mimi_threads is the legacy field (= encode pool).
         "mimi_threads": moshi_mimi::threads(),
+        "mimi_enc_threads": moshi_mimi::encode_threads(),
+        "mimi_dec_threads": moshi_mimi::decode_threads(),
+        "mimi_spin": moshi_mimi::spin_iterations(),
+        "mimi_gpu": shared.cfg.mimi_gpu,
         "realtime": false,
         "note": "cpu backend is functional, not realtime at 7B; tiny engine is synthetic, not speech"
     });
@@ -1663,7 +1836,10 @@ mod tests {
         // Client keeps pacing from the stall point: frame 6 at
         // 1080, 7 at 1160, ... none dropped.
         for f in 6..50 {
-            assert!(!p.should_drop(f, at(1000 + (f - 5) * FRAME_MS)), "frame {f}");
+            assert!(
+                !p.should_drop(f, at(1000 + (f - 5) * FRAME_MS)),
+                "frame {f}"
+            );
         }
         // Sustained overload (compute 160 ms/frame, arrivals
         // paced but read late): drops recur but never latch
@@ -1713,6 +1889,7 @@ mod tests {
             shard_dir: PathBuf::from("/tmp/moshi-test-shards"),
             shard_verify_sha256: true,
             pipeline: true,
+            mimi_gpu: false,
         };
         assert!(authorized(
             &cfg,
@@ -1739,6 +1916,21 @@ mod tests {
             shard_dir,
             shard_verify_sha256: true,
             pipeline: true,
+            mimi_gpu: false,
+        }
+    }
+
+    #[test]
+    fn mimi_gpu_requires_cuda_backend() {
+        let mut cfg = test_cfg(PathBuf::from("/tmp"), PathBuf::from("/tmp/shards"));
+        cfg.mimi_gpu = true;
+        cfg.backend = Backend::Cpu;
+        match Engine::load(&cfg) {
+            Ok(_) => panic!("MOSHI_MIMI_GPU=1 on cpu backend must fail"),
+            Err(e) => assert!(
+                e.contains("MOSHI_MIMI_GPU=1 requires MOSHI_BACKEND=cuda"),
+                "{e}"
+            ),
         }
     }
 
@@ -1976,6 +2168,7 @@ mod tests {
             shard_dir: PathBuf::from("/tmp/moshi-test-shards"),
             shard_verify_sha256: true,
             pipeline: true,
+            mimi_gpu: false,
         };
         let mut e = Engine::load(&cfg).unwrap();
         assert_eq!(e.kind(), "tiny-synthetic-not-speech");

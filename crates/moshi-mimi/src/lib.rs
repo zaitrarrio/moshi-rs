@@ -23,10 +23,13 @@
 //! state and must agree with frame-by-frame streaming.
 //!
 //! CPU parallelism: kernels split over output channels/rows/heads
-//! on a persistent pool (see `parallel` module); thread count from
-//! `MOSHI_MIMI_THREADS` or [`set_threads`], default
-//! `available_parallelism` capped at 8. Results are bitwise
-//! identical for any thread count.
+//! on persistent per-direction pools (encode and decode dispatch
+//! concurrently; see `parallel` module). Thread counts from
+//! `MOSHI_MIMI_ENC_THREADS`/`MOSHI_MIMI_DEC_THREADS` (each falling
+//! back to legacy `MOSHI_MIMI_THREADS`, else a split of
+//! `available_parallelism` between the directions) or
+//! [`set_encode_threads`]/[`set_decode_threads`]/[`set_threads`].
+//! Results are bitwise identical for any thread counts.
 //!
 //! Weights: [`Mimi::load_safetensors`] /
 //! [`Mimi::from_safetensors_bytes`] for the released checkpoint
@@ -34,6 +37,7 @@
 
 mod config;
 mod conv;
+mod hybrid;
 mod parallel;
 mod profile;
 mod quantizer;
@@ -43,7 +47,14 @@ mod transformer;
 mod weights;
 
 pub use config::MimiConfig;
-pub use parallel::{set_threads, threads};
+pub use parallel::{
+    decode_threads, encode_threads, set_decode_threads, set_encode_threads, set_threads,
+    spin_iterations, threads,
+};
+pub use hybrid::{
+    ConvTrWeights, ConvWeights, DecoderSeanetWeights, EncoderSeanetWeights, MimiDecoderHead,
+    MimiEncoderTail, ResBlockWeights,
+};
 use profile::Stage;
 pub use profile::{report as profile_report, reset as profile_reset};
 pub use weights::{expected_tensors, parse_safetensors, synthetic_tensors, LoadError, TensorMap};
@@ -192,12 +203,17 @@ impl Mimi {
     /// state carries over exactly as-is; results are identical to
     /// the unsplit codec frame for frame.
     ///
-    /// Thread sizing: both halves dispatch into the same global
-    /// parallel pool, whose dispatch lock serializes concurrent
-    /// dispatches (alternating, never oversubscribed). Size
-    /// `MOSHI_MIMI_THREADS` for ONE direction at a time — e.g. 7
-    /// on an 8-vCPU host leaves a core for the session/transformer
-    /// thread; do not double it for the two halves.
+    /// Thread sizing: each half dispatches into its own pool
+    /// (encode / decode), so the halves' kernels run truly
+    /// concurrently instead of serializing on one dispatch lock.
+    /// Size the pools so enc + dec fits the core count alongside
+    /// any other concurrent thread — e.g. on an 8-vCPU host where
+    /// the session thread is the encode caller and also runs the
+    /// LM step, `MOSHI_MIMI_ENC_THREADS=3` +
+    /// `MOSHI_MIMI_DEC_THREADS=4` leaves a core spare (decode is
+    /// larger because it also overlaps the step). The legacy
+    /// `MOSHI_MIMI_THREADS` now sizes EACH direction, so leaving
+    /// it at 7 would oversubscribe that host 7+7.
     pub fn split(self) -> (MimiEncoder, MimiDecoder) {
         let quantizer = Arc::new(self.quantizer);
         (
@@ -222,6 +238,12 @@ impl Mimi {
     /// does not touch streaming state. Returns one token vector per
     /// frame.
     pub fn encode_oneshot(&self, pcm: &[f32]) -> Vec<Vec<u32>> {
+        parallel::with_direction(parallel::Direction::Encode, || {
+            self.encode_oneshot_inner(pcm)
+        })
+    }
+
+    fn encode_oneshot_inner(&self, pcm: &[f32]) -> Vec<Vec<u32>> {
         assert_eq!(pcm.len() % FRAME_SAMPLES, 0);
         let xs = Seq::from_data(1, pcm.len(), pcm.to_vec());
         let xs = self.encoder.forward(&xs);
@@ -235,6 +257,12 @@ impl Mimi {
     /// One-shot decode of per-frame token vectors from fresh state;
     /// does not touch streaming state.
     pub fn decode_oneshot(&self, frames: &[Vec<u32>]) -> Vec<f32> {
+        parallel::with_direction(parallel::Direction::Decode, || {
+            self.decode_oneshot_inner(frames)
+        })
+    }
+
+    fn decode_oneshot_inner(&self, frames: &[Vec<u32>]) -> Vec<f32> {
         if frames.is_empty() {
             return Vec::new();
         }
@@ -255,6 +283,12 @@ impl Mimi {
     /// encode state): the `[dimension]` column the RVQ sees.
     /// Useful for parity debugging.
     pub fn encode_latent_frame(&mut self, pcm: &[f32]) -> Vec<f32> {
+        parallel::with_direction(parallel::Direction::Encode, || {
+            self.encode_latent_frame_inner(pcm)
+        })
+    }
+
+    fn encode_latent_frame_inner(&mut self, pcm: &[f32]) -> Vec<f32> {
         assert_eq!(pcm.len(), FRAME_SAMPLES);
         let xs = Seq::from_data(1, FRAME_SAMPLES, pcm.to_vec());
         let xs = self.encoder.step(&xs);
@@ -265,6 +299,18 @@ impl Mimi {
 }
 
 fn encode_frame_parts(
+    encoder: &mut Encoder,
+    encoder_transformer: &mut Transformer,
+    downsample: &mut Conv1d,
+    quantizer: &SplitRvq,
+    pcm: &[f32],
+) -> Vec<u32> {
+    parallel::with_direction(parallel::Direction::Encode, || {
+        encode_frame_parts_inner(encoder, encoder_transformer, downsample, quantizer, pcm)
+    })
+}
+
+fn encode_frame_parts_inner(
     encoder: &mut Encoder,
     encoder_transformer: &mut Transformer,
     downsample: &mut Conv1d,
@@ -285,6 +331,26 @@ fn encode_frame_parts(
 }
 
 fn decode_frame_parts(
+    upsample: &mut ConvTranspose1d,
+    decoder_transformer: &mut Transformer,
+    decoder: &mut Decoder,
+    quantizer: &SplitRvq,
+    dimension: usize,
+    tokens: &[u32],
+) -> Vec<f32> {
+    parallel::with_direction(parallel::Direction::Decode, || {
+        decode_frame_parts_inner(
+            upsample,
+            decoder_transformer,
+            decoder,
+            quantizer,
+            dimension,
+            tokens,
+        )
+    })
+}
+
+fn decode_frame_parts_inner(
     upsample: &mut ConvTranspose1d,
     decoder_transformer: &mut Transformer,
     decoder: &mut Decoder,
@@ -356,6 +422,36 @@ impl MimiEncoder {
     }
 }
 
+impl MimiEncoder {
+    /// SEANet-only encode: one frame -> boundary latent
+    /// `[dimension, latent_steps]` (channel-major), advancing only
+    /// the SEANet streaming state. Parity reference for an external
+    /// (GPU) SEANet; pair with [`MimiEncoderTail`] via
+    /// [`MimiEncoder::into_hybrid`] for the full encode.
+    pub fn encode_seanet_frame(&mut self, pcm: &[f32]) -> Vec<f32> {
+        assert_eq!(pcm.len(), FRAME_SAMPLES);
+        let xs = Seq::from_data(1, FRAME_SAMPLES, pcm.to_vec());
+        self.encoder.step(&xs).data
+    }
+
+    /// Split into exported SEANet weights (for an external/GPU
+    /// executor) + the CPU tail (transformer + downsample + RVQ).
+    /// Streaming state: the tail keeps the transformer/downsample
+    /// state as-is; the SEANet conv state is NOT carried into the
+    /// export (weights only) — split before streaming, or reset
+    /// both sides, for exact continuity.
+    pub fn into_hybrid(self) -> (EncoderSeanetWeights, MimiEncoderTail) {
+        let weights = EncoderSeanetWeights::from_encoder(&self.encoder);
+        let tail = MimiEncoderTail::new(
+            self.cfg,
+            self.encoder_transformer,
+            self.downsample,
+            self.quantizer,
+        );
+        (weights, tail)
+    }
+}
+
 /// Decode half of a [`Mimi::split`]: shared quantizer + upsample +
 /// decoder transformer + SEANet decoder. Owns the decode streaming
 /// state; `Send` so it can run on a worker thread.
@@ -402,6 +498,35 @@ impl MimiDecoder {
             self.cfg.dimension,
             tokens,
         )
+    }
+}
+
+impl MimiDecoder {
+    /// SEANet-only decode: boundary latent
+    /// `[dimension, latent_steps]` (channel-major) -> one frame,
+    /// advancing only the SEANet streaming state. Parity reference
+    /// for an external (GPU) SEANet.
+    pub fn decode_seanet_frame(&mut self, latent: &[f32]) -> Vec<f32> {
+        let steps = self.cfg.latent_steps_per_frame();
+        assert_eq!(latent.len(), self.cfg.dimension * steps);
+        let xs = Seq::from_data(self.cfg.dimension, steps, latent.to_vec());
+        self.decoder.step(&xs).data
+    }
+
+    /// Split into exported SEANet weights (for an external/GPU
+    /// executor) + the CPU head (RVQ + upsample + transformer).
+    /// Same streaming-state caveat as
+    /// [`MimiEncoder::into_hybrid`]: SEANet conv state is not
+    /// carried into the export.
+    pub fn into_hybrid(self) -> (DecoderSeanetWeights, MimiDecoderHead) {
+        let weights = DecoderSeanetWeights::from_decoder(&self.decoder);
+        let head = MimiDecoderHead::new(
+            self.cfg,
+            self.upsample,
+            self.decoder_transformer,
+            self.quantizer,
+        );
+        (weights, head)
     }
 }
 

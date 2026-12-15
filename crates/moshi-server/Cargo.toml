@@ -11,11 +11,13 @@ default = []
 # CUDA backend selection compiles the cudarc forward; runtime still
 # needs libcuda + GPU. Session loop refuses cuda until L4-verified
 # unless MOSHI_ALLOW_UNVERIFIED_CUDA=1 (see README in deploy/gke).
-cuda = ["dep:moshi-backend-cuda"]
+cuda = ["moshi-backend-cuda/cuda"]
 
 [dependencies]
 moshi-core = { path = "../moshi-core" }
 moshi-mimi = { path = "../moshi-mimi" }
-moshi-backend-cuda = { path = "../moshi-backend-cuda", features = ["cuda"], optional = true }
+# Always linked: without the cuda feature it is pure data (launch
+# plans, MOSHI_MIMI_GPU parsing); the feature adds cudarc executors.
+moshi-backend-cuda = { path = "../moshi-backend-cuda" }
 serde_json.workspace = true
 libc = "0.2"
