@@ -178,6 +178,44 @@ fn env_or(k: &str, d: &str) -> String {
     std::env::var(k).unwrap_or_else(|_| d.to_string())
 }
 
+// ---------------------------------------------------------------- drop policy
+/// Input drop policy: drop a frame when compute has fallen more
+/// than 3 frames behind the client's 80 ms pacing, rather than
+/// growing latency unboundedly. On a drop the schedule RESYNCS to
+/// now: the previous formulation compared elapsed session time
+/// against `frames * FRAME_MS` with `frames` counting dropped
+/// frames too, so once lag exceeded the threshold it could never
+/// recover (both sides advance 80 ms/frame) and every subsequent
+/// frame was dropped — measured on L4 2026-12-15: graph capture
+/// on session frame 1 created >240 ms lag, frames 5..3500 all
+/// dropped. Resync drops the stale frame(s) and re-anchors, so a
+/// transient stall costs a frame, not the session.
+pub struct DropPolicy {
+    epoch: Instant,
+    epoch_frame: u64,
+}
+impl DropPolicy {
+    pub fn new(start: Instant) -> Self {
+        Self { epoch: start, epoch_frame: 0 }
+    }
+    /// True if frame `frames` (0-based count of frames seen,
+    /// dropped included) should be dropped at time `now`.
+    pub fn should_drop(&mut self, frames: u64, now: Instant) -> bool {
+        if frames <= 4 {
+            return false;
+        }
+        let expected_ms = (frames - self.epoch_frame) * FRAME_MS;
+        if now.duration_since(self.epoch).as_millis() as u64 > expected_ms + 3 * FRAME_MS {
+            // Resync: next frame is expected one frame period
+            // from now (client keeps pacing at FRAME_MS).
+            self.epoch = now;
+            self.epoch_frame = frames + 1;
+            return true;
+        }
+        false
+    }
+}
+
 // ---------------------------------------------------------------- metrics
 /// Pipeline stage whose wall time is summed in [`Metrics`].
 #[derive(Debug, Clone, Copy)]
@@ -1039,9 +1077,14 @@ pub fn serve(cfg: Config) -> Result<(), String> {
     );
     ensure_weights_for(&cfg)?;
     let mut engine = Engine::load(&cfg)?;
-    // Warmup frame: readiness only after this succeeds.
+    // Warmup frames: readiness only after these succeed. Three
+    // frames so CUDA graph capture (frame 1) and first graph
+    // replay (frame 2) happen here, not inside a live session
+    // where the stall tripped the drop policy (2026-12-15).
     let t0 = Instant::now();
-    engine.push_frame(&vec![0.0; FRAME_SAMPLES])?;
+    for _ in 0..3 {
+        engine.push_frame(&vec![0.0; FRAME_SAMPLES])?;
+    }
     engine.reset(cfg.seed);
     log(
         "warmup_done",
@@ -1369,6 +1412,7 @@ fn run_session(
         &[("engine", kind), ("pipeline", &pipeline.to_string())],
     );
     let start = Instant::now();
+    let mut drop_policy = DropPolicy::new(start);
     let cap = Duration::from_secs(shared.cfg.max_session_secs);
     let mut frames: u64 = 0;
     let end_reason;
@@ -1407,11 +1451,10 @@ fn run_session(
             ws::OP_BINARY => {
                 let arrival = Instant::now();
                 shared.metrics.frames_in.fetch_add(1, Ordering::Relaxed);
-                // Drop policy: if compute has fallen >2 frames behind
-                // wall-clock session time, drop input rather than
-                // growing latency unboundedly (counted in metrics).
-                let expected_ms = frames * FRAME_MS;
-                if start.elapsed().as_millis() as u64 > expected_ms + 3 * FRAME_MS && frames > 4 {
+                // Drop policy (see DropPolicy): drop when >3 frames
+                // behind pacing, resyncing so a transient stall
+                // (e.g. CUDA graph capture) cannot latch.
+                if drop_policy.should_drop(frames, arrival) {
                     shared
                         .metrics
                         .frames_dropped
@@ -1602,6 +1645,38 @@ pub fn f32_to_pcm16(pcm: &[f32]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drop_policy_resyncs_after_stall() {
+        // Regression (L4 2026-12-15): a >240 ms stall early in
+        // the session must drop a frame and recover, not latch
+        // into dropping every subsequent frame.
+        let t0 = Instant::now();
+        let mut p = DropPolicy::new(t0);
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        // Frames 0..=4 paced, then a stall: frame 5 arrives
+        // processed at 1000 ms (expected 400, +240 threshold).
+        for f in 0..=4 {
+            assert!(!p.should_drop(f, at(f * FRAME_MS)));
+        }
+        assert!(p.should_drop(5, at(1000)));
+        // Client keeps pacing from the stall point: frame 6 at
+        // 1080, 7 at 1160, ... none dropped.
+        for f in 6..50 {
+            assert!(!p.should_drop(f, at(1000 + (f - 5) * FRAME_MS)), "frame {f}");
+        }
+        // Sustained overload (compute 160 ms/frame, arrivals
+        // paced but read late): drops recur but never latch
+        // into dropping everything.
+        let mut p = DropPolicy::new(t0);
+        let mut dropped = 0;
+        for f in 0..100u64 {
+            if p.should_drop(f, at(f * 160)) {
+                dropped += 1;
+            }
+        }
+        assert!(dropped > 0 && dropped < 90, "dropped {dropped}/100");
+    }
 
     #[test]
     fn pcm_roundtrip_and_padding() {

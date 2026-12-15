@@ -301,18 +301,16 @@ norm, first 25 greedy tokens vs the CPU run, steady-state ms/frame
 
 ## Known gaps / not yet done
 
-- Frame time above budget at Q8 and Q4_K (see 2026-12-15
-  update). Q4_K and f16/q8 KV measured — neither is the lever;
-  decode_attention at full ring (+~110 ms) and 948-launch
-  overhead are. Next: attention kernel rewrite, launch
-  fusion/CUDA graphs, matvec occupancy.
-- No CUDA graphs, no pinned-memory staging; uploads use
-  `alloc_zeros` (one-time memset of ~11 GB at stock shape) and
-  pageable host copies. Frame rebuild of the launch list is
-  host-side per frame.
-- Q4_K shard source exists (`ShardByteSource`, step 7 above) but
-  has not run on hardware in this track; conversion from the Q8
-  checkpoint is `moshi-cli convert-q4k` (already existed).
+- Transformer frame time is under budget (Q4_K f32 p95 48.6 ms
+  full ring, graphs on, 2026-12-15); sustained server
+  throughput is realtime (3499/3500, 1 drop). Remaining gap:
+  per-frame e2e latency p95 at full ring slightly over 80 ms
+  (encode+step+decode ~79 ms mean). See e2e close-out update.
+- No pinned-memory staging; uploads use `alloc_zeros` (one-time
+  memset of ~11 GB at stock shape) and pageable host copies.
+- Q4_K shard source (`ShardByteSource`, step 7 above) is
+  L4-verified; conversion from the Q8 checkpoint is
+  `moshi-cli convert-q4k`.
 - No CLI wiring (`moshi-cli` still reports CUDA as compile-checked
   only) and no Mimi/tokenizer integration — user codes in, token
   ids out, same as the CPU `step`.
@@ -327,7 +325,7 @@ norm, first 25 greedy tokens vs the CPU run, steady-state ms/frame
   greedy is the parity mode. Repetition penalty / CFG not
   implemented (same as the rest of moshi-rs).
 
-Update **2026-12-15 e2e close-out (code complete, L4 run pending)**:
+Update **2026-12-15 e2e close-out (L4 sustained run complete)**:
 pipelined Mimi decode in moshi-server (Mimi split into
 encoder/decoder sharing the quantizer; decode worker thread,
 bounded queue cap 2, `MOSHI_PIPELINE=0` sequential fallback;
@@ -337,12 +335,36 @@ stage + e2e-latency metrics) and CUDA graphs in the forward
 on a dedicated non-blocking stream, replay after;
 `MOSHI_CUDA_GRAPHS=0` fallback, capture failure self-falls-back;
 split-K geometry pinned by ring capacity so grid dims do not bake
-short-seq splits into the graph). Workspace tests pass; graph
-capture itself is compile-checked only. Sustained verification
-(scripts/l4-verify-e2e.sh: graphs A/B short+ring, token parity,
-3500 paced server frames measuring >=3000 at full ring) was
-blocked 2026-12-15 by GCP ADC reauthentication expiry after the
-image build succeeded — **no e2e realtime claim yet**. Per-frame
-latency remains encode+step+decode; pipelining removes decode
-from the throughput critical path (encode+step), graphs target
-launch overhead in the 51 ms step.
+short-seq splits into the graph).
+
+Sustained verification ran 2026-12-15 on Cloud Run L4
+(8 CPU/32 GiB, driver 580.126.20, scripts/l4-verify-e2e.sh),
+twice. First run exposed a drop-policy latch bug: the policy
+compared elapsed session time to `frames * 80 ms` counting
+dropped frames, so the >240 ms lag from graph capture inside
+the session made every later frame drop (5/3500 out). Fixed:
+schedule resyncs on drop (regression test
+`drop_policy_resyncs_after_stall`), warmup extended to 3 frames
+so capture+replay happen before ready. Retry results:
+
+- Graphs A/B Q4_K f32: short p95 35.5 on / 36.2 off; full ring
+  (pos 3000) p50/p95 48.1/48.6 on, 48.8/49.4 off. Capture
+  clean (`captured=true`, no failures); graph-vs-nograph token
+  parity exact (text 110/110, audio 880/880).
+- Sustained server, 3500 paced frames: **3499 audio out, 1
+  dropped**, output period p50 79.9 / p95 86.5 ms. Throughput
+  critical path at ring = encode ~15.0 + step 48.2 ≈ 63 ms
+  (stage averages over run: encode 15.0, step 37.5, decode
+  16.2 ms; step rises with position to the 48.2 ring value).
+- Per-frame latency (arrival -> audio out, server histogram):
+  mean 68.2 ms, 3296/3499 (94%) <=80 ms, 3491/3499 <=120 ms.
+  At full ring encode+step+decode sums to ~79 ms mean, so
+  **p95 at ring exceeds 80 ms: sustained throughput is
+  realtime, strict e2e p95<80 is not yet claimed.** Client-side
+  send->recv latency at frames >=3000 was p50 153 / p95 176 ms,
+  which includes Moshi's inherent 2-frame acoustic delay
+  (160 ms) and is not processing latency.
+- Next levers for the last ~5-10 ms of p95: Mimi on GPU or
+  fewer Mimi threads contending with step, matvec tuning,
+  encode/step overlap across frames is not possible (step
+  needs encode output), but decode already overlaps.

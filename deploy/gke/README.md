@@ -7,20 +7,24 @@ and GPU memory) to Cloud Storage; new session replicas restore
 from the snapshot instead of pulling an image and loading ~8.6 GB
 of weights.
 
-**Status: CUDA L4-verified; e2e realtime close-out pending one
-sustained run.** Nothing has been applied to a GCP project (GKE
-blocked by GPUS_ALL_REGIONS=0; verification ran on Cloud Run L4
-jobs). Measured 2026-12-15: Q4_K transformer p95 51.0 ms at full
-KV ring / 37.7 ms short (split-K attention + fusion), server
-smoke 40/40 frames <=80 ms at short context incl. CPU Mimi.
-Sequential e2e at full ring was ~85-88 ms (Mimi CPU ~35-37 ms).
-Pipelined Mimi decode (worker thread overlapping next
-encode+step, `MOSHI_PIPELINE=1`) and CUDA graphs
-(`MOSHI_CUDA_GRAPHS=1`, device frame_scalars) are implemented and
-unit-tested; the sustained paced verification
-(scripts/l4-verify-e2e.sh: 3500 frames, measure >=3000) is
-pending — image built, run blocked on GCP ADC reauthentication
-2026-12-15. **No e2e realtime claim until that run lands.**
+**Status: sustained throughput realtime on L4; per-frame e2e
+latency p95 still slightly over 80 ms at full ring.** Nothing
+has been applied to a GCP project (GKE blocked by
+GPUS_ALL_REGIONS=0; verification ran on Cloud Run L4 jobs).
+Sustained run 2026-12-15 (scripts/l4-verify-e2e.sh, 3500 paced
+frames, pipelined Mimi + CUDA graphs, 8 vCPU host): 3499/3500
+audio frames out, 1 dropped, output period p50 79.9 ms — the
+pipeline keeps up indefinitely at full KV ring. Throughput
+critical path at ring: encode ~15 ms + step 48.2 ms ≈ 63 ms
+(decode ~16 ms overlapped). Per-frame latency (encode+step+
+decode) averages 68.2 ms over the run with 94% of frames
+<=80 ms, but at full ring it sums to ~79 ms mean, so p95
+exceeds 80 ms — **strict e2e p95<80 realtime not yet claimed.**
+Graphs: captured cleanly, token parity exact (110/110 text,
+880/880 audio), worth ~0.5-0.8 ms/frame. The run also exposed
+and fixed a drop-policy latch bug (transient stall dropped the
+rest of the session; now resyncs, regression-tested) and moved
+graph capture into warmup.
 Manifest defaults: backend cuda, weights q4k, KV f32 (fastest
 measured), pipeline+graphs on, Mimi threads 3 (4 vCPU pod; the
 8 vCPU verify host used 7 — CPU sizing for realtime on
@@ -60,12 +64,14 @@ From the Dec 14, 2026 analysis (us-central1 list prices):
 - L4 node $0.707/hr + Autopilot GPU premium $0.067/hr ≈
   **$0.77/hr per concurrent session**, i.e. **~$0.35–0.39 per
   30-min session** at one session per GPU (Standard mode drops
-  the premium). Measured basis caveat: frame times were measured
-  on an 8 vCPU / 32 GiB Cloud Run L4 host; the g2-standard-4 pod
-  (4 vCPU) Mimi CPU time is unmeasured — if realtime needs
-  8 vCPU, session cost rises with the larger node. 2
-  sessions/GPU: transformer p95 51 ms > 40 ms threshold, not
-  feasible; cost stays one session per GPU.
+  the premium). Measured basis caveat: sustained throughput was
+  verified on an 8 vCPU / 32 GiB Cloud Run L4 host (Mimi
+  threads=7, encode+decode ~31 ms/frame CPU); the
+  g2-standard-4 pod (4 vCPU, threads=3) Mimi CPU time is
+  unmeasured — if realtime needs 8 vCPU, session cost rises
+  with the larger node (g2-standard-8 class). 2 sessions/GPU:
+  transformer p95 ~49-51 ms > 40 ms threshold, not feasible;
+  cost stays one session per GPU.
 - **Idle ≈ $0**: cluster fee $0.10/hr (~$73/mo), covered by the
   $74.40/mo free-tier credit for one zonal Autopilot cluster.
   At 0 replicas no GPU nodes exist. Snapshot storage + any load
