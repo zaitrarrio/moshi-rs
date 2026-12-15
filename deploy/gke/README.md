@@ -7,12 +7,15 @@ and GPU memory) to Cloud Storage; new session replicas restore
 from the snapshot instead of pulling an image and loading ~8.6 GB
 of weights.
 
-**Status: deploy target only.** Manifests, image definition, and
-setup script are written and validated locally (YAML parse +
-dry-run). Nothing has been applied to a GCP project, and the image
-currently packages `moshi-cli` as a placeholder — there is no CUDA
-session server in moshi-rs yet, so this does not serve voice today.
-Blockers below are the path from here to a real session.
+**Status: session server built, L4 verification pending.** Nothing
+has been applied to a GCP project. `moshi-server` (crates/moshi-server)
+implements the full contract — WebSocket `/api/chat`, `/healthz`,
+`/readyz` (weights + warmup), `/admin/drain`, `/metrics`, auth,
+session cap, 1 session/pod — with a functional CPU backend (real
+GGUF + Mimi; `MOSHI_REQUIRE_REAL=1` in the manifest so pods never
+serve synthetic audio). CPU is **not realtime at 7B**. The CUDA
+forward is compile-checked only and gated off until L4-verified.
+Remaining blockers below all need spend/go-ahead.
 
 ## Shape
 
@@ -95,7 +98,7 @@ applies `deployment.yaml` + `service.yaml` + `snapshot.yaml`.
 Check L4 quota in the region first — commands are in the script
 header; fresh projects often have quota 0.
 
-Then, once the session server exists: wait for the single replica
+Then: wait for the single replica
 to go Ready (`/readyz` = weights resident + warmup frame), confirm
 no session is attached, trigger the snapshot
 (`PodSnapshotManualTrigger`, snippet in `snapshot.yaml`), wait for
@@ -111,27 +114,30 @@ IAM grant in setup.sh is scoped to the one ServiceAccount and
 bucket; don't widen it, and rotate the token if bucket access
 ever broadens.
 
-## Blockers checklist (before this serves a session)
+## Blockers checklist (before this serves realtime voice)
 
-- [ ] **CUDA forward**: wire `moshi-backend-cuda` (cudarc) into a
-      real forward, verified on L4 vs the CPU reference
-      (`docs/PARITY.md`). Compile-checked only today.
-- [ ] **Session server binary** (`moshi-server`): WebSocket
-      endpoint, `/healthz`, `/readyz` (weights + warmup),
-      `/admin/drain`, auth, session cap, one session/process.
-      Swap it into the Dockerfile entrypoint when it lands.
-- [ ] **KV sizing for 30-min sessions** (22,500 steps): window or
-      quantize KV so the cap doesn't OOM; upstream caps at 360 s.
-- [ ] **Weights distribution**: `MODEL_URL` download into
-      `/models` (snapshot captures them), or bake into image, or
-      pull from GCS / Artifact Registry. Decide + pin hashes.
-- [ ] **gVisor GPU snapshot test**: snapshot a warm pod on L4,
-      restore a second replica, measure restore + node-provision
-      time, serve a session from the restored pod.
-- [ ] **L4 quota** in the chosen region ≥ peak concurrent
-      sessions (one L4 each).
-- [ ] **Frame-time measurement on L4** for our stack vs the
-      80 ms budget; decides whether 2 sessions/GPU is ever safe.
+Done 2026-12-14 (no spend):
+- [x] **Session server binary** (`moshi-server`): WS endpoint,
+      health/ready/drain/metrics, auth, cap, drain on SIGTERM.
+      Smoke-tested locally with tiny synthetic engine.
+- [x] **Weights distribution**: `MODEL_URL`/`MIMI_URL`/
+      `TOKENIZER_URL` download-on-start into `/models`, SHA-256
+      verified (Moshika Q8 hash pinned), cache-hit skip, atomic
+      rename; gs:// via `gcloud storage cp`. Snapshot captures them.
+- [x] **KV sizing for 30-min sessions**: ring-bounded (see
+      docs/KV-SIZING.md); Q8 KV + window cap implemented in core,
+      `MOSHI_KV_STORAGE`/`MOSHI_KV_WINDOW` knobs.
+- [x] **CUDA forward code**: cudarc launch plan + forward in
+      moshi-backend-cuda, compile-checked (docs/CUDA-FORWARD.md).
+
+Remaining — need spend / go-ahead:
+- [ ] **L4 verification**: run CUDA forward on L4 vs CPU reference,
+      measure frame ms vs 80 ms budget, wire into session loop,
+      drop the unverified gate. ~$0.77/hr GKE L4 or GPU rental.
+- [ ] **gVisor GPU snapshot test**: snapshot warm pod, restore,
+      measure restore + node-provision time, serve from restored pod.
+- [ ] **L4 quota** in region >= peak concurrent sessions.
+- [ ] **2 sessions/GPU?** decided by L4 frame-time measurement.
 
 ## Where this slots in later
 

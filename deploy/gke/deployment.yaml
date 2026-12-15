@@ -7,12 +7,10 @@
 # shared between sessions and never rescheduled mid-session: scale-out
 # adds pods, scale-in must drain (see preStop / grace period below).
 #
-# HONEST STATE (2026-12-14): moshi-rs has no CUDA session-server binary
-# yet. The image (Dockerfile in this directory) currently packages
-# moshi-cli as a placeholder so the manifests can be validated; the
-# /readyz contract below is what the real server must implement.
-# Do not apply this expecting a working voice endpoint. Blockers are
-# listed in README.md.
+# STATE (2026-12-14): moshi-server binary exists and implements the
+# contract below (CPU backend functional, not realtime at 7B; CUDA
+# forward compile-checked only, gated). Do not apply expecting
+# realtime voice until L4 verification in README.md blockers is done.
 #
 # Before applying for real: replace IMAGE, create the auth secret, and
 # set MODEL_URL (or bake weights into the image / mount at /models).
@@ -80,7 +78,18 @@ spec:
             - name: AUTH_TOKEN
               valueFrom:
                 secretKeyRef: { name: moshi, key: auth-token }
-            # - { name: MODEL_URL, value: "https://.../moshika-q8.tar" }
+            # Never serve synthetic audio from a pod:
+            - { name: MOSHI_REQUIRE_REAL, value: "1" }
+            - { name: MOSHI_BACKEND, value: "cpu" } # cuda gated, see README
+            - { name: MOSHI_KV_STORAGE, value: "q8" }
+            # Weights download-on-start (SHA-256 verified, cached in
+            # /models, captured by snapshot). MODEL_SHA256 defaults to
+            # the pinned Moshika Q8 hash in moshi-server. gs:// URLs
+            # use `gcloud storage cp` (needs gcloud in image / WI).
+            # - { name: MODEL_URL, value: "https://.../model.q8.gguf" }
+            # - { name: MIMI_URL, value: "https://.../mimi.safetensors" }
+            # - { name: MIMI_SHA256, value: "..." }
+            # - { name: TOKENIZER_URL, value: "https://.../tokenizer.model" }
           resources:
             limits:
               nvidia.com/gpu: 1
@@ -111,12 +120,9 @@ spec:
           lifecycle:
             preStop:
               exec:
-                # Ask the server to stop accepting new sessions and
-                # let the live one finish (or hand the client a
-                # clean close at the session cap), then wait out
-                # the grace period. Endpoint is part of the server
-                # contract still to implement; `|| true` keeps the
-                # placeholder image from wedging termination.
+                # Server stops accepting sessions, live one finishes
+                # or hits cap; SIGTERM does the same. `|| true` keeps
+                # termination from wedging if server already exited.
                 command:
                   - /bin/sh
                   - -c

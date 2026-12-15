@@ -1,0 +1,3106 @@
+//! Full temporal+depth forward step on CUDA: a pure launch-plan
+//! builder (always compiled, no `cuda` feature needed) plus, behind
+//! the `cuda` feature, [`CudaForward`], the cudarc executor that
+//! allocates the plan's buffers, uploads weights from a
+//! [`WeightByteSource`], and launches the plan on one stream.
+//!
+//! Semantics mirror `moshi-core::model::MoshiModel::step`
+//! (docs/PARITY.md) and the wgpu forward
+//! (`moshi-backend-wgpu::gpu_forward` + `full_step`):
+//!
+//! 1. 17-stream Q8_0 embed-sum `[text, own 0..8, user 0..8]`, plain
+//!    sum, no scale. The caller/state machine applies the delay
+//!    timeline (acoustic delay 2; text pad is token **3**, the start
+//!    token 32000 is fed at step 0 — see [`StepState`]).
+//! 2. Temporal pre-norm blocks: RMSNorm (eps 1e-8) -> fused QKV
+//!    `[Q;K;V]` matvec -> RoPE over Q+K (interleaved pairs, theta
+//!    10000) -> KV ring push -> decode attention -> out proj ->
+//!    residual -> RMSNorm -> gate/up matvec -> `silu(gate)*up` ->
+//!    down -> residual. 12 launches per layer.
+//! 3. `out_norm`, text head, sampled text token. The depformer
+//!    consumes the **out-normed** hidden state (`linear_in` reads
+//!    `normed`), exactly as upstream / `model.rs`.
+//! 4. Depth walk over the 8 codebooks: per slice `linear_in` +
+//!    previous-token embedding gather-add (slice 0 embeds the sampled
+//!    text token, slices 1.. the previous slice's sampled audio
+//!    token, read on-GPU from `token_out`; during the first
+//!    `acoustic_delay` steps slices 1.. are forced to the audio pad),
+//!    6 pre-norm blocks (**no RoPE, no final norm**), output head
+//!    over `audio_vocab - 1` (pad can never be emitted), sampled
+//!    token. Depth KV is fresh per frame, carried slice-to-slice.
+//!    70 launches per slice at stock depth dims.
+//!
+//! Launch accounting vs wgpu: the base count is identical
+//! (stock: temporal `1 + 32*12 + 3 = 388`, depth
+//! `8 * (2 + 6*11 + 2) = 560`, total **948**). The wgpu plan
+//! reports **949** at stock shape because its 128 MiB
+//! storage-binding cap row-shards the 139.3 MB Q8 text head into two
+//! matvec dispatches; CUDA has no such cap, so the head is one
+//! buffer and one launch. That is the only count difference.
+//!
+//! Deliberate differences from the wgpu path, following
+//! `moshi-core::model` where they disagree:
+//!
+//! - Temporal KV ring capacity is `context + 1 = 3001` positions
+//!   (upstream attention window; wgpu uses 3000).
+//! - KV storage is f32 (the existing CUDA `decode_attention`
+//!   kernel), ~3.15 GB at stock shape vs wgpu's f16 ~1.57 GB. An
+//!   f16-KV kernel pair is future work; an L4 (24 GB) holds Q8
+//!   weights (8.17 GB) + f32 KV with room to spare.
+//! - Embeddings/heads are always Q8_0, matrices follow
+//!   [`CudaForwardConfig::quant`], norms f32 — the same mixed-quant
+//!   policy as wgpu. Weight upload is raw-blocks only: a Q4_K config
+//!   needs Q4_K matrix tensors from the byte source (no
+//!   dequantize/requantize conversion like wgpu's `GgufProvider`).
+//!
+//! Sampling: one `sample_topk` launch per token (temperature /
+//! top-k / top-p, splitmix32 state on-GPU), identical semantics to
+//! the WGSL `sample` kernel; [`sample_mirror`] is its CPU spec.
+//! Greedy tokens (temperature <= 0 or effective top-k 1) are
+//! launched as the plain `argmax` kernel instead, 1-for-1, so the
+//! launch count never changes. Host top-k fallback: download the
+//! logits and call [`host_sample_fallback`] (moshi-core
+//! `sampling::sample`, xorshift RNG — same distribution, different
+//! stream); that costs a host sync per token and breaks the
+//! one-chain depth walk, so the executor does not use it — it exists
+//! for parity debugging on hardware.
+//!
+//! COMPILE-CHECKED ONLY / UNTESTED ON HARDWARE: the dev VM has no
+//! GPU and no libcuda. The plan builder and its tests run anywhere;
+//! `CudaForward` is type-checked with
+//! `cargo check -p moshi-backend-cuda --features cuda` (cudarc
+//! dynamic-loading, no toolkit) and has never executed a kernel.
+//! docs/CUDA-FORWARD.md has the exact L4 verification commands.
+
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+
+use moshi_core::config::TransformerConfig;
+use moshi_core::cpu::RMS_EPS;
+use moshi_core::gguf::{GgufType, TensorSource};
+use moshi_core::sampling::{argmax as cpu_argmax, sample as cpu_sample, Rng, SamplingParams};
+use moshi_core::stream::StreamAligner;
+
+use crate::kernels::{geometry, q4_k_row_bytes, q8_0_row_bytes, LaunchGeometry, ALL_KERNELS};
+
+/// Matrix quantization. Embeddings and output heads are always
+/// Q8_0 regardless (see module docs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(non_camel_case_types)] // ggml format names, as in moshi-core
+pub enum QuantKind {
+    Q8_0,
+    Q4_K,
+}
+
+impl QuantKind {
+    /// Matvec input-dim alignment the format requires.
+    pub const fn alignment(self) -> usize {
+        match self {
+            QuantKind::Q8_0 => 32,
+            QuantKind::Q4_K => 256,
+        }
+    }
+
+    /// Packed bytes per weight row of `cols` weights.
+    pub const fn row_bytes(self, cols: usize) -> usize {
+        match self {
+            QuantKind::Q8_0 => q8_0_row_bytes(cols as u32) as usize,
+            QuantKind::Q4_K => q4_k_row_bytes(cols as u32) as usize,
+        }
+    }
+
+    /// Matvec kernel entry point for this quant.
+    pub const fn matvec_kernel(self) -> &'static str {
+        match self {
+            QuantKind::Q8_0 => "dequant_matvec_q8_0",
+            QuantKind::Q4_K => "dequant_matvec_q4_k",
+        }
+    }
+}
+
+/// Dims + quant choice for one temporal+depth forward step.
+///
+/// `dim_feedforward` is the *actual* SwiGLU hidden width the kernels
+/// run (gate/up rows: 11264 temporal / 2816 depth at stock shape),
+/// unlike `MoshiConfig`'s convention. `context` is the KV ring
+/// **capacity** in positions (stock temporal: 3001 = upstream
+/// context 3000 + 1, see module docs).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CudaForwardConfig {
+    pub temporal: TransformerConfig,
+    pub depth: TransformerConfig,
+    /// Own-voice codebooks generated per frame (depth slices).
+    pub codebooks: usize,
+    /// Audio vocabulary including pad (last index).
+    pub audio_vocab: usize,
+    /// Text input vocabulary (32001 stock: 32000 pieces + start).
+    pub text_in_vocab: usize,
+    /// Text output vocabulary (must be `<= text_in_vocab` so the
+    /// sampled token can seed depth slice 0's embedding).
+    pub text_out_vocab: usize,
+    /// Text pad token id. Stock Moshi: **3** (not the last index;
+    /// 32000 is the start token). A sampled value fed back on later
+    /// steps, never the cold-start input.
+    pub text_pad_token: u32,
+    /// Acoustic delay in frames (forced-pad warmup length).
+    pub acoustic_delay: usize,
+    /// Matrix quant (embeddings/heads always Q8_0, norms f32).
+    pub quant: QuantKind,
+}
+
+impl CudaForwardConfig {
+    /// Real Moshika/Moshiko shapes: temporal 32L d=4096 ff=11264,
+    /// KV ring 3001; depth 6L d=1024 ff=2816, 8 codebooks.
+    pub fn stock(quant: QuantKind) -> Self {
+        Self {
+            temporal: TransformerConfig {
+                d_model: 4096,
+                num_heads: 32,
+                num_layers: 32,
+                dim_feedforward: 11264,
+                context: 3001,
+                rope_max_period: 10_000.0,
+            },
+            depth: TransformerConfig {
+                d_model: 1024,
+                num_heads: 16,
+                num_layers: 6,
+                dim_feedforward: 2816,
+                context: 8,
+                rope_max_period: 10_000.0,
+            },
+            codebooks: 8,
+            audio_vocab: 2049,
+            text_in_vocab: 32001,
+            text_out_vocab: 32000,
+            text_pad_token: 3,
+            acoustic_delay: 2,
+            quant,
+        }
+    }
+
+    /// Tiny synthetic config, same dims as wgpu `ForwardConfig::tiny`
+    /// (temporal d=64/2L ff=128, depth d=32/2L ff=64). Q8_0 only —
+    /// Q4_K needs matvec input dims that are multiples of 256.
+    pub fn tiny() -> Self {
+        Self {
+            temporal: TransformerConfig {
+                d_model: 64,
+                num_heads: 4,
+                num_layers: 2,
+                dim_feedforward: 128,
+                context: 64,
+                rope_max_period: 10_000.0,
+            },
+            depth: TransformerConfig {
+                d_model: 32,
+                num_heads: 4,
+                num_layers: 2,
+                dim_feedforward: 64,
+                context: 8,
+                rope_max_period: 10_000.0,
+            },
+            codebooks: 8,
+            audio_vocab: 256,
+            text_in_vocab: 512,
+            text_out_vocab: 511,
+            text_pad_token: 3,
+            acoustic_delay: 2,
+            quant: QuantKind::Q8_0,
+        }
+    }
+
+    /// Medium synthetic config (wgpu `ForwardConfig::medium` dims):
+    /// temporal/depth d=256/2L, every matvec input dim a multiple of
+    /// 256 so both quants run. The L4 smoke shape.
+    pub fn medium(quant: QuantKind) -> Self {
+        let stack = TransformerConfig {
+            d_model: 256,
+            num_heads: 4,
+            num_layers: 2,
+            dim_feedforward: 512,
+            context: 32,
+            rope_max_period: 10_000.0,
+        };
+        Self {
+            temporal: stack,
+            depth: TransformerConfig {
+                context: 8,
+                ..stack
+            },
+            codebooks: 8,
+            audio_vocab: 129,
+            text_in_vocab: 256,
+            text_out_vocab: 256,
+            text_pad_token: 255,
+            acoustic_delay: 2,
+            quant,
+        }
+    }
+
+    /// Streams summed into the temporal input: text + own + user.
+    pub fn num_streams(&self) -> usize {
+        1 + 2 * self.codebooks
+    }
+
+    /// Audio pad token id (last vocab index).
+    pub fn audio_pad(&self) -> u32 {
+        (self.audio_vocab - 1) as u32
+    }
+
+    /// Text start token: the extra input-only id `text_in_vocab - 1`
+    /// (32000 stock), fed at step 0, never emitted.
+    pub fn text_start(&self) -> u32 {
+        (self.text_in_vocab - 1) as u32
+    }
+
+    /// Launches in the temporal stage: embed gather +
+    /// layers * 12 + out_norm + text head + sample.
+    pub fn temporal_launches(&self) -> usize {
+        1 + self.temporal.num_layers * 12 + 3
+    }
+
+    /// Launches in the depth stage:
+    /// codebooks * (linear_in + embed gather + layers * 11 + head + sample).
+    pub fn depth_launches(&self) -> usize {
+        self.codebooks * (2 + self.depth.num_layers * 11 + 2)
+    }
+
+    pub fn total_launches(&self) -> usize {
+        self.temporal_launches() + self.depth_launches()
+    }
+
+    /// Structural validation. Every failure names the offending dim.
+    pub fn validate(&self) -> Result<(), String> {
+        for (name, t) in [("temporal", &self.temporal), ("depth", &self.depth)] {
+            if t.d_model == 0 || t.num_heads == 0 || t.num_layers == 0 {
+                return Err(format!("{name}: d_model/num_heads/num_layers must be > 0"));
+            }
+            if !t.d_model.is_multiple_of(t.num_heads) {
+                return Err(format!(
+                    "{name}: d_model {} not divisible by num_heads {}",
+                    t.d_model, t.num_heads
+                ));
+            }
+            let head_dim = t.head_dim();
+            if head_dim < 2 || !head_dim.is_multiple_of(2) {
+                return Err(format!(
+                    "{name}: head_dim {head_dim} must be even and >= 2 (RoPE pairs)"
+                ));
+            }
+            if head_dim > 1024 {
+                return Err(format!(
+                    "{name}: head_dim {head_dim} exceeds decode_attention kernel cap 1024"
+                ));
+            }
+            if t.context == 0 {
+                return Err(format!("{name}: context (KV ring capacity) must be > 0"));
+            }
+            if t.rope_max_period <= 0.0 || !t.rope_max_period.is_finite() {
+                return Err(format!("{name}: rope_max_period must be finite > 0"));
+            }
+            let align = self.quant.alignment();
+            for (what, dim) in [
+                ("d_model", t.d_model),
+                ("dim_feedforward", t.dim_feedforward),
+            ] {
+                if !dim.is_multiple_of(align) {
+                    return Err(format!(
+                        "{name} {what}={dim} is not a multiple of {align}, required by {:?} matvec",
+                        self.quant
+                    ));
+                }
+                if !dim.is_multiple_of(32) {
+                    return Err(format!(
+                        "{name} {what}={dim} is not a multiple of 32, required by Q8_0 embeddings/heads"
+                    ));
+                }
+            }
+            // Kernel scalar args are i32; grid.x is u32.
+            for (what, v) in [
+                ("d_model", t.d_model),
+                ("dim_feedforward", t.dim_feedforward),
+                ("context", t.context),
+                ("num_layers", t.num_layers),
+            ] {
+                if v > 1_000_000 {
+                    return Err(format!("{name} {what}={v} exceeds sane bound 1000000"));
+                }
+            }
+        }
+        // linear_in matvec input is the temporal width.
+        if !self.temporal.d_model.is_multiple_of(self.quant.alignment()) {
+            return Err("temporal d_model not aligned for depth linear_in matvec".into());
+        }
+        if self.codebooks == 0 {
+            return Err("codebooks must be > 0".into());
+        }
+        if self.depth.context < self.codebooks {
+            return Err(format!(
+                "depth context {} < codebooks {} (depth KV must hold one slot per slice)",
+                self.depth.context, self.codebooks
+            ));
+        }
+        if self.audio_vocab < 2 {
+            return Err("audio_vocab must be >= 2 (tokens + pad)".into());
+        }
+        if self.text_in_vocab < 2 || self.text_out_vocab == 0 {
+            return Err("text vocabs must be >= 2 in / >= 1 out".into());
+        }
+        if self.text_out_vocab > self.text_in_vocab {
+            return Err(format!(
+                "text_out_vocab {} > text_in_vocab {} (sampled text token seeds depth slice 0)",
+                self.text_out_vocab, self.text_in_vocab
+            ));
+        }
+        if self.text_pad_token as usize >= self.text_in_vocab {
+            return Err(format!(
+                "text_pad_token {} >= text_in_vocab {}",
+                self.text_pad_token, self.text_in_vocab
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Maximum candidates the sample kernel selects (block arrays).
+pub const MAX_SAMPLE_CANDIDATES: usize = 256;
+
+/// Sampling parameters for one frame: text and depth (audio) tokens
+/// usually want different temperature/top-k; one splitmix32 seed
+/// drives the whole sequence (state advances once per non-greedy
+/// token: text first, then depth slices in order).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FrameSampling {
+    pub text: SamplingParams,
+    pub depth: SamplingParams,
+    /// Initial splitmix32 state; reset reseeds to this.
+    pub seed: u32,
+}
+
+impl Default for FrameSampling {
+    /// Greedy everywhere, seed 0.
+    fn default() -> Self {
+        Self {
+            text: SamplingParams::greedy(),
+            depth: SamplingParams::greedy(),
+            seed: 0,
+        }
+    }
+}
+
+impl FrameSampling {
+    /// Upstream server defaults: text temperature 0.8 top-k 25,
+    /// audio temperature 0.8 top-k 250, top-p disabled.
+    pub fn upstream() -> Self {
+        Self {
+            text: SamplingParams {
+                temperature: 0.8,
+                top_k: 25,
+                top_p: 1.0,
+            },
+            depth: SamplingParams {
+                temperature: 0.8,
+                top_k: 250,
+                top_p: 1.0,
+            },
+            seed: 0,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        for (name, p) in [("text", &self.text), ("depth", &self.depth)] {
+            if !p.temperature.is_finite() || p.temperature < 0.0 {
+                return Err(format!(
+                    "{name} temperature {} must be finite >= 0",
+                    p.temperature
+                ));
+            }
+            if p.top_k > MAX_SAMPLE_CANDIDATES {
+                return Err(format!(
+                    "{name} top_k {} exceeds sample kernel cap {MAX_SAMPLE_CANDIDATES}",
+                    p.top_k
+                ));
+            }
+            if !p.top_p.is_finite() || p.top_p <= 0.0 {
+                return Err(format!("{name} top_p {} must be finite > 0", p.top_p));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn is_greedy(&self) -> bool {
+        self.text.temperature <= 0.0 && self.depth.temperature <= 0.0
+    }
+}
+
+/// Effective candidate count the sample kernel selects for `n`
+/// logits: 1 when greedy, else `top_k` (or the 256 cap when
+/// disabled), capped at `n`. Host computes this into the launch so
+/// the kernel loop bound is uniform.
+pub fn effective_top_k(params: &SamplingParams, n: usize) -> usize {
+    if params.temperature <= 0.0 || n == 0 {
+        return 1;
+    }
+    let k = if params.top_k == 0 {
+        MAX_SAMPLE_CANDIDATES
+    } else {
+        params.top_k
+    };
+    k.min(MAX_SAMPLE_CANDIDATES).min(n)
+}
+
+/// Advance splitmix32 state and return `u` in `[0, 1)` —
+/// bit-identical to the `sample_topk` kernel's RNG.
+pub fn rng_next_u(state: &mut u32) -> f32 {
+    *state = state.wrapping_add(0x9e37_79b9);
+    let mut z = *state;
+    z = (z ^ (z >> 16)).wrapping_mul(0x21f0_aaad);
+    z = (z ^ (z >> 15)).wrapping_mul(0x735a_2d97);
+    z ^= z >> 15;
+    (z >> 8) as f32 / 16_777_216.0
+}
+
+/// CPU spec of the `sample_topk` kernel (same semantics as wgpu's
+/// `sample_mirror`): greedy is argmax with lowest-index ties and RNG
+/// untouched; otherwise temperature-scale, select top-k, renormalize,
+/// top-p prefix, splitmix32 draw. Empty logits yield 0.
+#[allow(clippy::neg_cmp_op_on_partial_ord)] // negated guards also catch NaN, mirroring the kernel
+pub fn sample_mirror(logits: &[f32], params: &SamplingParams, state: &mut u32) -> u32 {
+    if logits.is_empty() {
+        return 0;
+    }
+    let k = effective_top_k(params, logits.len());
+    if params.temperature <= 0.0 || k <= 1 {
+        return cpu_argmax(logits);
+    }
+    let mut scratch: Vec<f32> = logits.iter().map(|x| x / params.temperature).collect();
+    let mut sel_idx: Vec<usize> = Vec::with_capacity(k);
+    let mut sel_logit: Vec<f32> = Vec::with_capacity(k);
+    for _ in 0..k {
+        let best = cpu_argmax(&scratch) as usize;
+        sel_idx.push(best);
+        sel_logit.push(scratch[best]);
+        scratch[best] = -1.0e30;
+    }
+    let max_logit = sel_logit[0];
+    if !(max_logit > -1.0e29) {
+        return sel_idx[0] as u32;
+    }
+    let sum_exp: f32 = sel_logit.iter().map(|x| (x - max_logit).exp()).sum();
+    if !(sum_exp > 0.0) {
+        return sel_idx[0] as u32;
+    }
+    let mut cum = 0.0f32;
+    let mut count = k;
+    for (i, &l) in sel_logit.iter().enumerate() {
+        cum += (l - max_logit).exp() / sum_exp;
+        if cum >= params.top_p {
+            count = i + 1;
+            break;
+        }
+    }
+    let mut u = rng_next_u(state) * cum;
+    for i in 0..count {
+        u -= (sel_logit[i] - max_logit).exp() / sum_exp;
+        if u <= 0.0 {
+            return sel_idx[i] as u32;
+        }
+    }
+    sel_idx[count - 1] as u32
+}
+
+/// Host top-k fallback (documented, not used by the executor):
+/// sample downloaded logits with moshi-core's sampler. Same
+/// distribution as the kernel for top-k <= 256, but the RNG is
+/// xorshift64*, not splitmix32, and using it mid-frame costs a host
+/// sync per token. For parity debugging on hardware.
+pub fn host_sample_fallback(logits: &[f32], params: SamplingParams, rng: &mut Rng) -> u32 {
+    cpu_sample(logits, params, rng)
+}
+
+/// What a device buffer holds (accounting + executor allocation).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BufferKind {
+    Weights,
+    Embeddings,
+    Norms,
+    Kv,
+    Scratch,
+    Logits,
+    Tokens,
+}
+
+/// Element type of a device buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ElemKind {
+    U8,
+    F32,
+    U32,
+}
+
+impl ElemKind {
+    pub const fn byte_size(self) -> u64 {
+        match self {
+            ElemKind::U8 => 1,
+            ElemKind::F32 | ElemKind::U32 => 4,
+        }
+    }
+}
+
+/// One device buffer the forward allocates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BufferSpec {
+    pub name: String,
+    pub kind: BufferKind,
+    pub elem: ElemKind,
+    pub elems: u64,
+}
+
+impl BufferSpec {
+    pub fn bytes(&self) -> u64 {
+        self.elems * self.elem.byte_size()
+    }
+}
+
+/// Stored format of one uploaded tensor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(non_camel_case_types)] // ggml format names, as in moshi-core
+pub enum TensorFormat {
+    Q8_0,
+    Q4_K,
+    /// RMSNorm gamma, little-endian f32.
+    F32,
+}
+
+impl TensorFormat {
+    /// Expected packed byte length for a `[rows, cols]` tensor
+    /// (norms: `rows = len, cols = 1`).
+    pub fn byte_len(self, rows: usize, cols: usize) -> u64 {
+        match self {
+            TensorFormat::Q8_0 => rows as u64 * q8_0_row_bytes(cols as u32) as u64,
+            TensorFormat::Q4_K => rows as u64 * q4_k_row_bytes(cols as u32) as u64,
+            TensorFormat::F32 => (rows * cols) as u64 * 4,
+        }
+    }
+
+    fn gguf_type(self) -> GgufType {
+        match self {
+            TensorFormat::Q8_0 => GgufType::Q8_0,
+            TensorFormat::Q4_K => GgufType::Q4_K,
+            TensorFormat::F32 => GgufType::F32,
+        }
+    }
+}
+
+/// One weight tensor upload: `tensor` (checkpoint name, e.g.
+/// `transformer.layers.0.self_attn.in_proj_weight`) into `buffer`
+/// at `byte_offset`. Most buffers hold exactly one tensor at offset
+/// 0; the temporal embedding buffer concatenates the 17 stream
+/// tables, so its uploads carry offsets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UploadSpec {
+    pub buffer: String,
+    pub tensor: String,
+    pub byte_offset: u64,
+    pub bytes: u64,
+    pub format: TensorFormat,
+}
+
+/// Where uploaded weight bytes come from. Called once per
+/// [`UploadSpec`], in plan order, at construction; each result is
+/// uploaded and dropped before the next call, so implementations
+/// may materialize one tensor at a time (mmap GGUF, shard files,
+/// synthetic generation). Raw blocks only: the returned bytes must
+/// already be in `format` (no conversion — see module docs).
+pub trait WeightByteSource {
+    fn tensor_bytes(
+        &mut self,
+        name: &str,
+        format: TensorFormat,
+        expected_bytes: u64,
+    ) -> Result<Cow<'_, [u8]>, String>;
+}
+
+/// In-memory tensor map (tests, synthetic weights).
+impl WeightByteSource for std::collections::HashMap<String, Vec<u8>> {
+    fn tensor_bytes(
+        &mut self,
+        name: &str,
+        _format: TensorFormat,
+        expected_bytes: u64,
+    ) -> Result<Cow<'_, [u8]>, String> {
+        let bytes = self
+            .get(name)
+            .ok_or_else(|| format!("tensor {name} not in map"))?;
+        if bytes.len() as u64 != expected_bytes {
+            return Err(format!(
+                "tensor {name}: {} bytes, expected {expected_bytes}",
+                bytes.len()
+            ));
+        }
+        Ok(Cow::Borrowed(bytes))
+    }
+}
+
+/// All-zero weights with unit norm gammas: exercises every launch
+/// and allocation with no checkpoint (logits are all zero, greedy
+/// tokens are 0). The hardware smoke source.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ZeroWeights;
+
+impl WeightByteSource for ZeroWeights {
+    fn tensor_bytes(
+        &mut self,
+        _name: &str,
+        format: TensorFormat,
+        expected_bytes: u64,
+    ) -> Result<Cow<'_, [u8]>, String> {
+        if format == TensorFormat::F32 {
+            let ones: Vec<u8> = (0..expected_bytes / 4)
+                .flat_map(|_| 1.0f32.to_le_bytes())
+                .collect();
+            Ok(Cow::Owned(ones))
+        } else {
+            Ok(Cow::Owned(vec![0u8; expected_bytes as usize]))
+        }
+    }
+}
+
+/// Adapter over a moshi-core GGUF tensor source (mmap file or byte
+/// slice). The stored GGUF type must match the wanted format
+/// exactly — a Q8 checkpoint into a Q4_K config errors here rather
+/// than silently converting (raw-block policy, module docs).
+pub struct GgufByteSource<'a, S: TensorSource> {
+    src: &'a S,
+}
+
+impl<'a, S: TensorSource> GgufByteSource<'a, S> {
+    pub fn new(src: &'a S) -> Self {
+        Self { src }
+    }
+}
+
+impl<S: TensorSource> WeightByteSource for GgufByteSource<'_, S> {
+    fn tensor_bytes(
+        &mut self,
+        name: &str,
+        format: TensorFormat,
+        expected_bytes: u64,
+    ) -> Result<Cow<'_, [u8]>, String> {
+        let info = self
+            .src
+            .tensor(name)
+            .ok_or_else(|| format!("tensor {name} not in GGUF"))?;
+        if info.ty != format.gguf_type() {
+            return Err(format!(
+                "tensor {name}: GGUF type {} != wanted {format:?} (raw-block upload, no conversion)",
+                info.ty
+            ));
+        }
+        let bytes = self
+            .src
+            .tensor_bytes(name)
+            .map_err(|e| format!("tensor {name}: {e}"))?;
+        if bytes.len() as u64 != expected_bytes {
+            return Err(format!(
+                "tensor {name}: {} bytes, expected {expected_bytes} \
+                 (config/checkpoint shape mismatch?)",
+                bytes.len()
+            ));
+        }
+        Ok(Cow::Borrowed(bytes))
+    }
+}
+
+/// Which stage a launch belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stage {
+    Temporal,
+    Depth,
+}
+
+/// How a launch touches a buffer (plan validation / accounting).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    Read,
+    Write,
+    ReadWrite,
+}
+
+/// One buffer reference of a launch: element range `[offset,
+/// offset + elems)` of `name`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BufferRef<'a> {
+    pub name: &'a str,
+    pub access: Access,
+    pub offset: u64,
+    pub elems: u64,
+}
+
+/// Typed kernel arguments for one launch. Buffer fields are buffer
+/// names from the plan; offsets are in elements. Scalar values are
+/// concrete for the plan's frame position (the executor rebuilds
+/// the launch list per frame — 948 small structs, negligible next
+/// to the GPU work; buffers/uploads are built once).
+#[derive(Debug, Clone, PartialEq)]
+pub enum LaunchArgs {
+    Matvec {
+        weights: String,
+        x: String,
+        x_off: u64,
+        y: String,
+        y_off: u64,
+        out_dim: usize,
+        in_dim: usize,
+        row_bytes: usize,
+        quant: QuantKind,
+    },
+    RmsNorm {
+        x: String,
+        gamma: String,
+        y: String,
+        dim: usize,
+        eps: f32,
+    },
+    Rope {
+        x: String,
+        num_heads: usize,
+        head_dim: usize,
+        position: usize,
+        theta: f32,
+    },
+    KvWrite {
+        qkv: String,
+        k_cache: String,
+        v_cache: String,
+        dim: usize,
+        head_dim: usize,
+        capacity: usize,
+        slot: usize,
+        k_off: usize,
+        v_off: usize,
+    },
+    Attention {
+        q: String,
+        k_cache: String,
+        v_cache: String,
+        out: String,
+        num_heads: usize,
+        head_dim: usize,
+        capacity: usize,
+        seq_len: usize,
+        start_pos: usize,
+        scale: f32,
+    },
+    SiluMul {
+        gate: String,
+        gate_off: u64,
+        up: String,
+        up_off: u64,
+        out: String,
+        n: usize,
+    },
+    ResidualAdd {
+        a: String,
+        b: String,
+        out: String,
+        n: usize,
+    },
+    EmbedGatherQ8 {
+        tables: String,
+        /// Total packed bytes of `tables` (bounds checking).
+        table_bytes: u64,
+        tokens: String,
+        offsets: String,
+        /// Projection added when `add_proj` (depformer); not read
+        /// otherwise, but must name a real buffer.
+        proj: String,
+        out: String,
+        dim: usize,
+        num_streams: usize,
+        row_bytes: usize,
+        token_off: usize,
+        add_proj: bool,
+        /// `Some(pad)` during forced-pad warmup (depth slices 1..).
+        forced_token: Option<u32>,
+    },
+    Sample {
+        logits: String,
+        logits_off: u64,
+        scratch: String,
+        token_out: String,
+        token_off: u64,
+        rng_state: String,
+        n: usize,
+        top_k_eff: usize,
+        temperature: f32,
+        top_p: f32,
+    },
+}
+
+impl LaunchArgs {
+    /// Kernel entry point this launch runs. Greedy `Sample`
+    /// launches are substituted with `argmax` by the executor
+    /// (1-for-1); the plan always names `sample_topk`.
+    pub fn kernel(&self) -> &'static str {
+        match self {
+            LaunchArgs::Matvec { quant, .. } => quant.matvec_kernel(),
+            LaunchArgs::RmsNorm { .. } => "rms_norm",
+            LaunchArgs::Rope { .. } => "rope_apply",
+            LaunchArgs::KvWrite { .. } => "kv_write",
+            LaunchArgs::Attention { .. } => "decode_attention",
+            LaunchArgs::SiluMul { .. } => "silu_mul",
+            LaunchArgs::ResidualAdd { .. } => "residual_add",
+            LaunchArgs::EmbedGatherQ8 { .. } => "embed_gather_q8",
+            LaunchArgs::Sample { .. } => "sample_topk",
+        }
+    }
+
+    /// True when this is a sample launch the executor runs as the
+    /// plain `argmax` kernel (greedy).
+    pub fn is_greedy_sample(&self) -> bool {
+        matches!(
+            self,
+            LaunchArgs::Sample {
+                temperature,
+                top_k_eff,
+                ..
+            } if *temperature <= 0.0 || *top_k_eff <= 1
+        )
+    }
+
+    /// Every buffer range this launch touches.
+    pub fn buffer_refs(&self) -> Vec<BufferRef<'_>> {
+        use Access::*;
+        fn r<'a>(name: &'a str, access: Access, offset: u64, elems: u64) -> BufferRef<'a> {
+            BufferRef {
+                name,
+                access,
+                offset,
+                elems,
+            }
+        }
+        match self {
+            LaunchArgs::Matvec {
+                weights,
+                x,
+                x_off,
+                y,
+                y_off,
+                out_dim,
+                in_dim,
+                row_bytes,
+                ..
+            } => vec![
+                r(weights, Read, 0, (*out_dim * *row_bytes) as u64),
+                r(x, Read, *x_off, *in_dim as u64),
+                r(y, Write, *y_off, *out_dim as u64),
+            ],
+            LaunchArgs::RmsNorm {
+                x, gamma, y, dim, ..
+            } => vec![
+                r(x, Read, 0, *dim as u64),
+                r(gamma, Read, 0, *dim as u64),
+                r(y, Write, 0, *dim as u64),
+            ],
+            LaunchArgs::Rope {
+                x,
+                num_heads,
+                head_dim,
+                ..
+            } => vec![r(x, ReadWrite, 0, (*num_heads * *head_dim) as u64)],
+            LaunchArgs::KvWrite {
+                qkv,
+                k_cache,
+                v_cache,
+                dim,
+                capacity,
+                ..
+            } => vec![
+                r(qkv, Read, 0, (3 * *dim) as u64),
+                r(k_cache, Write, 0, (*capacity * *dim) as u64),
+                r(v_cache, Write, 0, (*capacity * *dim) as u64),
+            ],
+            LaunchArgs::Attention {
+                q,
+                k_cache,
+                v_cache,
+                out,
+                num_heads,
+                head_dim,
+                capacity,
+                ..
+            } => {
+                let d = (*num_heads * *head_dim) as u64;
+                vec![
+                    r(q, Read, 0, d),
+                    r(k_cache, Read, 0, *capacity as u64 * d),
+                    r(v_cache, Read, 0, *capacity as u64 * d),
+                    r(out, Write, 0, d),
+                ]
+            }
+            LaunchArgs::SiluMul {
+                gate,
+                gate_off,
+                up,
+                up_off,
+                out,
+                n,
+            } => vec![
+                r(gate, Read, *gate_off, *n as u64),
+                r(up, Read, *up_off, *n as u64),
+                r(out, Write, 0, *n as u64),
+            ],
+            LaunchArgs::ResidualAdd { a, b, out, n } => vec![
+                r(a, Read, 0, *n as u64),
+                r(b, Read, 0, *n as u64),
+                r(out, Write, 0, *n as u64),
+            ],
+            LaunchArgs::EmbedGatherQ8 {
+                tables,
+                table_bytes,
+                tokens,
+                offsets,
+                proj,
+                out,
+                dim,
+                num_streams,
+                token_off,
+                ..
+            } => vec![
+                r(tables, Read, 0, *table_bytes),
+                r(tokens, Read, *token_off as u64, *num_streams as u64),
+                r(offsets, Read, 0, *num_streams as u64),
+                r(proj, Read, 0, *dim as u64),
+                r(out, Write, 0, *dim as u64),
+            ],
+            LaunchArgs::Sample {
+                logits,
+                logits_off,
+                scratch,
+                token_out,
+                token_off,
+                rng_state,
+                n,
+                ..
+            } => vec![
+                r(logits, Read, *logits_off, *n as u64),
+                r(scratch, ReadWrite, 0, *n as u64),
+                r(token_out, Write, *token_off, 1),
+                r(rng_state, ReadWrite, 0, 1),
+            ],
+        }
+    }
+}
+
+/// One planned kernel launch, in frame order.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LaunchSpec {
+    /// Site label (`embed_sum`, `qkv`, `rope_qk`, `text_sample`, …),
+    /// matching the wgpu site labels.
+    pub label: &'static str,
+    pub stage: Stage,
+    /// Transformer layer within its stack, if any.
+    pub layer: Option<usize>,
+    /// Depth slice, if any.
+    pub slice: Option<usize>,
+    pub geometry: LaunchGeometry,
+    pub args: LaunchArgs,
+}
+
+impl LaunchSpec {
+    pub fn kernel(&self) -> &'static str {
+        self.args.kernel()
+    }
+}
+
+/// Complete buffer + upload + launch accounting for one frame at
+/// one position. Pure data: building it needs no GPU, and the
+/// executor allocates/uploads/launches exactly what it says.
+#[derive(Debug, Clone)]
+pub struct LaunchPlan {
+    pub config: CudaForwardConfig,
+    pub sampling: FrameSampling,
+    /// Frame position this plan's dynamic scalars (RoPE position,
+    /// KV slot/window, forced pad) are computed for.
+    pub position: usize,
+    pub buffers: Vec<BufferSpec>,
+    pub uploads: Vec<UploadSpec>,
+    pub launches: Vec<LaunchSpec>,
+}
+
+struct Planner {
+    config: CudaForwardConfig,
+    buffers: Vec<BufferSpec>,
+    uploads: Vec<UploadSpec>,
+    launches: Vec<LaunchSpec>,
+}
+
+impl Planner {
+    fn buffer(&mut self, name: &str, kind: BufferKind, elem: ElemKind, elems: u64) {
+        debug_assert!(
+            !self.buffers.iter().any(|b| b.name == name),
+            "duplicate buffer {name}"
+        );
+        self.buffers.push(BufferSpec {
+            name: name.to_string(),
+            kind,
+            elem,
+            elems,
+        });
+    }
+
+    fn scratch(&mut self, name: &str, elems: usize) {
+        self.buffer(name, BufferKind::Scratch, ElemKind::F32, elems as u64);
+    }
+
+    /// Weight buffer + upload for one tensor; buffer name is the
+    /// tensor name unless `buffer` overrides it (embedding concat).
+    #[allow(clippy::too_many_arguments)]
+    fn tensor(
+        &mut self,
+        buffer: &str,
+        tensor: String,
+        kind: BufferKind,
+        format: TensorFormat,
+        rows: usize,
+        cols: usize,
+        byte_offset: u64,
+    ) {
+        let bytes = format.byte_len(rows, cols);
+        if byte_offset == 0 && !self.buffers.iter().any(|b| b.name == buffer) {
+            let elem = if format == TensorFormat::F32 {
+                ElemKind::F32
+            } else {
+                ElemKind::U8
+            };
+            let elems = if format == TensorFormat::F32 {
+                (rows * cols) as u64
+            } else {
+                bytes
+            };
+            self.buffer(buffer, kind, elem, elems);
+        }
+        self.uploads.push(UploadSpec {
+            buffer: buffer.to_string(),
+            tensor,
+            byte_offset,
+            bytes,
+            format,
+        });
+    }
+
+    fn matrix(&mut self, tensor: String, rows: usize, cols: usize, quant: QuantKind) {
+        let format = match quant {
+            QuantKind::Q8_0 => TensorFormat::Q8_0,
+            QuantKind::Q4_K => TensorFormat::Q4_K,
+        };
+        let buffer = tensor.clone();
+        self.tensor(&buffer, tensor, BufferKind::Weights, format, rows, cols, 0);
+    }
+
+    fn launch(
+        &mut self,
+        label: &'static str,
+        stage: Stage,
+        layer: Option<usize>,
+        slice: Option<usize>,
+        geometry: LaunchGeometry,
+        args: LaunchArgs,
+    ) {
+        self.launches.push(LaunchSpec {
+            label,
+            stage,
+            layer,
+            slice,
+            geometry,
+            args,
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn matvec(
+        &mut self,
+        label: &'static str,
+        stage: Stage,
+        layer: Option<usize>,
+        slice: Option<usize>,
+        weights: String,
+        rows: usize,
+        cols: usize,
+        quant: QuantKind,
+        x: &str,
+        y: &str,
+        y_off: u64,
+    ) {
+        self.launch(
+            label,
+            stage,
+            layer,
+            slice,
+            geometry::matvec_launch(rows as u32),
+            LaunchArgs::Matvec {
+                weights,
+                x: x.to_string(),
+                x_off: 0,
+                y: y.to_string(),
+                y_off,
+                out_dim: rows,
+                in_dim: cols,
+                row_bytes: quant.row_bytes(cols),
+                quant,
+            },
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rms(
+        &mut self,
+        label: &'static str,
+        stage: Stage,
+        layer: Option<usize>,
+        slice: Option<usize>,
+        x: &str,
+        gamma: String,
+        y: &str,
+        dim: usize,
+    ) {
+        self.launch(
+            label,
+            stage,
+            layer,
+            slice,
+            geometry::rms_norm_launch(1),
+            LaunchArgs::RmsNorm {
+                x: x.to_string(),
+                gamma,
+                y: y.to_string(),
+                dim,
+                eps: RMS_EPS,
+            },
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn residual(
+        &mut self,
+        label: &'static str,
+        stage: Stage,
+        layer: Option<usize>,
+        slice: Option<usize>,
+        a: &str,
+        b: &str,
+        out: &str,
+        n: usize,
+    ) {
+        self.launch(
+            label,
+            stage,
+            layer,
+            slice,
+            geometry::elementwise_launch(n as u32),
+            LaunchArgs::ResidualAdd {
+                a: a.to_string(),
+                b: b.to_string(),
+                out: out.to_string(),
+                n,
+            },
+        );
+    }
+
+    /// One transformer block's weight uploads + launches (12
+    /// temporal with RoPE, 11 depth without). `prefix` is the
+    /// checkpoint tensor prefix (`transformer.layers.3`,
+    /// `depformer.2.transformer.layers.1`); scratch names are the
+    /// stage's shared set, KV buffers are per-layer.
+    #[allow(clippy::too_many_arguments)]
+    fn block(
+        &mut self,
+        prefix: &str,
+        t: &TransformerConfig,
+        stage: Stage,
+        layer: usize,
+        slice: Option<usize>,
+        x: &str,
+        x_tmp: &str,
+        normed: &str,
+        qkv: &str,
+        attn: &str,
+        proj: &str,
+        gate_up: &str,
+        hidden: &str,
+        k_cache: &str,
+        v_cache: &str,
+        // Temporal: frame position. Depth: slice index (KV slot,
+        // seq_len = slice + 1, no RoPE).
+        position: usize,
+    ) {
+        let (d, ff) = (t.d_model, t.dim_feedforward);
+        let quant = self.config.quant;
+        let attn_norm = format!("{prefix}.norm1.alpha");
+        let qkv_w = format!("{prefix}.self_attn.in_proj_weight");
+        let wo_w = format!("{prefix}.self_attn.out_proj.weight");
+        let ffn_norm = format!("{prefix}.norm2.alpha");
+        let gate_up_w = format!("{prefix}.gating.linear_in.weight");
+        let down_w = format!("{prefix}.gating.linear_out.weight");
+        // Uploads are registered once per tensor; the executor only
+        // uploads from the position-0 plan, but every plan carries
+        // the full list so any plan is self-describing. Depth slices
+        // share scratch/KV but own distinct weights per slice.
+        if !self.uploads.iter().any(|u| u.tensor == attn_norm) {
+            self.tensor(
+                &attn_norm.clone(),
+                attn_norm.clone(),
+                BufferKind::Norms,
+                TensorFormat::F32,
+                d,
+                1,
+                0,
+            );
+            self.matrix(qkv_w.clone(), 3 * d, d, quant);
+            self.matrix(wo_w.clone(), d, d, quant);
+            self.tensor(
+                &ffn_norm.clone(),
+                ffn_norm.clone(),
+                BufferKind::Norms,
+                TensorFormat::F32,
+                d,
+                1,
+                0,
+            );
+            self.matrix(gate_up_w.clone(), 2 * ff, d, quant);
+            self.matrix(down_w.clone(), d, ff, quant);
+        }
+
+        let layer = Some(layer);
+        self.rms("attn_norm", stage, layer, slice, x, attn_norm, normed, d);
+        self.matvec(
+            "qkv",
+            stage,
+            layer,
+            slice,
+            qkv_w,
+            3 * d,
+            d,
+            quant,
+            normed,
+            qkv,
+            0,
+        );
+        if stage == Stage::Temporal {
+            // RoPE over concatenated Q+K heads in the qkv buffer.
+            self.launch(
+                "rope_qk",
+                stage,
+                layer,
+                slice,
+                geometry::rope_launch(2 * t.num_heads as u32, t.head_dim() as u32),
+                LaunchArgs::Rope {
+                    x: qkv.to_string(),
+                    num_heads: 2 * t.num_heads,
+                    head_dim: t.head_dim(),
+                    position,
+                    theta: t.rope_max_period,
+                },
+            );
+        }
+        let (slot, seq_len, start_pos) = match stage {
+            Stage::Temporal => {
+                let cap = t.context;
+                let seq_len = (position + 1).min(cap);
+                let start_pos = (position + 1 - seq_len) % cap;
+                (position % cap, seq_len, start_pos)
+            }
+            Stage::Depth => (position, position + 1, 0),
+        };
+        self.launch(
+            "kv_write",
+            stage,
+            layer,
+            slice,
+            geometry::kv_write_launch(d as u32),
+            LaunchArgs::KvWrite {
+                qkv: qkv.to_string(),
+                k_cache: k_cache.to_string(),
+                v_cache: v_cache.to_string(),
+                dim: d,
+                head_dim: t.head_dim(),
+                capacity: t.context,
+                slot,
+                k_off: d,
+                v_off: 2 * d,
+            },
+        );
+        self.launch(
+            "attention",
+            stage,
+            layer,
+            slice,
+            geometry::decode_attention_launch(t.num_heads as u32),
+            LaunchArgs::Attention {
+                q: qkv.to_string(),
+                k_cache: k_cache.to_string(),
+                v_cache: v_cache.to_string(),
+                out: attn.to_string(),
+                num_heads: t.num_heads,
+                head_dim: t.head_dim(),
+                capacity: t.context,
+                seq_len,
+                start_pos,
+                scale: 1.0 / (t.head_dim() as f32).sqrt(),
+            },
+        );
+        self.matvec(
+            "attn_out", stage, layer, slice, wo_w, d, d, quant, attn, proj, 0,
+        );
+        self.residual("residual_attn", stage, layer, slice, x, proj, x_tmp, d);
+        self.rms("ffn_norm", stage, layer, slice, x_tmp, ffn_norm, normed, d);
+        self.matvec(
+            "gate_up",
+            stage,
+            layer,
+            slice,
+            gate_up_w,
+            2 * ff,
+            d,
+            quant,
+            normed,
+            gate_up,
+            0,
+        );
+        self.launch(
+            "silu_mul",
+            stage,
+            layer,
+            slice,
+            geometry::elementwise_launch(ff as u32),
+            LaunchArgs::SiluMul {
+                gate: gate_up.to_string(),
+                gate_off: 0,
+                up: gate_up.to_string(),
+                up_off: ff as u64,
+                out: hidden.to_string(),
+                n: ff,
+            },
+        );
+        self.matvec(
+            "down", stage, layer, slice, down_w, d, ff, quant, hidden, proj, 0,
+        );
+        self.residual("residual_ffn", stage, layer, slice, x_tmp, proj, x, d);
+    }
+}
+
+impl LaunchPlan {
+    /// Build the full plan for one frame at `position` (0-based
+    /// frame index; drives RoPE position, temporal KV slot/window,
+    /// and forced-pad warmup while `position < acoustic_delay`).
+    pub fn build(
+        config: CudaForwardConfig,
+        sampling: FrameSampling,
+        position: usize,
+    ) -> Result<Self, String> {
+        config.validate()?;
+        sampling.validate()?;
+        let (d, dd) = (config.temporal.d_model, config.depth.d_model);
+        let (ff, dff) = (
+            config.temporal.dim_feedforward,
+            config.depth.dim_feedforward,
+        );
+        let cb = config.codebooks;
+        let quant = config.quant;
+        let mut p = Planner {
+            config,
+            buffers: Vec::new(),
+            uploads: Vec::new(),
+            launches: Vec::new(),
+        };
+
+        // ---- temporal embeddings: one concatenated Q8 table ----
+        // Row space [text, own x cb, user x cb]; stream offsets in
+        // rows. No sharding (no binding cap on CUDA).
+        let emb_row_bytes = q8_0_row_bytes(d as u32) as u64;
+        let mut emb_offsets: Vec<u32> = Vec::with_capacity(config.num_streams());
+        let mut row_acc = 0usize;
+        for stream in 0..config.num_streams() {
+            emb_offsets.push(row_acc as u32);
+            row_acc += if stream == 0 {
+                config.text_in_vocab
+            } else {
+                config.audio_vocab
+            };
+        }
+        let temporal_emb_bytes = row_acc as u64 * emb_row_bytes;
+        p.buffer(
+            "temporal_emb",
+            BufferKind::Embeddings,
+            ElemKind::U8,
+            temporal_emb_bytes,
+        );
+        for (stream, &off_rows) in emb_offsets.iter().enumerate() {
+            let (tensor, rows) = if stream == 0 {
+                ("text_emb.weight".to_string(), config.text_in_vocab)
+            } else {
+                (format!("emb.{}.weight", stream - 1), config.audio_vocab)
+            };
+            p.tensor(
+                "temporal_emb",
+                tensor,
+                BufferKind::Embeddings,
+                TensorFormat::Q8_0,
+                rows,
+                d,
+                off_rows as u64 * emb_row_bytes,
+            );
+        }
+        p.buffer(
+            "temporal_emb_offsets",
+            BufferKind::Tokens,
+            ElemKind::U32,
+            config.num_streams() as u64,
+        );
+        p.buffer("zero_offsets", BufferKind::Tokens, ElemKind::U32, 1);
+        p.buffer(
+            "input_tokens",
+            BufferKind::Tokens,
+            ElemKind::U32,
+            config.num_streams() as u64,
+        );
+        p.buffer(
+            "token_out",
+            BufferKind::Tokens,
+            ElemKind::U32,
+            (1 + cb) as u64,
+        );
+        p.buffer("rng_state", BufferKind::Tokens, ElemKind::U32, 1);
+        p.scratch(
+            "sample_scratch",
+            config.text_out_vocab.max(config.audio_vocab - 1),
+        );
+
+        // ---- scratch + KV (f32) ----
+        for (label, elems) in [
+            ("x", d),
+            ("x_tmp", d),
+            ("normed", d),
+            ("qkv_out", 3 * d),
+            ("attn_out", d),
+            ("proj_out", d),
+            ("gate_up_out", 2 * ff),
+            ("hidden", ff),
+        ] {
+            p.scratch(label, elems);
+        }
+        for layer in 0..config.temporal.num_layers {
+            for kv in ["k", "v"] {
+                p.buffer(
+                    &format!("temporal_{kv}_cache.{layer}"),
+                    BufferKind::Kv,
+                    ElemKind::F32,
+                    (config.temporal.context * d) as u64,
+                );
+            }
+        }
+        for (label, elems) in [
+            ("depth_proj", dd),
+            ("depth_h", dd),
+            ("depth_h_tmp", dd),
+            ("depth_normed", dd),
+            ("depth_qkv_out", 3 * dd),
+            ("depth_attn_out", dd),
+            ("depth_attn_proj", dd),
+            ("depth_gate_up_out", 2 * dff),
+            ("depth_hidden", dff),
+        ] {
+            p.scratch(label, elems);
+        }
+        for layer in 0..config.depth.num_layers {
+            for kv in ["k", "v"] {
+                p.buffer(
+                    &format!("depth_{kv}_cache.{layer}"),
+                    BufferKind::Kv,
+                    ElemKind::F32,
+                    (config.depth.context * dd) as u64,
+                );
+            }
+        }
+        p.buffer(
+            "text_logits",
+            BufferKind::Logits,
+            ElemKind::F32,
+            config.text_out_vocab as u64,
+        );
+        p.buffer(
+            "depth_logits",
+            BufferKind::Logits,
+            ElemKind::F32,
+            (cb * (config.audio_vocab - 1)) as u64,
+        );
+
+        // ---- temporal launches ----
+        p.launch(
+            "embed_sum",
+            Stage::Temporal,
+            None,
+            None,
+            geometry::embed_gather_launch(d as u32),
+            LaunchArgs::EmbedGatherQ8 {
+                tables: "temporal_emb".into(),
+                table_bytes: temporal_emb_bytes,
+                tokens: "input_tokens".into(),
+                offsets: "temporal_emb_offsets".into(),
+                // Not read (add_proj = false); names a real buffer.
+                proj: "x".into(),
+                out: "x".into(),
+                dim: d,
+                num_streams: config.num_streams(),
+                row_bytes: emb_row_bytes as usize,
+                token_off: 0,
+                add_proj: false,
+                forced_token: None,
+            },
+        );
+        for layer in 0..config.temporal.num_layers {
+            p.block(
+                &format!("transformer.layers.{layer}"),
+                &config.temporal,
+                Stage::Temporal,
+                layer,
+                None,
+                "x",
+                "x_tmp",
+                "normed",
+                "qkv_out",
+                "attn_out",
+                "proj_out",
+                "gate_up_out",
+                "hidden",
+                &format!("temporal_k_cache.{layer}"),
+                &format!("temporal_v_cache.{layer}"),
+                position,
+            );
+        }
+        p.tensor(
+            "out_norm.alpha",
+            "out_norm.alpha".into(),
+            BufferKind::Norms,
+            TensorFormat::F32,
+            d,
+            1,
+            0,
+        );
+        // Out-normed hidden feeds both the text head and every
+        // depformer slice's linear_in.
+        p.rms(
+            "out_norm",
+            Stage::Temporal,
+            None,
+            None,
+            "x",
+            "out_norm.alpha".into(),
+            "normed",
+            d,
+        );
+        p.matrix(
+            "text_linear.weight".into(),
+            config.text_out_vocab,
+            d,
+            QuantKind::Q8_0,
+        );
+        p.matvec(
+            "text_head",
+            Stage::Temporal,
+            None,
+            None,
+            "text_linear.weight".into(),
+            config.text_out_vocab,
+            d,
+            QuantKind::Q8_0,
+            "normed",
+            "text_logits",
+            0,
+        );
+        p.launch(
+            "text_sample",
+            Stage::Temporal,
+            None,
+            None,
+            geometry::sample_launch(),
+            LaunchArgs::Sample {
+                logits: "text_logits".into(),
+                logits_off: 0,
+                scratch: "sample_scratch".into(),
+                token_out: "token_out".into(),
+                token_off: 0,
+                rng_state: "rng_state".into(),
+                n: config.text_out_vocab,
+                top_k_eff: effective_top_k(&sampling.text, config.text_out_vocab),
+                temperature: sampling.text.temperature,
+                top_p: sampling.text.top_p,
+            },
+        );
+
+        // ---- depth launches ----
+        let forced_pad = position < config.acoustic_delay;
+        for s in 0..cb {
+            let in_vocab = if s == 0 {
+                config.text_in_vocab
+            } else {
+                config.audio_vocab
+            };
+            let linear_in = format!("depformer.{s}.linear_in.weight");
+            p.matrix(linear_in.clone(), dd, d, quant);
+            p.matvec(
+                "linear_in",
+                Stage::Depth,
+                None,
+                Some(s),
+                linear_in,
+                dd,
+                d,
+                quant,
+                "normed",
+                "depth_proj",
+                0,
+            );
+            let emb = format!("depformer.{s}.emb.weight");
+            let emb_bytes = TensorFormat::Q8_0.byte_len(in_vocab, dd);
+            p.tensor(
+                &emb.clone(),
+                emb.clone(),
+                BufferKind::Embeddings,
+                TensorFormat::Q8_0,
+                in_vocab,
+                dd,
+                0,
+            );
+            p.launch(
+                "embed_add",
+                Stage::Depth,
+                None,
+                Some(s),
+                geometry::embed_gather_launch(dd as u32),
+                LaunchArgs::EmbedGatherQ8 {
+                    tables: emb,
+                    table_bytes: emb_bytes,
+                    tokens: "token_out".into(),
+                    offsets: "zero_offsets".into(),
+                    proj: "depth_proj".into(),
+                    out: "depth_h".into(),
+                    dim: dd,
+                    num_streams: 1,
+                    row_bytes: q8_0_row_bytes(dd as u32) as usize,
+                    // Slice 0 reads the text token slot, slice s
+                    // reads audio token s-1's slot.
+                    token_off: s,
+                    add_proj: true,
+                    forced_token: (forced_pad && s >= 1).then_some(config.audio_pad()),
+                },
+            );
+            for layer in 0..config.depth.num_layers {
+                p.block(
+                    &format!("depformer.{s}.transformer.layers.{layer}"),
+                    &config.depth,
+                    Stage::Depth,
+                    layer,
+                    Some(s),
+                    "depth_h",
+                    "depth_h_tmp",
+                    "depth_normed",
+                    "depth_qkv_out",
+                    "depth_attn_out",
+                    "depth_attn_proj",
+                    "depth_gate_up_out",
+                    "depth_hidden",
+                    &format!("depth_k_cache.{layer}"),
+                    &format!("depth_v_cache.{layer}"),
+                    s,
+                );
+            }
+            let linear_out = format!("depformer.{s}.linear_out.weight");
+            p.matrix(
+                linear_out.clone(),
+                config.audio_vocab - 1,
+                dd,
+                QuantKind::Q8_0,
+            );
+            p.matvec(
+                "output_head",
+                Stage::Depth,
+                None,
+                Some(s),
+                linear_out,
+                config.audio_vocab - 1,
+                dd,
+                QuantKind::Q8_0,
+                "depth_h",
+                "depth_logits",
+                (s * (config.audio_vocab - 1)) as u64,
+            );
+            p.launch(
+                "depth_sample",
+                Stage::Depth,
+                None,
+                Some(s),
+                geometry::sample_launch(),
+                LaunchArgs::Sample {
+                    logits: "depth_logits".into(),
+                    logits_off: (s * (config.audio_vocab - 1)) as u64,
+                    scratch: "sample_scratch".into(),
+                    token_out: "token_out".into(),
+                    token_off: (s + 1) as u64,
+                    rng_state: "rng_state".into(),
+                    n: config.audio_vocab - 1,
+                    top_k_eff: effective_top_k(&sampling.depth, config.audio_vocab - 1),
+                    temperature: sampling.depth.temperature,
+                    top_p: sampling.depth.top_p,
+                },
+            );
+        }
+
+        let plan = Self {
+            config,
+            sampling,
+            position,
+            buffers: p.buffers,
+            uploads: p.uploads,
+            launches: p.launches,
+        };
+        plan.validate()?;
+        Ok(plan)
+    }
+
+    pub fn buffer(&self, name: &str) -> Option<&BufferSpec> {
+        self.buffers.iter().find(|b| b.name == name)
+    }
+
+    pub fn temporal_launches(&self) -> usize {
+        self.launches
+            .iter()
+            .filter(|l| l.stage == Stage::Temporal)
+            .count()
+    }
+
+    pub fn depth_launches(&self) -> usize {
+        self.launches
+            .iter()
+            .filter(|l| l.stage == Stage::Depth)
+            .count()
+    }
+
+    /// Launch counts by kernel entry point.
+    pub fn launches_by_kernel(&self) -> BTreeMap<&'static str, usize> {
+        let mut counts = BTreeMap::new();
+        for launch in &self.launches {
+            *counts.entry(launch.kernel()).or_insert(0) += 1;
+        }
+        counts
+    }
+
+    pub fn total_bytes(&self) -> u64 {
+        self.buffers.iter().map(|b| b.bytes()).sum()
+    }
+
+    pub fn bytes_by_kind(&self, kind: BufferKind) -> u64 {
+        self.buffers
+            .iter()
+            .filter(|b| b.kind == kind)
+            .map(|b| b.bytes())
+            .sum()
+    }
+
+    /// Checkpoint-resident bytes: matrices + embeddings + norms.
+    /// At stock Q8 this equals the GGUF tensor-data size exactly
+    /// (same invariant as the wgpu upload plan).
+    pub fn weight_bytes(&self) -> u64 {
+        self.bytes_by_kind(BufferKind::Weights)
+            + self.bytes_by_kind(BufferKind::Embeddings)
+            + self.bytes_by_kind(BufferKind::Norms)
+    }
+
+    pub fn kv_bytes(&self) -> u64 {
+        self.bytes_by_kind(BufferKind::Kv)
+    }
+
+    /// Stream row offsets of the temporal embedding table, in
+    /// stream order `[text, own.., user..]` (uploaded once).
+    pub fn temporal_emb_offsets(&self) -> Vec<u32> {
+        let mut offsets = Vec::with_capacity(self.config.num_streams());
+        let mut acc = 0u32;
+        for stream in 0..self.config.num_streams() {
+            offsets.push(acc);
+            acc += if stream == 0 {
+                self.config.text_in_vocab
+            } else {
+                self.config.audio_vocab
+            } as u32;
+        }
+        offsets
+    }
+
+    /// Self-check: counts match the config formulas, every launch
+    /// kernel exists in the registry, every buffer reference is in
+    /// bounds, uploads fit their buffers and cover each tensor
+    /// once, geometry is non-degenerate.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.launches.len() != self.config.total_launches() {
+            return Err(format!(
+                "launch count {} != config formula {}",
+                self.launches.len(),
+                self.config.total_launches()
+            ));
+        }
+        if self.temporal_launches() != self.config.temporal_launches()
+            || self.depth_launches() != self.config.depth_launches()
+        {
+            return Err("temporal/depth launch split mismatch".into());
+        }
+        let mut names: Vec<&str> = self.buffers.iter().map(|b| b.name.as_str()).collect();
+        names.sort_unstable();
+        names.dedup();
+        if names.len() != self.buffers.len() {
+            return Err("duplicate buffer names".into());
+        }
+        for (i, launch) in self.launches.iter().enumerate() {
+            if !ALL_KERNELS.iter().any(|k| k.name == launch.kernel()) {
+                return Err(format!(
+                    "launch {i} ({}): kernel {} not in registry",
+                    launch.label,
+                    launch.kernel()
+                ));
+            }
+            if launch.geometry.grid.0 == 0 || launch.geometry.block.0 == 0 {
+                return Err(format!(
+                    "launch {i} ({}): degenerate geometry",
+                    launch.label
+                ));
+            }
+            for r in launch.args.buffer_refs() {
+                let buf = self.buffer(r.name).ok_or_else(|| {
+                    format!("launch {i} ({}): unknown buffer {}", launch.label, r.name)
+                })?;
+                if r.offset + r.elems > buf.elems {
+                    return Err(format!(
+                        "launch {i} ({}): {} range {}..{} exceeds buffer elems {}",
+                        launch.label,
+                        r.name,
+                        r.offset,
+                        r.offset + r.elems,
+                        buf.elems
+                    ));
+                }
+            }
+        }
+        let mut tensors: Vec<&str> = self.uploads.iter().map(|u| u.tensor.as_str()).collect();
+        tensors.sort_unstable();
+        tensors.dedup();
+        if tensors.len() != self.uploads.len() {
+            return Err("duplicate tensor uploads".into());
+        }
+        for up in &self.uploads {
+            let buf = self
+                .buffer(&up.buffer)
+                .ok_or_else(|| format!("upload {}: unknown buffer {}", up.tensor, up.buffer))?;
+            if up.byte_offset + up.bytes > buf.bytes() {
+                return Err(format!(
+                    "upload {}: {}..{} exceeds buffer {} ({} bytes)",
+                    up.tensor,
+                    up.byte_offset,
+                    up.byte_offset + up.bytes,
+                    up.buffer,
+                    buf.bytes()
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// One frame's embedding input, delay timeline already applied by
+/// [`StepState`] (or the caller): text token + own/user codebook
+/// tokens to embed this frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrameInput {
+    pub text_token: u32,
+    pub own_tokens: Vec<u32>,
+    pub user_tokens: Vec<u32>,
+}
+
+impl FrameInput {
+    pub fn validate(&self, config: &CudaForwardConfig) -> Result<(), String> {
+        if self.own_tokens.len() != config.codebooks || self.user_tokens.len() != config.codebooks {
+            return Err(format!(
+                "own/user tokens len {}/{} != codebooks {}",
+                self.own_tokens.len(),
+                self.user_tokens.len(),
+                config.codebooks
+            ));
+        }
+        if self.text_token as usize >= config.text_in_vocab {
+            return Err(format!(
+                "text token {} >= text_in_vocab {}",
+                self.text_token, config.text_in_vocab
+            ));
+        }
+        for &t in self.own_tokens.iter().chain(&self.user_tokens) {
+            if t as usize >= config.audio_vocab {
+                return Err(format!(
+                    "audio token {t} >= audio_vocab {}",
+                    config.audio_vocab
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// The 17-stream token vector in embed order
+    /// `[text, own.., user..]`.
+    pub fn stream_tokens(&self) -> Vec<u32> {
+        let mut tokens = Vec::with_capacity(1 + self.own_tokens.len() + self.user_tokens.len());
+        tokens.push(self.text_token);
+        tokens.extend_from_slice(&self.own_tokens);
+        tokens.extend_from_slice(&self.user_tokens);
+        tokens
+    }
+}
+
+/// One frame's sampled output (tokens sampled at this step, not the
+/// delay-aligned emittable frame — see [`StepState::finish`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FrameOutput {
+    pub text_token: u32,
+    pub audio_tokens: Vec<u32>,
+    /// Present only when logits were requested.
+    pub text_logits: Option<Vec<f32>>,
+    /// Per-slice depth logits, present only when requested.
+    pub depth_logits: Option<Vec<Vec<f32>>>,
+    /// Kernel launches submitted for this frame.
+    pub launches: usize,
+    /// Frame position this output was sampled at.
+    pub position: usize,
+}
+
+/// Full-step state machine (one conversation): turns
+/// `step(user_tokens[codebooks])` into a [`FrameInput`] with the
+/// upstream timeline — acoustic delay, text start token at step 0
+/// then previously sampled text (which may be pad **3**), forced-pad
+/// warmup handled by the plan while `position < acoustic_delay`.
+/// Pure CPU logic, mirroring wgpu `FullStepState` / core
+/// `MoshiModel::step`.
+#[derive(Debug, Clone)]
+pub struct StepState {
+    aligner: StreamAligner,
+    codebooks: usize,
+    audio_vocab: usize,
+    text_start: u32,
+    prev_text_token: u32,
+    step: usize,
+}
+
+impl StepState {
+    pub fn new(config: &CudaForwardConfig) -> Self {
+        Self {
+            aligner: StreamAligner::new(
+                config.codebooks,
+                config.codebooks,
+                config.acoustic_delay,
+                config.audio_pad(),
+            ),
+            codebooks: config.codebooks,
+            audio_vocab: config.audio_vocab,
+            text_start: config.text_start(),
+            prev_text_token: config.text_start(),
+            step: 0,
+        }
+    }
+
+    pub fn step_idx(&self) -> usize {
+        self.step
+    }
+
+    pub fn reset(&mut self) {
+        self.aligner.reset();
+        self.prev_text_token = self.text_start;
+        self.step = 0;
+    }
+
+    /// Begin one step with this frame's user Mimi codes.
+    pub fn begin(&mut self, user_tokens: &[u32]) -> Result<FrameInput, String> {
+        if user_tokens.len() != self.codebooks {
+            return Err(format!(
+                "user_tokens len {} != codebooks {}",
+                user_tokens.len(),
+                self.codebooks
+            ));
+        }
+        if let Some(&t) = user_tokens
+            .iter()
+            .find(|&&t| t as usize >= self.audio_vocab)
+        {
+            return Err(format!(
+                "user token {t} >= audio_vocab {}",
+                self.audio_vocab
+            ));
+        }
+        let codes = self.aligner.begin_step(user_tokens);
+        Ok(FrameInput {
+            text_token: self.prev_text_token,
+            own_tokens: codes[..self.codebooks].to_vec(),
+            user_tokens: codes[self.codebooks..].to_vec(),
+        })
+    }
+
+    /// Record the sampled output; returns the delay-aligned
+    /// emittable audio frame when one completes (`None` during the
+    /// first `acoustic_delay` steps).
+    pub fn finish(&mut self, out: &FrameOutput) -> Option<Vec<u32>> {
+        let aligned = self.aligner.finish_step(&out.audio_tokens);
+        self.prev_text_token = out.text_token;
+        self.step += 1;
+        aligned
+    }
+}
+
+// ---------------------------------------------------------------------------
+// cudarc executor (feature `cuda`)
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "cuda")]
+mod executor {
+    use std::collections::HashMap;
+
+    use cudarc::driver::{CudaSlice, DevicePtr, LaunchConfig, PushKernelArg, SyncOnDrop};
+
+    use super::*;
+    use crate::device::CudaBackend;
+    use crate::{CudaError, Result};
+
+    enum DevBuf {
+        Bytes(CudaSlice<u8>),
+        F32(CudaSlice<f32>),
+        U32(CudaSlice<u32>),
+    }
+
+    impl DevBuf {
+        fn elem_size(&self) -> u64 {
+            match self {
+                DevBuf::Bytes(_) => 1,
+                DevBuf::F32(_) | DevBuf::U32(_) => 4,
+            }
+        }
+    }
+
+    /// One kernel argument value, alive until the launch is
+    /// submitted. Pointers are raw device addresses (buffer base +
+    /// element offset): all buffers are owned by [`CudaForward`]
+    /// for its whole lifetime, every launch runs on the backend's
+    /// single stream (stream order is the synchronization), and the
+    /// plan validator has bounds-checked every reference — so
+    /// passing addresses instead of cudarc views is sound here and
+    /// keeps the executor plan-driven. The [`SyncOnDrop`] guards
+    /// from `device_ptr` are held until after submission.
+    enum KernelArg {
+        Ptr(u64),
+        I32(i32),
+        F32(f32),
+    }
+
+    /// CUDA forward engine: weights resident on device, one launch
+    /// chain per frame on a single stream, one token readback (plus
+    /// optional logits) per frame.
+    ///
+    /// COMPILE-CHECKED ONLY / UNTESTED ON HARDWARE (module docs).
+    /// After any driver error mid-frame the KV/token state is
+    /// unspecified; call [`CudaForward::reset`] before stepping
+    /// again.
+    pub struct CudaForward {
+        backend: CudaBackend,
+        config: CudaForwardConfig,
+        sampling: FrameSampling,
+        /// Position-0 plan: buffer/upload accounting. Launch lists
+        /// are rebuilt per frame for the dynamic scalars.
+        plan: LaunchPlan,
+        buffers: HashMap<String, DevBuf>,
+        state: StepState,
+        position: usize,
+    }
+
+    impl CudaForward {
+        /// Open device `ordinal`, allocate every plan buffer, and
+        /// upload weights from `source` (each tensor fetched,
+        /// length-checked, uploaded, dropped — a mmap GGUF source
+        /// never materializes a second copy).
+        pub fn new(
+            ordinal: usize,
+            config: CudaForwardConfig,
+            sampling: FrameSampling,
+            source: &mut dyn WeightByteSource,
+        ) -> Result<Self> {
+            let plan = LaunchPlan::build(config, sampling, 0).map_err(CudaError::Invalid)?;
+            let backend = CudaBackend::new(ordinal)?;
+            let stream = &backend.stream;
+            let mut buffers: HashMap<String, DevBuf> = HashMap::with_capacity(plan.buffers.len());
+            for spec in &plan.buffers {
+                let elems = usize::try_from(spec.elems).map_err(|_| {
+                    CudaError::Invalid(format!(
+                        "buffer {} too large: {} elems",
+                        spec.name, spec.elems
+                    ))
+                })?;
+                let buf = match spec.elem {
+                    ElemKind::U8 => DevBuf::Bytes(
+                        stream
+                            .alloc_zeros::<u8>(elems)
+                            .map_err(|e| drv(&format!("alloc {}", spec.name), e))?,
+                    ),
+                    ElemKind::F32 => DevBuf::F32(
+                        stream
+                            .alloc_zeros::<f32>(elems)
+                            .map_err(|e| drv(&format!("alloc {}", spec.name), e))?,
+                    ),
+                    ElemKind::U32 => DevBuf::U32(
+                        stream
+                            .alloc_zeros::<u32>(elems)
+                            .map_err(|e| drv(&format!("alloc {}", spec.name), e))?,
+                    ),
+                };
+                buffers.insert(spec.name.clone(), buf);
+            }
+            // Weight uploads, in plan order.
+            for up in &plan.uploads {
+                let bytes = source
+                    .tensor_bytes(&up.tensor, up.format, up.bytes)
+                    .map_err(CudaError::Weights)?;
+                if bytes.len() as u64 != up.bytes {
+                    return Err(CudaError::Weights(format!(
+                        "tensor {}: source returned {} bytes, expected {}",
+                        up.tensor,
+                        bytes.len(),
+                        up.bytes
+                    )));
+                }
+                let buf = buffers
+                    .get_mut(&up.buffer)
+                    .ok_or_else(|| CudaError::Invalid(format!("unknown buffer {}", up.buffer)))?;
+                match (up.format, buf) {
+                    (TensorFormat::F32, DevBuf::F32(slice)) => {
+                        let values: Vec<f32> = bytes
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .map(|c| f32::from_le_bytes(*c))
+                            .collect();
+                        let start = (up.byte_offset / 4) as usize;
+                        let mut view = slice.slice_mut(start..start + values.len());
+                        stream
+                            .memcpy_htod(&values, &mut view)
+                            .map_err(|e| drv(&format!("upload {}", up.tensor), e))?;
+                    }
+                    (_, DevBuf::Bytes(slice)) => {
+                        let start = up.byte_offset as usize;
+                        let mut view = slice.slice_mut(start..start + bytes.len());
+                        stream
+                            .memcpy_htod(bytes.as_ref(), &mut view)
+                            .map_err(|e| drv(&format!("upload {}", up.tensor), e))?;
+                    }
+                    _ => {
+                        return Err(CudaError::Invalid(format!(
+                            "upload {}: format/buffer element mismatch",
+                            up.tensor
+                        )));
+                    }
+                }
+            }
+            // Static token-side buffers: embedding stream offsets,
+            // zero offsets (depth gather), RNG seed.
+            let offsets = plan.temporal_emb_offsets();
+            upload_u32(&backend, &mut buffers, "temporal_emb_offsets", &offsets)?;
+            upload_u32(&backend, &mut buffers, "zero_offsets", &[0])?;
+            upload_u32(&backend, &mut buffers, "rng_state", &[sampling.seed])?;
+            stream
+                .synchronize()
+                .map_err(|e| drv("synchronize after upload", e))?;
+            Ok(Self {
+                backend,
+                config,
+                sampling,
+                plan,
+                buffers,
+                state: StepState::new(&config),
+                position: 0,
+            })
+        }
+
+        pub fn config(&self) -> &CudaForwardConfig {
+            &self.config
+        }
+
+        pub fn sampling(&self) -> FrameSampling {
+            self.sampling
+        }
+
+        /// Position-0 plan (buffer/upload accounting; launch count
+        /// is position-independent).
+        pub fn plan(&self) -> &LaunchPlan {
+            &self.plan
+        }
+
+        pub fn position(&self) -> usize {
+            self.position
+        }
+
+        /// Reset conversation state: position 0, delay timeline and
+        /// text feedback cleared, RNG reseeded. KV buffers are not
+        /// zeroed — temporal attention is gated by `seq_len` and
+        /// depth KV is overwritten slice-by-slice each frame, so
+        /// stale slots are never read.
+        pub fn reset(&mut self) -> Result<()> {
+            self.state.reset();
+            self.position = 0;
+            upload_u32(
+                &self.backend,
+                &mut self.buffers,
+                "rng_state",
+                &[self.sampling.seed],
+            )?;
+            self.backend
+                .stream
+                .synchronize()
+                .map_err(|e| drv("synchronize after reset", e))
+        }
+
+        /// One full step from this frame's user Mimi codes, with
+        /// the delay timeline applied. Returns the sampled output
+        /// and the delay-aligned emittable frame when one completes.
+        pub fn step(
+            &mut self,
+            user_tokens: &[u32],
+            want_logits: bool,
+        ) -> Result<(FrameOutput, Option<Vec<u32>>)> {
+            let input = self.state.begin(user_tokens).map_err(CudaError::Invalid)?;
+            let out = self.step_frame(&input, want_logits)?;
+            let aligned = self.state.finish(&out);
+            Ok((out, aligned))
+        }
+
+        /// One frame from a pre-aligned [`FrameInput`] (the caller
+        /// owns the timeline; `position` still advances and drives
+        /// RoPE/KV/forced-pad).
+        pub fn step_frame(&mut self, input: &FrameInput, want_logits: bool) -> Result<FrameOutput> {
+            input.validate(&self.config).map_err(CudaError::Invalid)?;
+            let plan = LaunchPlan::build(self.config, self.sampling, self.position)
+                .map_err(CudaError::Invalid)?;
+            debug_assert_eq!(plan.launches.len(), self.plan.launches.len());
+            upload_u32(
+                &self.backend,
+                &mut self.buffers,
+                "input_tokens",
+                &input.stream_tokens(),
+            )?;
+            for launch in &plan.launches {
+                self.launch(launch)?;
+            }
+            let tokens = self.download_u32("token_out")?;
+            let (text_logits, depth_logits) = if want_logits {
+                let text = self.download_f32("text_logits")?;
+                let flat = self.download_f32("depth_logits")?;
+                let per = self.config.audio_vocab - 1;
+                let depth = flat.chunks_exact(per).map(|c| c.to_vec()).collect();
+                (Some(text), Some(depth))
+            } else {
+                (None, None)
+            };
+            self.backend
+                .stream
+                .synchronize()
+                .map_err(|e| drv("synchronize after frame", e))?;
+            let out = FrameOutput {
+                text_token: tokens[0],
+                audio_tokens: tokens[1..].to_vec(),
+                text_logits,
+                depth_logits,
+                launches: plan.launches.len(),
+                position: self.position,
+            };
+            self.position += 1;
+            Ok(out)
+        }
+
+        fn download_u32(&self, name: &str) -> Result<Vec<u32>> {
+            match self.buffers.get(name) {
+                Some(DevBuf::U32(slice)) => self
+                    .backend
+                    .stream
+                    .memcpy_dtov(slice)
+                    .map_err(|e| drv(&format!("download {name}"), e)),
+                _ => Err(CudaError::Invalid(format!("buffer {name} is not u32"))),
+            }
+        }
+
+        fn download_f32(&self, name: &str) -> Result<Vec<f32>> {
+            match self.buffers.get(name) {
+                Some(DevBuf::F32(slice)) => self
+                    .backend
+                    .stream
+                    .memcpy_dtov(slice)
+                    .map_err(|e| drv(&format!("download {name}"), e)),
+                _ => Err(CudaError::Invalid(format!("buffer {name} is not f32"))),
+            }
+        }
+
+        /// Device address of `name[offset..]`, with the cudarc
+        /// sync guard held by the caller until after launch.
+        fn buffer_ptr<'a>(&'a self, name: &str, offset: u64) -> Result<(u64, SyncOnDrop<'a>)> {
+            let buf = self
+                .buffers
+                .get(name)
+                .ok_or_else(|| CudaError::Invalid(format!("unknown buffer {name}")))?;
+            let stream = &self.backend.stream;
+            let (base, guard) = match buf {
+                DevBuf::Bytes(s) => s.device_ptr(stream),
+                DevBuf::F32(s) => s.device_ptr(stream),
+                DevBuf::U32(s) => s.device_ptr(stream),
+            };
+            Ok((base + offset * buf.elem_size(), guard))
+        }
+
+        fn push_ptr<'a>(
+            &'a self,
+            guards: &mut Vec<SyncOnDrop<'a>>,
+            args: &mut Vec<KernelArg>,
+            name: &str,
+            offset: u64,
+        ) -> Result<()> {
+            let (addr, guard) = self.buffer_ptr(name, offset)?;
+            guards.push(guard);
+            args.push(KernelArg::Ptr(addr));
+            Ok(())
+        }
+
+        fn launch(&self, launch: &LaunchSpec) -> Result<()> {
+            // Greedy sample launches run the plain argmax kernel,
+            // 1-for-1 (same geometry: one 256-thread block).
+            let kernel = if launch.args.is_greedy_sample() {
+                "argmax"
+            } else {
+                launch.kernel()
+            };
+            let func = self
+                .backend
+                .function(kernel)
+                .ok_or_else(|| CudaError::Driver(format!("kernel {kernel} not loaded")))?;
+            let mut guards: Vec<SyncOnDrop<'_>> = Vec::new();
+            let mut args: Vec<KernelArg> = Vec::new();
+            match &launch.args {
+                LaunchArgs::Matvec {
+                    weights,
+                    x,
+                    x_off,
+                    y,
+                    y_off,
+                    out_dim,
+                    in_dim,
+                    row_bytes,
+                    ..
+                } => {
+                    self.push_ptr(&mut guards, &mut args, weights, 0)?;
+                    self.push_ptr(&mut guards, &mut args, x, *x_off)?;
+                    self.push_ptr(&mut guards, &mut args, y, *y_off)?;
+                    args.push(KernelArg::I32(*out_dim as i32));
+                    args.push(KernelArg::I32(*in_dim as i32));
+                    args.push(KernelArg::I32(*row_bytes as i32));
+                }
+                LaunchArgs::RmsNorm {
+                    x,
+                    gamma,
+                    y,
+                    dim,
+                    eps,
+                } => {
+                    self.push_ptr(&mut guards, &mut args, x, 0)?;
+                    self.push_ptr(&mut guards, &mut args, gamma, 0)?;
+                    self.push_ptr(&mut guards, &mut args, y, 0)?;
+                    args.push(KernelArg::I32(1));
+                    args.push(KernelArg::I32(*dim as i32));
+                    args.push(KernelArg::F32(*eps));
+                }
+                LaunchArgs::Rope {
+                    x,
+                    num_heads,
+                    head_dim,
+                    position,
+                    theta,
+                } => {
+                    self.push_ptr(&mut guards, &mut args, x, 0)?;
+                    args.push(KernelArg::I32(*num_heads as i32));
+                    args.push(KernelArg::I32(*head_dim as i32));
+                    args.push(KernelArg::I32(*position as i32));
+                    args.push(KernelArg::F32(*theta));
+                }
+                LaunchArgs::KvWrite {
+                    qkv,
+                    k_cache,
+                    v_cache,
+                    dim,
+                    head_dim,
+                    capacity,
+                    slot,
+                    k_off,
+                    v_off,
+                } => {
+                    self.push_ptr(&mut guards, &mut args, qkv, 0)?;
+                    self.push_ptr(&mut guards, &mut args, k_cache, 0)?;
+                    self.push_ptr(&mut guards, &mut args, v_cache, 0)?;
+                    for v in [dim, head_dim, capacity, slot, k_off, v_off] {
+                        args.push(KernelArg::I32(*v as i32));
+                    }
+                }
+                LaunchArgs::Attention {
+                    q,
+                    k_cache,
+                    v_cache,
+                    out,
+                    num_heads,
+                    head_dim,
+                    capacity,
+                    seq_len,
+                    start_pos,
+                    scale,
+                } => {
+                    self.push_ptr(&mut guards, &mut args, q, 0)?;
+                    self.push_ptr(&mut guards, &mut args, k_cache, 0)?;
+                    self.push_ptr(&mut guards, &mut args, v_cache, 0)?;
+                    self.push_ptr(&mut guards, &mut args, out, 0)?;
+                    for v in [num_heads, head_dim, capacity, seq_len, start_pos] {
+                        args.push(KernelArg::I32(*v as i32));
+                    }
+                    args.push(KernelArg::F32(*scale));
+                }
+                LaunchArgs::SiluMul {
+                    gate,
+                    gate_off,
+                    up,
+                    up_off,
+                    out,
+                    n,
+                } => {
+                    self.push_ptr(&mut guards, &mut args, gate, *gate_off)?;
+                    self.push_ptr(&mut guards, &mut args, up, *up_off)?;
+                    self.push_ptr(&mut guards, &mut args, out, 0)?;
+                    args.push(KernelArg::I32(*n as i32));
+                }
+                LaunchArgs::ResidualAdd { a, b, out, n } => {
+                    self.push_ptr(&mut guards, &mut args, a, 0)?;
+                    self.push_ptr(&mut guards, &mut args, b, 0)?;
+                    self.push_ptr(&mut guards, &mut args, out, 0)?;
+                    args.push(KernelArg::I32(*n as i32));
+                }
+                LaunchArgs::EmbedGatherQ8 {
+                    tables,
+                    tokens,
+                    offsets,
+                    proj,
+                    out,
+                    dim,
+                    num_streams,
+                    row_bytes,
+                    token_off,
+                    add_proj,
+                    forced_token,
+                    ..
+                } => {
+                    self.push_ptr(&mut guards, &mut args, tables, 0)?;
+                    self.push_ptr(&mut guards, &mut args, tokens, 0)?;
+                    self.push_ptr(&mut guards, &mut args, offsets, 0)?;
+                    self.push_ptr(&mut guards, &mut args, proj, 0)?;
+                    self.push_ptr(&mut guards, &mut args, out, 0)?;
+                    for v in [dim, num_streams, row_bytes, token_off] {
+                        args.push(KernelArg::I32(*v as i32));
+                    }
+                    args.push(KernelArg::I32(*add_proj as i32));
+                    args.push(KernelArg::I32(
+                        forced_token.map(|t| t as i32 + 1).unwrap_or(0),
+                    ));
+                }
+                LaunchArgs::Sample {
+                    logits,
+                    logits_off,
+                    scratch,
+                    token_out,
+                    token_off,
+                    rng_state,
+                    n,
+                    top_k_eff,
+                    temperature,
+                    top_p,
+                } => {
+                    if launch.args.is_greedy_sample() {
+                        self.push_ptr(&mut guards, &mut args, logits, *logits_off)?;
+                        self.push_ptr(&mut guards, &mut args, token_out, *token_off)?;
+                        args.push(KernelArg::I32(*n as i32));
+                    } else {
+                        self.push_ptr(&mut guards, &mut args, logits, 0)?;
+                        self.push_ptr(&mut guards, &mut args, scratch, 0)?;
+                        self.push_ptr(&mut guards, &mut args, token_out, 0)?;
+                        self.push_ptr(&mut guards, &mut args, rng_state, 0)?;
+                        args.push(KernelArg::I32(*n as i32));
+                        args.push(KernelArg::I32(*logits_off as i32));
+                        args.push(KernelArg::I32(*token_off as i32));
+                        args.push(KernelArg::I32(*top_k_eff as i32));
+                        args.push(KernelArg::F32(*temperature));
+                        args.push(KernelArg::F32(*top_p));
+                    }
+                }
+            }
+            let cfg = LaunchConfig {
+                grid_dim: launch.geometry.grid,
+                block_dim: launch.geometry.block,
+                shared_mem_bytes: launch.geometry.shared_mem_bytes,
+            };
+            let mut builder = self.backend.stream.launch_builder(func);
+            for arg in &args {
+                match arg {
+                    KernelArg::Ptr(v) => {
+                        builder.arg(v);
+                    }
+                    KernelArg::I32(v) => {
+                        builder.arg(v);
+                    }
+                    KernelArg::F32(v) => {
+                        builder.arg(v);
+                    }
+                }
+            }
+            // SAFETY: argument order/types match the kernel
+            // signatures in kernels.rs (checked per-variant above);
+            // every pointer is into a buffer owned by `self` and
+            // bounds-checked by LaunchPlan::validate; all launches
+            // share one stream, so execution order is plan order;
+            // `args` and `guards` outlive the submission.
+            unsafe {
+                builder
+                    .launch(cfg)
+                    .map_err(|e| drv(&format!("launch {} ({kernel})", launch.label), e))?;
+            }
+            drop(guards);
+            Ok(())
+        }
+    }
+
+    fn drv(what: &str, e: cudarc::driver::DriverError) -> CudaError {
+        CudaError::Driver(format!("{what}: {e:?}"))
+    }
+
+    fn upload_u32(
+        backend: &CudaBackend,
+        buffers: &mut HashMap<String, DevBuf>,
+        name: &str,
+        values: &[u32],
+    ) -> Result<()> {
+        match buffers.get_mut(name) {
+            Some(DevBuf::U32(slice)) => {
+                let mut view = slice.slice_mut(0..values.len());
+                backend
+                    .stream
+                    .memcpy_htod(values, &mut view)
+                    .map_err(|e| drv(&format!("upload {name}"), e))
+            }
+            _ => Err(CudaError::Invalid(format!("buffer {name} is not u32"))),
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// Hardware gate (L4): medium config, zero weights, greedy
+        /// and upstream sampling, several frames incl. forced-pad
+        /// warmup and reset. Ignored by default; run with
+        /// `cargo test -p moshi-backend-cuda --features cuda -- --ignored`.
+        #[test]
+        #[ignore = "needs a real NVIDIA GPU"]
+        fn cuda_forward_medium_zero_weights_steps() {
+            let config = CudaForwardConfig::medium(QuantKind::Q8_0);
+            let mut fwd = CudaForward::new(0, config, FrameSampling::default(), &mut ZeroWeights)
+                .expect("CudaForward on GPU");
+            for frame in 0..4 {
+                let (out, aligned) = fwd.step(&[64; 8], true).expect("step");
+                assert_eq!(out.position, frame);
+                assert_eq!(out.launches, config.total_launches());
+                assert_eq!(out.audio_tokens.len(), 8);
+                // Zero weights -> zero logits -> greedy token 0.
+                assert_eq!(out.text_token, 0);
+                assert!(out.audio_tokens.iter().all(|&t| t == 0));
+                assert!(out
+                    .text_logits
+                    .unwrap()
+                    .iter()
+                    .all(|v| v.is_finite() && *v == 0.0));
+                assert_eq!(aligned.is_some(), frame >= 2);
+            }
+            fwd.reset().expect("reset");
+            let (out, _) = fwd.step(&[64; 8], false).expect("step after reset");
+            assert_eq!(out.position, 0);
+        }
+    }
+}
+
+#[cfg(feature = "cuda")]
+pub use executor::CudaForward;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stock_plan(quant: QuantKind, position: usize) -> LaunchPlan {
+        LaunchPlan::build(
+            CudaForwardConfig::stock(quant),
+            FrameSampling::upstream(),
+            position,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn stock_launch_counts_vs_wgpu() {
+        // wgpu base formula (ForwardConfig::total_dispatches):
+        // temporal 1 + 32*12 + 3 = 388, depth 8*(2 + 6*11 + 2) =
+        // 560, total 948. The wgpu upload plan reports 949 because
+        // the 128 MiB binding cap shards the text head; CUDA has no
+        // cap, so 948 is the exact count here.
+        for quant in [QuantKind::Q8_0, QuantKind::Q4_K] {
+            let plan = stock_plan(quant, 0);
+            assert_eq!(plan.temporal_launches(), 388);
+            assert_eq!(plan.depth_launches(), 560);
+            assert_eq!(plan.launches.len(), 948);
+            assert_eq!(plan.launches.len(), 949 - 1, "wgpu 949 minus head shard");
+        }
+        let plan = stock_plan(QuantKind::Q8_0, 0);
+        let by_kernel = plan.launches_by_kernel();
+        assert_eq!(by_kernel["embed_gather_q8"], 9); // 1 temporal + 8 depth
+        assert_eq!(by_kernel["rms_norm"], 161); // 32*2 + 1 + 8*6*2
+        assert_eq!(by_kernel["dequant_matvec_q8_0"], 337); // 32*4+1 + 8*(1+24+1)
+        assert_eq!(by_kernel["rope_apply"], 32);
+        assert_eq!(by_kernel["kv_write"], 80);
+        assert_eq!(by_kernel["decode_attention"], 80);
+        assert_eq!(by_kernel["residual_add"], 160);
+        assert_eq!(by_kernel["silu_mul"], 80);
+        assert_eq!(by_kernel["sample_topk"], 9);
+        assert_eq!(by_kernel.values().sum::<usize>(), 948);
+        // Q4_K: matrices switch kernel, embeddings/heads stay Q8.
+        let q4 = stock_plan(QuantKind::Q4_K, 0);
+        let by_kernel = q4.launches_by_kernel();
+        // Heads: text head + 8 linear_out = 9 Q8 matvecs remain.
+        assert_eq!(by_kernel["dequant_matvec_q8_0"], 9);
+        assert_eq!(by_kernel["dequant_matvec_q4_k"], 337 - 9);
+    }
+
+    #[test]
+    fn tiny_and_medium_launch_counts() {
+        // Same formulas as wgpu tiny (28 + 208 = 236).
+        let tiny =
+            LaunchPlan::build(CudaForwardConfig::tiny(), FrameSampling::default(), 0).unwrap();
+        assert_eq!(tiny.temporal_launches(), 28);
+        assert_eq!(tiny.depth_launches(), 208);
+        assert_eq!(tiny.launches.len(), 236);
+        for quant in [QuantKind::Q8_0, QuantKind::Q4_K] {
+            let medium = LaunchPlan::build(
+                CudaForwardConfig::medium(quant),
+                FrameSampling::upstream(),
+                3,
+            )
+            .unwrap();
+            assert_eq!(medium.launches.len(), 236);
+            medium.validate().unwrap();
+        }
+    }
+
+    #[test]
+    fn stock_buffer_and_weight_accounting() {
+        let plan = stock_plan(QuantKind::Q8_0, 0);
+        // Same invariant as wgpu plan: Q8 weight bytes == GGUF
+        // tensor-data bytes (file 8,169,420,704 - data_offset 46,240).
+        assert_eq!(plan.weight_bytes(), 8_169_420_704 - 46_240);
+        // Text head is ONE 139,264,000 B buffer (wgpu shards it).
+        assert_eq!(
+            plan.buffer("text_linear.weight").unwrap().bytes(),
+            32000 * 4352
+        );
+        // Temporal embeddings: 64,785 rows in one buffer.
+        assert_eq!(
+            plan.buffer("temporal_emb").unwrap().bytes(),
+            (32001 + 16 * 2049) * 4352
+        );
+        // f32 KV, ring capacity 3001 (context+1).
+        assert_eq!(
+            plan.kv_bytes(),
+            32 * 2 * 3001 * 4096 * 4 + 6 * 2 * 8 * 1024 * 4
+        );
+        // Q4_K mixed quant equals the wgpu shard-plan total.
+        let q4 = stock_plan(QuantKind::Q4_K, 0);
+        assert_eq!(q4.weight_bytes(), 4_555_981_568);
+        assert_eq!(q4.kv_bytes(), plan.kv_bytes());
+        eprintln!(
+            "stock CUDA plan: {} buffers, {} uploads, {} launches, total {:.3} GB, \
+             weights {:.3} GB, kv {:.3} GB",
+            plan.buffers.len(),
+            plan.uploads.len(),
+            plan.launches.len(),
+            plan.total_bytes() as f64 / 1e9,
+            plan.weight_bytes() as f64 / 1e9,
+            plan.kv_bytes() as f64 / 1e9,
+        );
+    }
+
+    #[test]
+    fn stock_uploads_match_manifest_tensors() {
+        // Every checkpoint tensor exactly once, names and byte
+        // sizes matching moshi-core's verified manifest.
+        let plan = stock_plan(QuantKind::Q8_0, 0);
+        assert_eq!(plan.uploads.len(), 523);
+        let specs = moshi_core::manifest::tensor_specs(&moshi_core::MoshiConfig::moshika());
+        assert_eq!(specs.len(), 523);
+        for spec in &specs {
+            let up = plan
+                .uploads
+                .iter()
+                .find(|u| u.tensor == spec.name)
+                .unwrap_or_else(|| panic!("missing upload {}", spec.name));
+            let want_format = if spec.dtype == "F32" {
+                TensorFormat::F32
+            } else {
+                TensorFormat::Q8_0
+            };
+            assert_eq!(up.format, want_format, "{}", spec.name);
+            let (rows, cols) = (spec.shape[0], *spec.shape.get(1).unwrap_or(&1));
+            assert_eq!(up.bytes, want_format.byte_len(rows, cols), "{}", spec.name);
+        }
+    }
+
+    #[test]
+    fn launch_sequence_and_wiring_stock() {
+        let plan = stock_plan(QuantKind::Q8_0, 0);
+        let labels: Vec<&str> = plan.launches.iter().map(|l| l.label).collect();
+        assert_eq!(labels[0], "embed_sum");
+        // Temporal layer 0: 12 launches in block order.
+        assert_eq!(
+            &labels[1..13],
+            [
+                "attn_norm",
+                "qkv",
+                "rope_qk",
+                "kv_write",
+                "attention",
+                "attn_out",
+                "residual_attn",
+                "ffn_norm",
+                "gate_up",
+                "silu_mul",
+                "down",
+                "residual_ffn"
+            ]
+        );
+        // After 32 layers: out_norm -> text_head -> text_sample.
+        let tail = 1 + 32 * 12;
+        assert_eq!(
+            &labels[tail..tail + 3],
+            ["out_norm", "text_head", "text_sample"]
+        );
+        // Depth slice 0 starts right after; linear_in reads the
+        // out-normed hidden (`normed`), embed reads token slot 0.
+        let depth0 = &plan.launches[tail + 3];
+        assert_eq!(depth0.label, "linear_in");
+        assert_eq!(depth0.slice, Some(0));
+        match &depth0.args {
+            LaunchArgs::Matvec { x, weights, .. } => {
+                assert_eq!(x, "normed", "depformer input must be out-normed");
+                assert_eq!(weights, "depformer.0.linear_in.weight");
+            }
+            other => panic!("linear_in args: {other:?}"),
+        }
+        match &plan.launches[tail + 4].args {
+            LaunchArgs::EmbedGatherQ8 {
+                token_off,
+                add_proj,
+                forced_token,
+                num_streams,
+                ..
+            } => {
+                assert_eq!((*token_off, *add_proj, *num_streams), (0, true, 1));
+                assert_eq!(*forced_token, None, "slice 0 never forced");
+            }
+            other => panic!("embed_add args: {other:?}"),
+        }
+        // No RoPE in the depformer; depth blocks are 11 launches.
+        assert!(plan
+            .launches
+            .iter()
+            .filter(|l| l.stage == Stage::Depth)
+            .all(|l| l.kernel() != "rope_apply"));
+        // Embed-sum: 17 streams from input_tokens.
+        match &plan.launches[0].args {
+            LaunchArgs::EmbedGatherQ8 {
+                num_streams,
+                token_off,
+                add_proj,
+                forced_token,
+                dim,
+                ..
+            } => {
+                assert_eq!(
+                    (*num_streams, *token_off, *add_proj, *dim),
+                    (17, 0, false, 4096)
+                );
+                assert_eq!(*forced_token, None);
+            }
+            other => panic!("embed_sum args: {other:?}"),
+        }
+        // Sampling params: text top-k 25, depth top-k 250 at T=0.8.
+        let samples: Vec<&LaunchSpec> = plan
+            .launches
+            .iter()
+            .filter(|l| l.kernel() == "sample_topk")
+            .collect();
+        assert_eq!(samples.len(), 9);
+        match &samples[0].args {
+            LaunchArgs::Sample {
+                n,
+                top_k_eff,
+                temperature,
+                token_off,
+                ..
+            } => assert_eq!(
+                (*n, *top_k_eff, *temperature, *token_off),
+                (32000, 25, 0.8, 0)
+            ),
+            other => panic!("text sample args: {other:?}"),
+        }
+        match &samples[1].args {
+            LaunchArgs::Sample {
+                n,
+                top_k_eff,
+                token_off,
+                logits_off,
+                ..
+            } => assert_eq!((*n, *top_k_eff, *token_off, *logits_off), (2048, 250, 1, 0)),
+            other => panic!("depth sample args: {other:?}"),
+        }
+        // Geometry spot checks at stock shapes.
+        assert_eq!(plan.launches[2].geometry.grid, (12288, 1, 1)); // qkv matvec rows
+        assert_eq!(plan.launches[3].geometry.grid, (16, 1, 1)); // rope 64 heads x 64 pairs / 256
+    }
+
+    #[test]
+    fn dynamic_scalars_position_and_forced_pad() {
+        // Position 0 (warmup): slices 1.. forced to audio pad 2048.
+        let plan0 = stock_plan(QuantKind::Q8_0, 0);
+        let forced: Vec<Option<u32>> = plan0
+            .launches
+            .iter()
+            .filter(|l| l.label == "embed_add")
+            .map(|l| match &l.args {
+                LaunchArgs::EmbedGatherQ8 { forced_token, .. } => *forced_token,
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(forced[0], None);
+        assert!(forced[1..].iter().all(|f| *f == Some(2048)));
+        // Position 2 = acoustic_delay: warmup over.
+        let plan2 = stock_plan(QuantKind::Q8_0, 2);
+        assert!(plan2.launches.iter().all(|l| !matches!(
+            &l.args,
+            LaunchArgs::EmbedGatherQ8 {
+                forced_token: Some(_),
+                ..
+            }
+        )));
+        // Temporal KV window: position 5 -> slot 5, seq_len 6, start 0.
+        let attn_at = |plan: &LaunchPlan| match &plan
+            .launches
+            .iter()
+            .find(|l| l.label == "attention" && l.stage == Stage::Temporal)
+            .unwrap()
+            .args
+        {
+            LaunchArgs::Attention {
+                seq_len, start_pos, ..
+            } => (*seq_len, *start_pos),
+            _ => unreachable!(),
+        };
+        assert_eq!(attn_at(&plan0), (1, 0));
+        assert_eq!(attn_at(&stock_plan(QuantKind::Q8_0, 5)), (6, 0));
+        // Wrap: capacity 3001, position 3001 -> slot 0, full window
+        // starting at position 1's slot.
+        let wrapped = stock_plan(QuantKind::Q8_0, 3001);
+        assert_eq!(attn_at(&wrapped), (3001, 1));
+        match &wrapped
+            .launches
+            .iter()
+            .find(|l| l.label == "kv_write" && l.stage == Stage::Temporal)
+            .unwrap()
+            .args
+        {
+            LaunchArgs::KvWrite { slot, capacity, .. } => {
+                assert_eq!((*slot, *capacity), (0, 3001));
+            }
+            _ => unreachable!(),
+        }
+        match &wrapped
+            .launches
+            .iter()
+            .find(|l| l.label == "rope_qk")
+            .unwrap()
+            .args
+        {
+            LaunchArgs::Rope {
+                position,
+                num_heads,
+                head_dim,
+                theta,
+                ..
+            } => assert_eq!(
+                (*position, *num_heads, *head_dim, *theta),
+                (3001, 64, 128, 10000.0)
+            ),
+            _ => unreachable!(),
+        }
+        // Depth KV: slice s writes slot s, attends over s+1.
+        let depth_attn: Vec<(usize, usize)> = plan0
+            .launches
+            .iter()
+            .filter(|l| l.label == "attention" && l.stage == Stage::Depth && l.layer == Some(0))
+            .map(|l| match &l.args {
+                LaunchArgs::Attention {
+                    seq_len, start_pos, ..
+                } => (*seq_len, *start_pos),
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(depth_attn, (1..=8).map(|s| (s, 0)).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn config_validation_rejects_bad_shapes() {
+        // Q4_K at tiny dims: 64 is not a multiple of 256.
+        let mut cfg = CudaForwardConfig::tiny();
+        cfg.quant = QuantKind::Q4_K;
+        assert!(cfg.validate().unwrap_err().contains("multiple of 256"));
+        // Depth context smaller than codebooks.
+        let mut cfg = CudaForwardConfig::stock(QuantKind::Q8_0);
+        cfg.depth.context = 4;
+        assert!(cfg.validate().unwrap_err().contains("depth context"));
+        // text_out > text_in.
+        let mut cfg = CudaForwardConfig::stock(QuantKind::Q8_0);
+        cfg.text_out_vocab = 32002;
+        assert!(cfg.validate().is_err());
+        // Sampling cap.
+        let bad = FrameSampling {
+            depth: SamplingParams {
+                temperature: 0.8,
+                top_k: 257,
+                top_p: 1.0,
+            },
+            ..Default::default()
+        };
+        assert!(bad.validate().unwrap_err().contains("cap"));
+        assert!(FrameSampling::upstream().validate().is_ok());
+        assert!(FrameSampling::default().is_greedy());
+    }
+
+    #[test]
+    fn step_state_timeline_start_pad_delay() {
+        let config = CudaForwardConfig::stock(QuantKind::Q8_0);
+        let mut st = StepState::new(&config);
+        // Step 0: text = start 32000 (not pad 3), audio all pad.
+        let input = st.begin(&[100; 8]).unwrap();
+        assert_eq!(input.text_token, 32000);
+        assert_eq!(input.own_tokens, vec![2048; 8]);
+        assert_eq!(input.user_tokens, vec![2048; 8]);
+        assert_eq!(input.stream_tokens().len(), 17);
+        let fake = |text: u32, audio: Vec<u32>| FrameOutput {
+            text_token: text,
+            audio_tokens: audio,
+            text_logits: None,
+            depth_logits: None,
+            launches: 948,
+            position: 0,
+        };
+        // Sampled text = pad 3: next step embeds 3.
+        assert_eq!(st.finish(&fake(3, vec![10; 8])), None);
+        let input = st.begin(&[101; 8]).unwrap();
+        assert_eq!(input.text_token, 3);
+        assert_eq!(input.own_tokens[0], 10);
+        assert_eq!(input.own_tokens[1..], [2048; 7]);
+        assert_eq!(input.user_tokens[0], 100);
+        assert_eq!(st.finish(&fake(42, vec![11; 8])), None);
+        let input = st.begin(&[102; 8]).unwrap();
+        assert_eq!(input.text_token, 42);
+        let aligned = st.finish(&fake(43, vec![12; 8])).unwrap();
+        assert_eq!(aligned[0], 10);
+        assert_eq!(aligned[1], 12);
+        // Reset replays from the start token.
+        st.reset();
+        assert_eq!(st.begin(&[100; 8]).unwrap().text_token, 32000);
+        // Validation mirrors MoshiModel::step.
+        assert!(st.begin(&[1, 2, 3]).is_err());
+        assert!(st.begin(&[2049; 8]).is_err());
+    }
+
+    #[test]
+    fn sample_mirror_semantics() {
+        let greedy = SamplingParams::greedy();
+        let mut state = 12345u32;
+        // Lowest index wins ties; RNG untouched when greedy.
+        assert_eq!(sample_mirror(&[0.1, 5.0, 5.0, 0.2], &greedy, &mut state), 1);
+        assert_eq!(state, 12345);
+        assert_eq!(effective_top_k(&greedy, 32000), 1);
+        let p = SamplingParams {
+            temperature: 0.8,
+            top_k: 25,
+            top_p: 1.0,
+        };
+        assert_eq!(effective_top_k(&p, 32000), 25);
+        // Deterministic, draws stay in top-k support, state advances.
+        let logits: Vec<f32> = (0..2048).map(|i| ((i * 37 % 101) as f32) / 25.0).collect();
+        let run = |seed: u32| {
+            let mut s = seed;
+            let toks: Vec<u32> = (0..32)
+                .map(|_| sample_mirror(&logits, &p, &mut s))
+                .collect();
+            (toks, s)
+        };
+        let (a, sa) = run(42);
+        assert_eq!((a.clone(), sa), run(42));
+        assert_eq!(sa, 42u32.wrapping_add(32u32.wrapping_mul(0x9e37_79b9)));
+        let mut sorted: Vec<usize> = (0..logits.len()).collect();
+        sorted.sort_by(|&x, &y| logits[y].partial_cmp(&logits[x]).unwrap());
+        let support: std::collections::HashSet<usize> = sorted[..25].iter().copied().collect();
+        assert!(a.iter().all(|t| support.contains(&(*t as usize))));
+        // Host fallback: greedy is argmax.
+        let mut rng = Rng::new(7);
+        assert_eq!(host_sample_fallback(&[0.1, 5.0, 0.2], greedy, &mut rng), 1);
+    }
+
+    #[test]
+    fn weight_byte_sources() {
+        // ZeroWeights: exact lengths, unit norms.
+        let plan =
+            LaunchPlan::build(CudaForwardConfig::tiny(), FrameSampling::default(), 0).unwrap();
+        let mut zero = ZeroWeights;
+        for up in &plan.uploads {
+            let bytes = zero.tensor_bytes(&up.tensor, up.format, up.bytes).unwrap();
+            assert_eq!(bytes.len() as u64, up.bytes, "{}", up.tensor);
+            if up.format == TensorFormat::F32 {
+                assert_eq!(&bytes[..4], &1.0f32.to_le_bytes());
+            } else {
+                assert!(bytes.iter().all(|b| *b == 0));
+            }
+        }
+        // HashMap source: missing / wrong-length tensors error.
+        let mut map = std::collections::HashMap::new();
+        map.insert("a".to_string(), vec![0u8; 4]);
+        assert!(map.tensor_bytes("a", TensorFormat::Q8_0, 4).is_ok());
+        assert!(map.tensor_bytes("a", TensorFormat::Q8_0, 8).is_err());
+        assert!(map.tensor_bytes("missing", TensorFormat::Q8_0, 4).is_err());
+    }
+}

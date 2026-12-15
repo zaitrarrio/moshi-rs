@@ -1,0 +1,21 @@
+[package]
+name = "moshi-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Moshi session server: WebSocket duplex sessions, health/readiness/drain, GKE contract"
+repository.workspace = true
+
+[features]
+default = []
+# CUDA backend selection compiles the cudarc forward; runtime still
+# needs libcuda + GPU. Session loop refuses cuda until L4-verified
+# unless MOSHI_ALLOW_UNVERIFIED_CUDA=1 (see README in deploy/gke).
+cuda = ["dep:moshi-backend-cuda"]
+
+[dependencies]
+moshi-core = { path = "../moshi-core" }
+moshi-mimi = { path = "../moshi-mimi" }
+moshi-backend-cuda = { path = "../moshi-backend-cuda", features = ["cuda"], optional = true }
+serde_json.workspace = true
+libc = "0.2"

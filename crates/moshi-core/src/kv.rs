@@ -9,17 +9,165 @@
 //! Moshi's 3000-frame (4-minute) temporal context behaves in streaming.
 //! Positions are monotonic per layer and never reused, so RoPE phases
 //! and attention order stay correct after wrap.
+//!
+//! Session length therefore does not drive KV memory: a 30-minute
+//! session is 22,500 steps at 12.5 Hz, but the stock temporal ring
+//! still holds only `context + 1 = 3001` slots and overwrites the
+//! oldest frame thereafter. See `docs/KV-SIZING.md` for the exact
+//! byte table (including the hypothetical 22,500-slot full-retention
+//! row) and the quality caveat for windows below the trained context.
+
+/// Packed storage format a KV cache models.
+///
+/// This CPU cache always *holds* f32 values (see
+/// [`KvRingCache::allocated_bytes`]); the storage mode decides how
+/// pushed values are rounded before storage, so the CPU forward is a
+/// faithful oracle for a packed GPU/backend buffer, and what
+/// [`KvRingCache::storage_bytes`] reports for upload planning. The
+/// rounding itself does not shrink this struct's CPU allocation —
+/// realising the saving requires a packed backend buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum KvStorage {
+    /// Verbatim f32, 4 B/elem. The default; historical behaviour.
+    #[default]
+    F32,
+    /// IEEE binary16, 2 B/elem: pushed values are rounded through
+    /// `f16_to_f32(f32_to_f16(x))`. Error is at most half an f16
+    /// ulp: relative error <= 2^-11 for normal-range values,
+    /// absolute error <= 2^-25 near zero (subnormal step 2^-24).
+    F16,
+    /// 8-bit symmetric per-vector quantization, 1 B/elem plus one
+    /// f32 scale per vector (see [`KvStorage::scale_bytes_per_vector`]).
+    ///
+    /// Each pushed K vector and each pushed V vector is quantized
+    /// independently (per layer, per slot): with
+    /// `scale = absmax / 127`, each element round-trips as
+    /// `round(x / scale).clamp(-127, 127) * scale` (round half away
+    /// from zero). The absolute error of every element is at most
+    /// `scale / 2 = absmax / 254` (~0.394% of the vector's largest
+    /// magnitude), up to a few f32 ulps from the scale arithmetic
+    /// itself. That is an absolute bound relative to the vector's
+    /// outlier, not a per-element relative bound: small elements in
+    /// a vector with one large element are represented coarsely.
+    /// An all-zero vector round-trips exactly; a vector containing a
+    /// non-finite value is stored verbatim (degenerate input, no
+    /// meaningful scale).
+    Q8,
+}
+
+impl KvStorage {
+    /// Packed bytes per K/V element, excluding scale overhead.
+    pub fn bytes_per_elem(self) -> u64 {
+        match self {
+            KvStorage::F32 => 4,
+            KvStorage::F16 => 2,
+            KvStorage::Q8 => 1,
+        }
+    }
+
+    /// Extra packed bytes stored per K or V vector. Only Q8 has any:
+    /// one f32 `absmax / 127` scale per vector. At the stock
+    /// `kv_dim = 4096` that is 4 B per 4096 payload bytes (~0.098%
+    /// overhead); it dominates only for toy dimensions.
+    pub fn scale_bytes_per_vector(self) -> u64 {
+        match self {
+            KvStorage::F32 | KvStorage::F16 => 0,
+            KvStorage::Q8 => 4,
+        }
+    }
+}
+
+/// One row of a KV sizing table: exact packed bytes for one
+/// `(window, storage)` pair. `window` is ring slots retained.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KvSizingRow {
+    pub window: usize,
+    pub storage: KvStorage,
+    /// `num_layers * window * kv_dim * 2 (K+V) * bytes_per_elem`.
+    pub payload_bytes: u64,
+    /// Q8 scale overhead:
+    /// `num_layers * window * 2 (K and V vectors) * 4 B`; else 0.
+    pub scale_bytes: u64,
+    /// `payload_bytes + scale_bytes`.
+    pub total_bytes: u64,
+}
+
+/// Exact packed KV bytes for `num_layers` layers retaining `window`
+/// ring slots of `kv_dim`-wide K and V vectors:
+/// `num_layers * window * kv_dim * 2 * bytes_per_elem`, plus Q8's
+/// per-vector f32 scales. This is the full-ring size; lazy
+/// allocation reaches it only once `window` frames have been pushed
+/// and never exceeds it, however long the session runs.
+pub fn sizing_row(
+    num_layers: usize,
+    window: usize,
+    kv_dim: usize,
+    storage: KvStorage,
+) -> KvSizingRow {
+    let vectors = num_layers as u64 * window as u64 * 2; // K and V
+    let payload_bytes = vectors * kv_dim as u64 * storage.bytes_per_elem();
+    let scale_bytes = vectors * storage.scale_bytes_per_vector();
+    KvSizingRow {
+        window,
+        storage,
+        payload_bytes,
+        scale_bytes,
+        total_bytes: payload_bytes + scale_bytes,
+    }
+}
+
+/// [`sizing_row`]'s total, for callers that only need the byte count.
+pub fn sizing_bytes(num_layers: usize, window: usize, kv_dim: usize, storage: KvStorage) -> u64 {
+    sizing_row(num_layers, window, kv_dim, storage).total_bytes
+}
+
+/// Sizing table for `windows` x `[F32, F16, Q8]`, window-major.
+pub fn sizing_table(num_layers: usize, kv_dim: usize, windows: &[usize]) -> Vec<KvSizingRow> {
+    windows
+        .iter()
+        .flat_map(|&window| {
+            [KvStorage::F32, KvStorage::F16, KvStorage::Q8]
+                .into_iter()
+                .map(move |storage| sizing_row(num_layers, window, kv_dim, storage))
+        })
+        .collect()
+}
+
+/// Stock Moshika/Moshiko temporal sizing (32 layers, `kv_dim` 4096)
+/// at the windows tabulated in `docs/KV-SIZING.md`: 22,500 slots
+/// (30 min at 12.5 Hz, hypothetical full retention — the ring caps
+/// at 3001), the full 3001-slot ring, and the 2048/1024/512
+/// reduced windows.
+pub fn stock_sizing_table() -> Vec<KvSizingRow> {
+    sizing_table(32, 4096, &[22_500, 3001, 2048, 1024, 512])
+}
+
+/// Q8 round-trip of one vector into `dst` (same length as `src`):
+/// per-vector symmetric `absmax / 127` quantization, decoded back
+/// to f32. See [`KvStorage::Q8`] for the error bound.
+fn q8_roundtrip(dst: &mut [f32], src: &[f32]) {
+    debug_assert_eq!(dst.len(), src.len());
+    if src.iter().any(|x| !x.is_finite()) {
+        dst.copy_from_slice(src);
+        return;
+    }
+    let absmax = src.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+    if absmax == 0.0 {
+        dst.fill(0.0);
+        return;
+    }
+    let scale = absmax / 127.0;
+    for (d, &x) in dst.iter_mut().zip(src) {
+        *d = (x / scale).round().clamp(-127.0, 127.0) * scale;
+    }
+}
 
 /// Ring KV cache for all layers of one transformer stack.
 ///
-/// With `f16_storage` set, pushed K/V values are rounded through
-/// IEEE binary16 (`f16_to_f32(f32_to_f16(x))`) before storage. That
-/// models the GPU f16 KV buffers exactly (values are stored as f16
-/// bit patterns and decoded back to f32 on read) while keeping this
-/// CPU cache's f32 layout, so the CPU forward stays a faithful oracle
-/// for the f16-KV GPU path. Rounding error is at most half an f16 ulp:
-/// relative error <= 2^-11 for normal-range values, absolute error
-/// <= 2^-25 near zero (subnormal step 2^-24).
+/// Pushed K/V values are rounded according to the cache's
+/// [`KvStorage`] mode before storage (verbatim for
+/// [`KvStorage::F32`]), modelling the packed backend buffers while
+/// keeping this CPU cache's f32 layout.
 #[derive(Debug, Clone)]
 pub struct KvRingCache {
     num_layers: usize,
@@ -30,19 +178,39 @@ pub struct KvRingCache {
     values: Vec<Vec<f32>>,
     /// Total pushes per layer (== next position to assign).
     pushed: Vec<usize>,
-    f16_storage: bool,
+    storage: KvStorage,
 }
 
 impl KvRingCache {
     pub fn new(num_layers: usize, context: usize, kv_dim: usize) -> Self {
-        Self::with_f16_storage(num_layers, context, kv_dim, false)
+        Self::with_storage(num_layers, context, kv_dim, KvStorage::F32)
     }
 
+    /// Compatibility constructor for the original f16 bool:
+    /// `true` is [`KvStorage::F16`], `false` is [`KvStorage::F32`].
     pub fn with_f16_storage(
         num_layers: usize,
         context: usize,
         kv_dim: usize,
         f16_storage: bool,
+    ) -> Self {
+        Self::with_storage(
+            num_layers,
+            context,
+            kv_dim,
+            if f16_storage {
+                KvStorage::F16
+            } else {
+                KvStorage::F32
+            },
+        )
+    }
+
+    pub fn with_storage(
+        num_layers: usize,
+        context: usize,
+        kv_dim: usize,
+        storage: KvStorage,
     ) -> Self {
         assert!(context > 0 && kv_dim > 0);
         Self {
@@ -53,20 +221,25 @@ impl KvRingCache {
             keys: vec![Vec::new(); num_layers],
             values: vec![Vec::new(); num_layers],
             pushed: vec![0; num_layers],
-            f16_storage,
+            storage,
         }
     }
 
-    pub fn f16_storage(&self) -> bool {
-        self.f16_storage
+    pub fn storage(&self) -> KvStorage {
+        self.storage
     }
 
-    /// Bytes the cache occupies on GPU: 2 B/elem with f16 storage,
-    /// 4 B/elem f32. (This CPU struct always holds f32; the count is
-    /// for upload planning.)
+    /// Whether this cache rounds through f16 (the original bool API).
+    pub fn f16_storage(&self) -> bool {
+        self.storage == KvStorage::F16
+    }
+
+    /// Bytes the full ring occupies in packed storage:
+    /// `num_layers * context * kv_dim * 2 * bytes_per_elem`, plus
+    /// Q8's per-vector scales. (This CPU struct always holds f32;
+    /// the count is for upload planning. See [`sizing_bytes`].)
     pub fn storage_bytes(&self) -> u64 {
-        let elems = self.num_layers as u64 * 2 * self.context as u64 * self.kv_dim as u64;
-        elems * if self.f16_storage { 2 } else { 4 }
+        sizing_bytes(self.num_layers, self.context, self.kv_dim, self.storage)
     }
 
     pub fn num_layers(&self) -> usize {
@@ -110,16 +283,24 @@ impl KvRingCache {
             self.keys[layer].resize(range.end, 0.0);
             self.values[layer].resize(range.end, 0.0);
         }
-        if self.f16_storage {
-            for (dst, &src) in self.keys[layer][range.clone()].iter_mut().zip(k) {
-                *dst = crate::quant::f16_to_f32(crate::quant::f32_to_f16(src));
+        match self.storage {
+            KvStorage::F32 => {
+                self.keys[layer][range.clone()].copy_from_slice(k);
+                self.values[layer][range].copy_from_slice(v);
             }
-            for (dst, &src) in self.values[layer][range].iter_mut().zip(v) {
-                *dst = crate::quant::f16_to_f32(crate::quant::f32_to_f16(src));
+            KvStorage::F16 => {
+                for (dst, &src) in self.keys[layer][range.clone()].iter_mut().zip(k) {
+                    *dst = crate::quant::f16_to_f32(crate::quant::f32_to_f16(src));
+                }
+                for (dst, &src) in self.values[layer][range].iter_mut().zip(v) {
+                    *dst = crate::quant::f16_to_f32(crate::quant::f32_to_f16(src));
+                }
             }
-        } else {
-            self.keys[layer][range.clone()].copy_from_slice(k);
-            self.values[layer][range].copy_from_slice(v);
+            KvStorage::Q8 => {
+                // K and V are separate vectors with separate scales.
+                q8_roundtrip(&mut self.keys[layer][range.clone()], k);
+                q8_roundtrip(&mut self.values[layer][range], v);
+            }
         }
         self.pushed[layer] += 1;
         pos
@@ -145,8 +326,11 @@ impl KvRingCache {
             .collect()
     }
 
-    /// Bytes currently allocated for K+V storage (lazy growth means
-    /// this tracks live entries, capped at the full ring size).
+    /// Bytes currently allocated by this CPU struct for K+V (always
+    /// f32, whatever the [`KvStorage`] mode; lazy growth means this
+    /// tracks live entries, capped at the full ring size). For the
+    /// packed size a backend buffer would occupy, see
+    /// [`KvRingCache::storage_bytes`].
     pub fn allocated_bytes(&self) -> usize {
         self.keys
             .iter()
@@ -234,6 +418,131 @@ mod tests {
         assert_eq!(kv32.storage_bytes(), 2 * 4 * 4 * 4);
         kv32.push(0, &k, &v);
         assert_eq!(kv32.iter(0)[0].1, &k);
+    }
+
+    #[test]
+    fn q8_roundtrip_error_bound_and_storage_bytes() {
+        // Compat: the bool constructor maps onto the enum.
+        assert_eq!(
+            KvRingCache::with_f16_storage(1, 4, 4, true).storage(),
+            KvStorage::F16
+        );
+        assert_eq!(
+            KvRingCache::with_f16_storage(1, 4, 4, false).storage(),
+            KvStorage::F32
+        );
+
+        let mut kv = KvRingCache::with_storage(1, 4, 4, KvStorage::Q8);
+        assert_eq!(kv.storage(), KvStorage::Q8);
+        assert!(!kv.f16_storage());
+        // Payload 1 layer x 4 slots x 4 dim x 2 (K+V) x 1 B = 32 B,
+        // plus scales 1 x 4 x 2 vectors x 4 B = 32 B. (Scale overhead
+        // is only this large at toy dims; at kv_dim 4096 it is ~0.1%.)
+        assert_eq!(kv.storage_bytes(), 32 + 32);
+
+        // K absmax 2.54 -> scale 0.02; V absmax 127 -> scale 1.0.
+        // Separate scales: V's outlier must not coarsen K.
+        let k = [2.54, -1.27, 0.011, 0.0];
+        let v = [127.0, -63.4, 0.49, -0.51];
+        kv.push(0, &k, &v);
+        let entries = kv.iter(0);
+        for (stored, orig) in [(entries[0].1, &k[..]), (entries[0].2, &v[..])] {
+            let absmax = orig.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+            let scale = absmax / 127.0;
+            for (&s, &o) in stored.iter().zip(orig) {
+                // Absolute bound absmax/254, plus f32 scale-arithmetic
+                // slack (a few ulps of the scale).
+                assert!(
+                    (s - o).abs() <= absmax / 254.0 + scale * 1e-6,
+                    "{o} -> {s} (absmax {absmax})"
+                );
+                // Stored values are exact multiples of the scale.
+                let q = s / scale;
+                assert!(
+                    (q - q.round()).abs() < 1e-4,
+                    "{s} not a multiple of {scale}"
+                );
+                assert!(q.abs() <= 127.0 + 1e-4);
+            }
+            // The absmax element itself lands within half a step.
+            assert!((stored[0] - orig[0]).abs() <= scale / 2.0 + scale * 1e-6);
+        }
+        // Exact grid points survive; sub-half-step values round to 0.
+        assert_eq!(entries[0].2[0], 127.0);
+        assert_eq!(entries[0].1[3], 0.0);
+
+        // All-zero vector round-trips exactly (no divide-by-zero);
+        // a non-finite vector is stored verbatim.
+        kv.push(0, &[0.0; 4], &[f32::NAN, 1.0, f32::INFINITY, -1.0]);
+        let entries = kv.iter(0);
+        assert_eq!(entries[1].1, &[0.0; 4]);
+        assert!(entries[1].2[0].is_nan());
+        assert_eq!(entries[1].2[2], f32::INFINITY);
+    }
+
+    #[test]
+    fn wrap_at_22500_pushes_keeps_only_ring() {
+        // 30 min at 12.5 Hz = 22,500 steps into the stock 3001-slot
+        // ring (small dim so the test stays tiny): memory and length
+        // stay capped at the ring, positions keep ascending.
+        let mut kv = KvRingCache::new(1, 3001, 1);
+        for i in 0..22_500 {
+            assert_eq!(kv.push(0, &[i as f32], &[-(i as f32)]), i);
+        }
+        assert_eq!(kv.len(0), 3001);
+        assert_eq!(kv.next_position(0), 22_500);
+        // CPU allocation capped at 2 (K+V) x 3001 slots x 1 dim x 4 B.
+        assert_eq!(kv.allocated_bytes(), 2 * 3001 * 4);
+        let entries = kv.iter(0);
+        assert_eq!(entries.len(), 3001);
+        assert_eq!(entries[0].0, 22_500 - 3001);
+        assert_eq!(entries[0].1, &[(22_500 - 3001) as f32]);
+        assert_eq!(entries[3000].0, 22_499);
+        assert_eq!(entries[3000].2, &[-22_499.0]);
+        assert!(entries.windows(2).all(|w| w[0].0 + 1 == w[1].0));
+    }
+
+    #[test]
+    fn sizing_numbers_stock() {
+        // Exact totals: 32 layers x window x 4096 x 2 (K+V) x
+        // bytes/elem, Q8 plus 32 x window x 2 x 4 B of scales.
+        // Mirrors docs/KV-SIZING.md.
+        let expected: [(usize, [u64; 3]); 5] = [
+            (22_500, [23_592_960_000, 11_796_480_000, 5_904_000_000]),
+            (3001, [3_146_776_576, 1_573_388_288, 787_462_400]),
+            (2048, [2_147_483_648, 1_073_741_824, 537_395_200]),
+            (1024, [1_073_741_824, 536_870_912, 268_697_600]),
+            (512, [536_870_912, 268_435_456, 134_348_800]),
+        ];
+        let rows = stock_sizing_table();
+        assert_eq!(rows.len(), 15);
+        for (chunk, (window, totals)) in rows.chunks(3).zip(expected) {
+            assert_eq!(
+                chunk.iter().map(|r| r.storage).collect::<Vec<_>>(),
+                [KvStorage::F32, KvStorage::F16, KvStorage::Q8]
+            );
+            for (row, total) in chunk.iter().zip(totals) {
+                assert_eq!(row.window, window);
+                assert_eq!(row.total_bytes, total, "window {window} {:?}", row.storage);
+                assert_eq!(row.payload_bytes + row.scale_bytes, row.total_bytes);
+                assert_eq!(
+                    sizing_bytes(32, window, 4096, row.storage),
+                    total,
+                    "window {window} {:?}",
+                    row.storage
+                );
+            }
+            // Only Q8 carries scale overhead: 32 x window x 2 x 4 B.
+            assert_eq!(chunk[0].scale_bytes, 0);
+            assert_eq!(chunk[1].scale_bytes, 0);
+            assert_eq!(chunk[2].scale_bytes, 32 * window as u64 * 2 * 4);
+            assert_eq!(chunk[2].payload_bytes, 32 * window as u64 * 4096 * 2);
+        }
+        // A cache's storage_bytes agrees with the table.
+        assert_eq!(
+            KvRingCache::with_storage(32, 1024, 4096, KvStorage::Q8).storage_bytes(),
+            268_697_600
+        );
     }
 
     #[test]

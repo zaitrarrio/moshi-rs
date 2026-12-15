@@ -1,0 +1,187 @@
+# CUDA forward (moshi-backend-cuda)
+
+Status: **compile-checked only, never run on hardware.** The dev VM
+has no GPU and no `libcuda`. What is proven here is the pure launch
+plan (counts, wiring, buffer/upload accounting, dynamic scalars)
+and that the cudarc executor type-checks with dynamic loading (no
+CUDA toolkit). Every kernel launch, the NVRTC compile of the new
+kernels, and numeric parity vs the CPU reference remain open gates
+on a real NVIDIA machine — exact commands at the bottom. Do not
+quote frame times or token outputs for this path until those run.
+
+## What exists
+
+`crates/moshi-backend-cuda/src/forward.rs`:
+
+- **Launch-plan builder** (always compiled, no `cuda` feature):
+  `LaunchPlan::build(config, sampling, position)` enumerates every
+  buffer (608 at stock shape), every weight upload (523, exactly
+  the verified manifest tensors), and every kernel launch of one
+  full frame with typed arguments, shapes, and geometry.
+  `LaunchPlan::validate` bounds-checks every buffer reference.
+- **`CudaForward`** (`cuda` feature): allocates the plan's buffers
+  via cudarc, uploads weights from a `WeightByteSource`
+  (`GgufByteSource` over a mmap GGUF, a tensor map, or
+  `ZeroWeights` for smoke), and launches the plan on one stream.
+  One token readback per frame (plus optional logits); the depth
+  chain never syncs to host between slices. Launch lists are
+  rebuilt per frame for the dynamic scalars (RoPE position, KV
+  slot/window, forced pad) — 948 small structs, negligible next to
+  the GPU work; buffers/uploads are built once.
+- **`StepState`**: the full-step timeline (acoustic delay 2, text
+  start token 32000 at step 0 then sampled text — pad is **3**,
+  forced-pad warmup), mirroring `moshi-core::model` and wgpu
+  `full_step`. Depformer input is the **out-normed** hidden state.
+
+New kernels in `kernels.rs` (same style as the existing set):
+`kv_write` (KV ring push), `embed_gather_q8` (Q8_0 embed-sum /
+depth embed-add with forced-token override), `sample_topk`
+(temperature/top-k/top-p, splitmix32 state on-GPU, WGSL `sample`
+semantics). `argmax` tie-breaking was fixed to lowest-index (the
+plain `>` tree reduction could keep a higher index on ties;
+moshi-core semantics are first-max-wins). Greedy sample launches
+run `argmax` 1-for-1; the host top-k fallback
+(`host_sample_fallback`, moshi-core sampler over downloaded
+logits) is documented for parity debugging and not used by the
+executor — it would cost a host sync per token.
+
+## Launch accounting vs wgpu
+
+| | temporal | depth | total |
+|---|---|---|---|
+| CUDA plan (stock) | 388 = 1 + 32·12 + 3 | 560 = 8·(2 + 6·11 + 2) | **948** |
+| wgpu base formula | 388 | 560 | 948 |
+| wgpu upload plan | 389 | 560 | **949** |
+
+The one-launch difference is the wgpu 128 MiB storage-binding cap
+row-sharding the 139.3 MB Q8 text head into two matvec dispatches.
+CUDA has no binding cap: one buffer, one launch. Per-kernel at
+stock Q8: matvec 337, rms_norm 161, residual_add 160, kv_write 80,
+decode_attention 80, silu_mul 80, rope_apply 32, embed_gather_q8 9,
+sample_topk 9. Tiny/medium configs: 236 launches (28 + 208), same
+as wgpu tiny.
+
+Per temporal layer: attn_norm, qkv, rope_qk, kv_write, attention,
+attn_out, residual_attn, ffn_norm, gate_up, silu_mul, down,
+residual_ffn. Per depth slice: linear_in, embed_add, 6×11 block
+launches (no RoPE), output_head, depth_sample.
+
+## Memory (stock shape)
+
+| | Q8_0 | Q4_K matrices |
+|---|---|---|
+| weights (matrices + Q8 embeddings/heads + f32 norms) | 8.169 GB | 4.556 GB |
+| KV (f32, temporal ring 3001) | 3.147 GB | 3.147 GB |
+| total resident (plan) | 11.317 GB | ~7.70 GB |
+
+Weight bytes equal the GGUF tensor-data size exactly at Q8 (same
+invariant as the wgpu plan) and the wgpu mixed-quant shard total
+at Q4_K. An L4 (24 GB) holds either with room to spare.
+
+Deliberate differences from wgpu, following `moshi-core::model`
+where they disagree: temporal KV ring capacity is **3001**
+(context+1 attention window; wgpu uses 3000), and KV storage is
+**f32** (existing CUDA attention kernel) vs wgpu f16 — 3.15 GB vs
+1.57 GB. An f16-KV kernel pair is future work. Weight upload is
+raw-blocks only: a Q4_K config needs Q4_K matrix tensors from the
+byte source; unlike wgpu's `GgufProvider` there is no
+dequantize/requantize conversion, and `GgufByteSource` errors on a
+type mismatch instead of converting.
+
+## Verified in this VM (no GPU)
+
+```bash
+cargo test -p moshi-backend-cuda                    # plan + kernel-source tests
+cargo test -p moshi-backend-cuda --features cuda    # + graceful no-GPU device test
+cargo check -p moshi-backend-cuda --features cuda   # cudarc dynamic-loading, no toolkit
+cargo clippy -p moshi-backend-cuda --all-targets
+cargo clippy -p moshi-backend-cuda --all-targets --features cuda
+```
+
+Plan tests assert: 948/388/560 stock counts and per-kernel counts,
+236 tiny/medium, weight/KV byte accounting, 523 uploads matching
+the manifest names/formats/sizes, launch sequence and wiring
+(embed-sum 17 streams, out-normed depformer input, no depth RoPE,
+sampling params), dynamic scalars (forced pad only slices 1..
+during warmup, KV slot/window incl. ring wrap at position 3001,
+depth seq_len per slice), StepState timeline, and the sample
+mirror semantics.
+
+## L4 verification (exact commands, in order)
+
+Prereqs: NVIDIA driver with `libcuda` + `libnvrtc` visible to the
+loader (cudarc dynamic-loading; no toolkit needed to build), the
+Q8 checkpoint for step 4 (`model.q8.gguf`, ~8.17 GB).
+
+```bash
+nvidia-smi   # expect the L4, driver version noted in the report
+
+# 1. Host-side plan tests + compile checks (same as VM).
+cargo test -p moshi-backend-cuda
+cargo check -p moshi-backend-cuda --features cuda
+
+# 2. Kernel smoke: with a GPU present this test now runs the Q8
+#    matvec known-answer instead of the graceful-error path.
+cargo test -p moshi-backend-cuda --features cuda cuda_smoke -- --nocapture
+
+# 3. Full forward, synthetic shape, no checkpoint: medium config,
+#    zero weights (greedy tokens must all be 0, logits all zero),
+#    then the ignored hardware test (warmup, aligned frames, reset).
+cargo run --release -p moshi-backend-cuda --features cuda \
+  --example cuda_forward -- --zero-medium --frames 10
+cargo test --release -p moshi-backend-cuda --features cuda -- --ignored --nocapture
+
+# 4. Real weights, greedy parity mode, pad user codes. Watch:
+#    frame-0 text_logits_norm finite and sane, text token mostly
+#    pad (3) early, aligned frame from frame 2, steady-state ms
+#    vs the 80 ms/frame budget.
+cargo run --release -p moshi-backend-cuda --features cuda \
+  --example cuda_forward -- --weights model.q8.gguf --frames 25 --greedy
+
+# 5. CPU cross-check on the same inputs (seconds/frame, greedy):
+cargo run --release -p moshi-cli -- step \
+  --weights model.q8.gguf --frames 25 --greedy
+# Compare text/audio token streams frame by frame. Exact greedy
+# agreement is the goal; near-tie argmax flips from f32 reduction
+# order are possible and should be reported, not hidden.
+
+# 6. Sampled mode (upstream defaults T=0.8, text top-k 25,
+#    audio top-k 250) + a real user-code frame:
+cargo run --release -p moshi-backend-cuda --features cuda \
+  --example cuda_forward -- --weights model.q8.gguf --frames 25 \
+  --user 12,345,678,901,234,567,890,123
+```
+
+Report back: driver/GPU, each command's outcome, frame-0 logits
+norm, first 25 greedy tokens vs the CPU run, steady-state ms/frame
+(mean/min), and any NVRTC or launch errors verbatim.
+
+## Known gaps / not yet done
+
+- **No kernel has ever executed.** NVRTC compilation of the full
+  module (incl. the three new kernels), launch argument ABI
+  (pointers passed as `u64` device addresses), and all numerics
+  are unverified until the L4 run.
+- No f16 KV, no CUDA graphs, no pinned-memory staging; uploads use
+  `alloc_zeros` (one-time memset of ~11 GB at stock shape) and
+  pageable host copies. Frame rebuild of the launch list is
+  host-side per frame.
+- Q4_K needs a Q4_K tensor source (shard files); no conversion
+  from the Q8 checkpoint.
+- No CLI wiring (`moshi-cli` still reports CUDA as compile-checked
+  only) and no Mimi/tokenizer integration — user codes in, token
+  ids out, same as the CPU `step`.
+- **Forced-pad slice range discrepancy to resolve before any
+  parity claim:** docs/PARITY.md, the `model.rs` module doc, and
+  the wgpu path all say depformer slices 1.. embed the audio pad
+  during warmup, and this plan follows that. But the
+  `prev_token` assignment in `MoshiModel::step` (`slice >= 1`
+  after sampling) actually forces only slices 2.. — slice 1 still
+  embeds slice 0's sampled token. One of the two is off by one
+  vs upstream `ForcedAudioTokens`; the L4 greedy cross-check
+  (step 5) will show it in frame 0/1 audio tokens if the CPU
+  reference is the odd one out. Fix whichever side is wrong in
+  its own change; do not silently diverge.
+- Sampling RNG (splitmix32) differs from moshi-core/upstream;
+  greedy is the parity mode. Repetition penalty / CFG not
+  implemented (same as the rest of moshi-rs).

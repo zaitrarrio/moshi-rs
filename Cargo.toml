@@ -7,6 +7,7 @@ members = [
     "crates/moshi-backend-cuda",
     "crates/moshi-wasm",
     "crates/moshi-cli",
+    "crates/moshi-server",
 ]
 resolver = "2"
 

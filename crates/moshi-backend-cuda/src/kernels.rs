@@ -337,13 +337,198 @@ extern "C" __global__ void argmax(const float* logits,
     best_idx[tid] = idx;
     __syncthreads();
     for (int s = 128; s > 0; s >>= 1) {
-        if (tid < s && best_val[tid + s] > best_val[tid]) {
+        // Lowest index wins ties (moshi-core `argmax` semantics):
+        // a plain `>` tree reduction can keep a higher index with
+        // the same value from the left subtree.
+        if (tid < s && (best_val[tid + s] > best_val[tid] ||
+                        (best_val[tid + s] == best_val[tid] &&
+                         best_idx[tid + s] < best_idx[tid]))) {
             best_val[tid] = best_val[tid + s];
             best_idx[tid] = best_idx[tid + s];
         }
         __syncthreads();
     }
     if (tid == 0) out_token[0] = best_idx[0];
+}
+"#;
+
+/// KV ring push (the WGSL `kv_write`): copy one position's K/V from
+/// the fused QKV output into the per-layer caches, layout
+/// `[num_heads, capacity, head_dim]` matching [`DECODE_ATTENTION_CU`].
+/// `k_off = dim`, `v_off = 2 * dim`, `slot = position % capacity`
+/// (host-computed). One thread per element of `dim`.
+pub const KV_WRITE_CU: &str = r#"
+extern "C" __global__ void kv_write(const float* qkv, float* k_cache,
+                                    float* v_cache, int dim, int head_dim,
+                                    int capacity, int slot, int k_off,
+                                    int v_off) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= dim) return;
+    int head = i / head_dim;
+    int d = i % head_dim;
+    size_t dst = ((size_t)head * capacity + slot) * head_dim + d;
+    k_cache[dst] = qkv[k_off + i];
+    v_cache[dst] = qkv[v_off + i];
+}
+"#;
+
+/// Q8_0 embedding gather-sum over one concatenated table buffer (the
+/// CUDA counterpart of WGSL `embed_gather_q8_sharded`; CUDA has no
+/// 128 MiB storage-binding cap, so no row sharding is needed — the
+/// stock temporal table is one 281.9 MB buffer).
+///
+/// `tables`: Q8_0 rows of `row_bytes`, stream `s`'s table starts at
+/// row `stream_offsets[s]`; `tokens[token_off + s]` selects the row.
+/// `add_proj != 0` adds `proj[i]` (depformer slice input:
+/// `linear_in(hidden) + emb(prev_token)`, one stream, `token_off` =
+/// slice index into the frame token buffer, so the token produced by
+/// the previous slice's sample launch is consumed on-GPU with no host
+/// sync). `forced_token_plus1 != 0` overrides every stream's token
+/// with `forced_token_plus1 - 1` (depformer forced-pad warmup during
+/// the first acoustic-delay steps). `proj` is not read when
+/// `add_proj == 0` but must still be a valid pointer. Token ids must
+/// be in-vocab for their table (host-validated / sampled in range).
+/// One thread per output element; each dequantizes element `i` of
+/// every stream's row.
+pub const EMBED_GATHER_Q8_CU: &str = r#"
+extern "C" __global__ void embed_gather_q8(const unsigned char* tables,
+                                           const unsigned int* tokens,
+                                           const unsigned int* stream_offsets,
+                                           const float* proj, float* out,
+                                           int dim, int num_streams,
+                                           int row_bytes, int token_off,
+                                           int add_proj,
+                                           int forced_token_plus1) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= dim) return;
+    float acc = add_proj ? proj[i] : 0.0f;
+    int block = i / 32;
+    int within = i % 32;
+    for (int s = 0; s < num_streams; s++) {
+        unsigned int token = tokens[token_off + s];
+        if (forced_token_plus1 != 0) token = (unsigned int)(forced_token_plus1 - 1);
+        size_t row = (size_t)stream_offsets[s] + (size_t)token;
+        const unsigned char* blk = tables + row * (size_t)row_bytes + block * 34;
+        float scale = moshi_load_f16(blk);
+        acc += scale * (float)(signed char)blk[2 + within];
+    }
+    out[i] = acc;
+}
+"#;
+
+/// Temperature / top-k / top-p sampling in one 256-thread block (the
+/// WGSL `sample` kernel's semantics, `gpu_sampling::sample_mirror`):
+/// scaled logits `logit / temperature`, select the top
+/// `top_k_eff` (host-computed: 1 if greedy, else `top_k` or the 256
+/// cap, capped at `n`) by repeated block argmax over `scratch`
+/// (lowest index on ties), softmax renormalized over the selected
+/// set, keep the smallest prefix with cumulative probability >=
+/// `top_p` (`>= 1` keeps all), draw from a splitmix32 RNG whose
+/// state lives in `rng_state[0]` (advanced once per non-greedy
+/// launch, seeded/reset from host) and walk the prefix.
+/// `temperature <= 0` or `top_k_eff <= 1` is exact greedy argmax,
+/// RNG untouched. Degenerate logits (no finite maximum) yield the
+/// argmax slot. `scratch` must hold at least `n` f32. Writes
+/// `out_token[out_off]`, so depth slice `s + 1`'s embed gather reads
+/// it on-GPU — the whole frame stays one launch chain, no host sync
+/// between slices. The 256-candidate cap truncates pure-temperature
+/// sampling over large vocabs to the top 256 (documented deviation,
+/// same as WGSL; top-k <= 256 is exact).
+pub const SAMPLE_TOPK_CU: &str = r#"
+__device__ __forceinline__ float moshi_rng_next_u(unsigned int state) {
+    unsigned int z = state;
+    z = (z ^ (z >> 16)) * 0x21f0aaadu;
+    z = (z ^ (z >> 15)) * 0x735a2d97u;
+    z = z ^ (z >> 15);
+    return (float)(z >> 8) / 16777216.0f;
+}
+
+// Block argmax over the first n values: lowest index wins ties. Every
+// thread must call this; result is broadcast via shared memory.
+__device__ __forceinline__ void moshi_block_argmax(const float* values, int n,
+                                                   int tid, float* best_val,
+                                                   unsigned int* best_idx) {
+    float val = -1.0e30f;
+    unsigned int idx = 0;
+    for (int i = tid; i < n; i += 256) {
+        if (values[i] > val) {
+            val = values[i];
+            idx = (unsigned int)i;
+        }
+    }
+    best_val[tid] = val;
+    best_idx[tid] = idx;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s && (best_val[tid + s] > best_val[tid] ||
+                        (best_val[tid + s] == best_val[tid] &&
+                         best_idx[tid + s] < best_idx[tid]))) {
+            best_val[tid] = best_val[tid + s];
+            best_idx[tid] = best_idx[tid + s];
+        }
+        __syncthreads();
+    }
+}
+
+extern "C" __global__ void sample_topk(const float* logits, float* scratch,
+                                       unsigned int* out_token,
+                                       unsigned int* rng_state, int n,
+                                       int logits_off, int out_off,
+                                       int top_k_eff, float temperature,
+                                       float top_p) {
+    int tid = threadIdx.x;
+    __shared__ float best_val[256];
+    __shared__ unsigned int best_idx[256];
+    __shared__ unsigned int sel_idx[256];
+    __shared__ float sel_logit[256];
+    const float* lg = logits + logits_off;
+    if (temperature <= 0.0f || top_k_eff <= 1) {
+        moshi_block_argmax(lg, n, tid, best_val, best_idx);
+        if (tid == 0) out_token[out_off] = best_idx[0];
+        return;
+    }
+    for (int i = tid; i < n; i += 256) scratch[i] = lg[i] / temperature;
+    __syncthreads();
+    int k = top_k_eff < 256 ? top_k_eff : 256;
+    if (k > n) k = n;
+    for (int iter = 0; iter < k; iter++) {
+        moshi_block_argmax(scratch, n, tid, best_val, best_idx);
+        if (tid == 0) {
+            sel_idx[iter] = best_idx[0];
+            sel_logit[iter] = best_val[0];
+            scratch[best_idx[0]] = -1.0e30f;
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        float max_logit = sel_logit[0];
+        float sum_exp = 0.0f;
+        for (int i = 0; i < k; i++) sum_exp += expf(sel_logit[i] - max_logit);
+        unsigned int token = sel_idx[0];
+        if (sum_exp > 0.0f && max_logit > -1.0e29f) {
+            float cum = 0.0f;
+            int count = k;
+            for (int i = 0; i < k; i++) {
+                cum += expf(sel_logit[i] - max_logit) / sum_exp;
+                if (cum >= top_p) {
+                    count = i + 1;
+                    break;
+                }
+            }
+            unsigned int state = rng_state[0] + 0x9e3779b9u;
+            rng_state[0] = state;
+            float u = moshi_rng_next_u(state) * cum;
+            token = sel_idx[count - 1];
+            for (int i = 0; i < count; i++) {
+                u -= expf(sel_logit[i] - max_logit) / sum_exp;
+                if (u <= 0.0f) {
+                    token = sel_idx[i];
+                    break;
+                }
+            }
+        }
+        out_token[out_off] = token;
+    }
 }
 "#;
 
@@ -398,6 +583,21 @@ pub const ALL_KERNELS: &[KernelSource] = &[
         name: "argmax",
         entry_point: "argmax",
         source: EXTRAS_CU,
+    },
+    KernelSource {
+        name: "kv_write",
+        entry_point: "kv_write",
+        source: KV_WRITE_CU,
+    },
+    KernelSource {
+        name: "embed_gather_q8",
+        entry_point: "embed_gather_q8",
+        source: EMBED_GATHER_Q8_CU,
+    },
+    KernelSource {
+        name: "sample_topk",
+        entry_point: "sample_topk",
+        source: SAMPLE_TOPK_CU,
     },
 ];
 
@@ -471,6 +671,21 @@ pub mod geometry {
     pub const fn argmax_launch() -> LaunchGeometry {
         LaunchGeometry::new(1, 256)
     }
+
+    /// KV ring push: one thread per element of `dim`.
+    pub const fn kv_write_launch(dim: u32) -> LaunchGeometry {
+        elementwise_launch(dim)
+    }
+
+    /// Q8 embedding gather-sum: one thread per output element.
+    pub const fn embed_gather_launch(dim: u32) -> LaunchGeometry {
+        elementwise_launch(dim)
+    }
+
+    /// Top-k sampling: exactly one 256-thread block.
+    pub const fn sample_launch() -> LaunchGeometry {
+        LaunchGeometry::new(1, 256)
+    }
 }
 
 #[cfg(test)]
@@ -540,6 +755,11 @@ mod tests {
         assert_eq!(rope_launch(16, 64).grid, (2, 1, 1));
         assert_eq!(decode_attention_launch(16).grid, (16, 1, 1));
         assert_eq!(argmax_launch().grid, (1, 1, 1));
+        assert_eq!(kv_write_launch(4096).grid, (16, 1, 1));
+        assert_eq!(embed_gather_launch(4096).grid, (16, 1, 1));
+        assert_eq!(embed_gather_launch(1024).grid, (4, 1, 1));
+        assert_eq!(sample_launch().grid, (1, 1, 1));
+        assert_eq!(sample_launch().block, (256, 1, 1));
         // Edge cases.
         assert_eq!(elementwise_launch(0).grid, (0, 1, 1));
         assert_eq!(elementwise_launch(1000).grid, (4, 1, 1));
@@ -557,6 +777,9 @@ mod tests {
             "decode_attention",
             "silu_mul",
             "embed_sum",
+            "kv_write",
+            "embed_gather_q8",
+            "sample_topk",
         ] {
             assert!(names.contains(&required), "missing kernel {required}");
         }

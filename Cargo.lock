@@ -376,6 +376,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "moshi-server"
+version = "0.4.0"
+dependencies = [
+ "libc",
+ "moshi-backend-cuda",
+ "moshi-core",
+ "moshi-mimi",
+ "serde_json",
+]
+
+[[package]]
 name = "moshi-wasm"
 version = "0.4.0"
 dependencies = [

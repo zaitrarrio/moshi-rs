@@ -53,7 +53,7 @@ use thiserror::Error;
 use crate::config::{MoshiConfig, TransformerConfig};
 use crate::cpu::{attention_decode, rms_norm, rope_apply, silu, RMS_EPS};
 use crate::gguf::{dequantize_tensor, GgufError, GgufType, TensorSource};
-use crate::kv::KvRingCache;
+use crate::kv::{KvRingCache, KvStorage};
 use crate::quant::matvec_q8_0;
 use crate::sampling::{argmax, sample, Rng, SamplingParams};
 use crate::stream::StreamAligner;
@@ -608,6 +608,10 @@ pub struct MoshiModel<W: WeightSource> {
     cfg: MoshiConfig,
     weights: W,
     temporal_kv: KvRingCache,
+    /// Storage mode for both KV caches (temporal ring and the
+    /// per-frame depth cache). The window cap applies only to the
+    /// temporal ring; the depth cache always spans its 8 slices.
+    kv_storage: KvStorage,
     aligner: StreamAligner,
     prev_text_token: u32,
     rng: Rng,
@@ -619,17 +623,64 @@ impl<W: WeightSource> MoshiModel<W> {
     /// `seed` drives both samplers (deterministic). Sampling
     /// defaults match upstream server: text TopK(25, T=0.8), audio
     /// TopK(250, T=0.8) (rust/moshi-server/src/lm.rs:127-134).
+    ///
+    /// KV defaults: full temporal ring (`context + 1` slots; 3001
+    /// stock) in f32 — exactly the historical behaviour. See
+    /// [`MoshiModel::with_kv_options`] to cap the window or change
+    /// the storage mode.
     pub fn new(cfg: MoshiConfig, weights: W, seed: u64) -> Self {
+        Self::with_kv_options(cfg, weights, seed, None, KvStorage::F32)
+    }
+
+    /// Like [`MoshiModel::new`], with KV window/storage options.
+    ///
+    /// `window` caps the temporal ring at that many slots (frames
+    /// retained, current frame included): `None` keeps the full
+    /// `context + 1` ring, and a window above `context + 1` is
+    /// capped to it — the ring never grows past the config context,
+    /// so e.g. `Some(22_500)` on the stock config still retains
+    /// 3001 slots and a 30-minute session wraps instead of growing
+    /// (docs/KV-SIZING.md). A window below `context + 1` trades
+    /// history for memory: attention then sees only the most recent
+    /// `window` frames, less than the 3000-frame context upstream
+    /// trained with, which may cost long-range coherence.
+    ///
+    /// `storage` selects the packed KV format both caches model
+    /// ([`KvStorage::F32`] verbatim, [`KvStorage::F16`] /
+    /// [`KvStorage::Q8`] rounded on push in this CPU oracle). The
+    /// window does not apply to the per-frame depth cache, which
+    /// always spans its config context (8 slices).
+    ///
+    /// # Panics
+    /// If `window` is `Some(0)`.
+    pub fn with_kv_options(
+        cfg: MoshiConfig,
+        weights: W,
+        seed: u64,
+        window: Option<usize>,
+        storage: KvStorage,
+    ) -> Self {
+        // Upstream attends over up to context+1 positions at
+        // t=1 (mask `t_pos <= k_pos + context`,
+        // transformer.rs:853-868; trim ibid. :477-486), so the
+        // full ring holds context+1 slots; `window` can only
+        // shrink it.
+        let full_ring = cfg.temporal.context + 1;
+        let ring_slots = match window {
+            None => full_ring,
+            Some(w) => {
+                assert!(w > 0, "KV window must be at least 1 slot");
+                w.min(full_ring)
+            }
+        };
         Self {
-            // Upstream attends over up to context+1 positions at
-            // t=1 (mask `t_pos <= k_pos + context`,
-            // transformer.rs:853-868; trim ibid. :477-486), so the
-            // ring holds context+1 slots.
-            temporal_kv: KvRingCache::new(
+            temporal_kv: KvRingCache::with_storage(
                 cfg.temporal.num_layers,
-                cfg.temporal.context + 1,
+                ring_slots,
                 cfg.temporal.d_model,
+                storage,
             ),
+            kv_storage: storage,
             aligner: StreamAligner::new(
                 cfg.audio_codebooks,
                 cfg.audio_codebooks,
@@ -668,6 +719,25 @@ impl<W: WeightSource> MoshiModel<W> {
     /// Bytes allocated by the temporal KV cache so far (lazy).
     pub fn kv_allocated_bytes(&self) -> usize {
         self.temporal_kv.allocated_bytes()
+    }
+
+    /// Temporal ring capacity in slots (frames retained):
+    /// `context + 1` by default, less if capped via
+    /// [`MoshiModel::with_kv_options`].
+    pub fn kv_window(&self) -> usize {
+        self.temporal_kv.context()
+    }
+
+    /// Packed KV storage mode both caches model.
+    pub fn kv_storage(&self) -> KvStorage {
+        self.kv_storage
+    }
+
+    /// Packed bytes of the full temporal ring at the current
+    /// window/storage (the cap lazy allocation grows to; see
+    /// [`crate::kv::sizing_bytes`]).
+    pub fn kv_storage_bytes(&self) -> u64 {
+        self.temporal_kv.storage_bytes()
     }
 
     pub fn set_sampling(&mut self, text: SamplingParams, audio: SamplingParams) {
@@ -740,8 +810,12 @@ impl<W: WeightSource> MoshiModel<W> {
         // 4. Depformer over codebooks, fresh KV per frame carried
         //    slice-to-slice. First `acoustic_delay` steps force pad
         //    as the input token of slices 1.. (ForcedAudioTokens).
-        let mut depth_kv =
-            KvRingCache::new(cfg.depth.num_layers, cfg.depth.context, cfg.depth.d_model);
+        let mut depth_kv = KvRingCache::with_storage(
+            cfg.depth.num_layers,
+            cfg.depth.context,
+            cfg.depth.d_model,
+            self.kv_storage,
+        );
         let mut audio_tokens = Vec::with_capacity(cb);
         let mut depth_logits_norms = Vec::with_capacity(cb);
         let mut depth_argmaxes = Vec::with_capacity(cb);
@@ -927,6 +1001,64 @@ mod tests {
         m.set_sampling(SamplingParams::greedy(), SamplingParams::greedy());
         let via_gguf: Vec<_> = (0..3).map(|_| m.step(&[100; 8]).unwrap()).collect();
         assert_eq!(via_gguf, run_dense());
+    }
+
+    #[test]
+    fn with_kv_options_caps_window_and_sets_storage() {
+        let cfg = small_cfg(); // temporal: 2 layers, d 64, context 16
+
+        // Default new(): full context+1 ring, f32.
+        let m = MoshiModel::new(cfg, SyntheticWeights { seed: 1 }, 1);
+        assert_eq!(m.kv_window(), 17);
+        assert_eq!(m.kv_storage(), KvStorage::F32);
+        assert_eq!(m.kv_storage_bytes(), 2 * 17 * 64 * 2 * 4);
+
+        // A window above the ring is capped to it, never grows it
+        // (stock analogue: Some(22_500) still retains 3001 slots).
+        let m = MoshiModel::with_kv_options(
+            cfg,
+            SyntheticWeights { seed: 1 },
+            1,
+            Some(22_500),
+            KvStorage::F16,
+        );
+        assert_eq!(m.kv_window(), 17);
+        assert_eq!(m.kv_storage_bytes(), 2 * 17 * 64 * 2 * 2);
+
+        // A window below the ring caps it; Q8 bytes are payload
+        // (2 x 4 x 64 x 2 x 1 B) plus scales (2 x 4 x 2 x 4 B).
+        let mut m = MoshiModel::with_kv_options(
+            cfg,
+            SyntheticWeights { seed: 1 },
+            1,
+            Some(4),
+            KvStorage::Q8,
+        );
+        assert_eq!(m.kv_window(), 4);
+        assert_eq!(m.kv_storage(), KvStorage::Q8);
+        assert_eq!(m.kv_storage_bytes(), 1024 + 64);
+
+        // Stepping past the capped window wraps and stays finite;
+        // CPU allocation stops at the 4-slot ring.
+        m.set_sampling(SamplingParams::greedy(), SamplingParams::greedy());
+        for _ in 0..10 {
+            let out = m.step(&[2048; 8]).unwrap();
+            assert!(out.diagnostics.temporal_norm.is_finite());
+            assert!(out.audio_tokens.iter().all(|&t| t < 2048));
+        }
+        assert_eq!(m.kv_allocated_bytes(), 2 * 4 * 64 * 2 * 4);
+    }
+
+    #[test]
+    #[should_panic(expected = "KV window must be at least 1 slot")]
+    fn with_kv_options_rejects_zero_window() {
+        let _ = MoshiModel::with_kv_options(
+            small_cfg(),
+            SyntheticWeights { seed: 1 },
+            1,
+            Some(0),
+            KvStorage::F32,
+        );
     }
 
     #[test]
