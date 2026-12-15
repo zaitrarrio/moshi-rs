@@ -69,6 +69,41 @@ Also from this run:
   context including CPU Mimi. This closes the 2026-12-14
   live-server-smoke gap.
 
+Update **2026-12-15 split-K + fusion run** (Cloud Run L4 job,
+same setup): decode_attention rewritten as split-K flash-decoding
+(warp-per-position, online softmax, atomic last-block reduction;
+`MOSHI_CUDA_ATTN=legacy` A/Bs the old kernel), rope+kv_write and
+residual+ffn_norm fused (948 -> 836 launches), matvecs warp-per-row
+with float4 x loads, server KV default f32. Transformer-only,
+greedy, Q4_K f32 KV:
+
+| | short (pos ~10-110) | full ring pos 3000 |
+|---|---|---|
+| before (2026-12-15 earlier) | p50 87.7 / p95 89.4 ms | p50 197.3 / p95 197.4 ms |
+| legacy attention + new matvec/fusion (3f) | — | p50 146.6 ms |
+| split-K (100f) | p50 36.3 / p95 37.7 ms | p50 50.5 / p95 51.2 ms |
+| Q8 split-K pos3000 (50f) | p50 42.9 (110f steady) | p50 57.2 / p95 57.7 ms |
+
+Server smoke (Q4_K, f32 KV, CPU Mimi): 40/40 frames <= 80 ms,
+mean 64.5 ms at short context including Mimi encode+decode.
+Q8-vs-Q4_K greedy agreement (110f, pad input): text 110/110,
+audio slices 172/880 = 19.5% — greedy divergence compounds under
+quantization with pad/silence input. Split-vs-legacy attention
+parity is exact (text 110/110, audio 880/880), so the divergence
+is quantization, not the kernel rewrite. Split tuning at ring:
+8 splits p95 50.2 ms (best, now default), 16 -> 50.8, 24 -> 51.0,
+32 -> 51.3. Mimi host CPU (8 vCPU job): threads=7 encode median
+17.4 + decode 17.8 ms (p90 sum 37.3); threads=4 varied 30.5-39.4
+median sum across runs. A lost-wakeup race in the Mimi thread
+pool (hangs at threads=2/7) was found and fixed; all counts now
+complete. **End-to-end at full ring is still over budget
+sequentially**: transformer p95 51.0 + Mimi p90 ~37 = ~88 ms
+(median sum ~85 ms) vs 80 ms. Transformer alone is realtime at
+every position; closing e2e needs Mimi/transformer pipelining
+(decode frame n while encoding n+1), Mimi on GPU, or CUDA
+graphs/matvec tuning for another ~10 ms. 2 sessions/GPU not
+claimed (single-session p95 51 ms > 40 ms threshold).
+
 ## What exists
 
 `crates/moshi-backend-cuda/src/forward.rs`:

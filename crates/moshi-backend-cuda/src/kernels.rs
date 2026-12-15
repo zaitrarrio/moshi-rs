@@ -116,13 +116,17 @@ extern "C" __global__ void dequant_matvec_q4_k(const unsigned char* weights,
                                                const float* x, float* y,
                                                int out_dim, int in_dim,
                                                int row_bytes) {
-    int row = blockIdx.x;
+    // One warp per row, 4 rows per 128-thread block (2026-12-15
+    // occupancy rewrite; was one block per row with a shared-memory
+    // tree reduction per row).
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int row = (blockIdx.x << 2) + warp;
     if (row >= out_dim) return;
-    int tid = threadIdx.x;
     const unsigned char* row_ptr = weights + (size_t)row * row_bytes;
     int subblocks = in_dim / 32;
     float acc = 0.0f;
-    for (int s = tid; s < subblocks; s += 128) {
+    for (int s = lane; s < subblocks; s += 32) {
         const unsigned char* sb = row_ptr + (s / 8) * 144;
         int j = s % 8;
         float d = moshi_load_f16(sb);
@@ -132,25 +136,32 @@ extern "C" __global__ void dequant_matvec_q4_k(const unsigned char* weights,
         float d1 = d * (float)sc;
         float m1 = dmin * (float)mn;
         const unsigned char* qs = sb + 16 + (j / 2) * 32;
-        const float* xv = x + s * 32;
-        if ((j & 1) == 0) {
-            for (int l = 0; l < 32; l++) {
-                acc += (d1 * (float)(qs[l] & 0xf) - m1) * xv[l];
+        const float4* xv = (const float4*)(x + s * 32);
+        // 32 weights = 8 float4 x loads; qs bytes packed in 8 uints.
+        #pragma unroll
+        for (int q = 0; q < 8; q++) {
+            unsigned packed;
+            memcpy(&packed, qs + q * 4, 4);
+            float4 x4 = xv[q];
+            float w0, w1, w2, w3;
+            if ((j & 1) == 0) {
+                w0 = d1 * (float)(packed & 0xfu) - m1;
+                w1 = d1 * (float)((packed >> 8) & 0xfu) - m1;
+                w2 = d1 * (float)((packed >> 16) & 0xfu) - m1;
+                w3 = d1 * (float)((packed >> 24) & 0xfu) - m1;
+            } else {
+                w0 = d1 * (float)((packed >> 4) & 0xfu) - m1;
+                w1 = d1 * (float)((packed >> 12) & 0xfu) - m1;
+                w2 = d1 * (float)((packed >> 20) & 0xfu) - m1;
+                w3 = d1 * (float)((packed >> 28) & 0xfu) - m1;
             }
-        } else {
-            for (int l = 0; l < 32; l++) {
-                acc += (d1 * (float)(qs[l] >> 4) - m1) * xv[l];
-            }
+            acc += w0 * x4.x + w1 * x4.y + w2 * x4.z + w3 * x4.w;
         }
     }
-    __shared__ float partial[128];
-    partial[tid] = acc;
-    __syncthreads();
-    for (int stride = 64; stride > 0; stride >>= 1) {
-        if (tid < stride) partial[tid] += partial[tid + stride];
-        __syncthreads();
-    }
-    if (tid == 0) y[row] = partial[0];
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+        acc += __shfl_down_sync(0xffffffffu, acc, off);
+    if (lane == 0) y[row] = acc;
 }
 "#;
 
@@ -162,29 +173,33 @@ extern "C" __global__ void dequant_matvec_q8_0(const unsigned char* weights,
                                                const float* x, float* y,
                                                int out_dim, int in_dim,
                                                int row_bytes) {
-    int row = blockIdx.x;
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int row = (blockIdx.x << 2) + warp;
     if (row >= out_dim) return;
-    int tid = threadIdx.x;
     const unsigned char* row_ptr = weights + (size_t)row * row_bytes;
     int blocks = in_dim / 32;
     float acc = 0.0f;
-    for (int b = tid; b < blocks; b += 128) {
+    for (int b = lane; b < blocks; b += 32) {
         const unsigned char* blk = row_ptr + b * 34;
         float scale = moshi_load_f16(blk);
-        const signed char* qs = (const signed char*)(blk + 2);
-        const float* xv = x + b * 32;
-        for (int l = 0; l < 32; l++) {
-            acc += scale * (float)qs[l] * xv[l];
+        const unsigned char* qs = blk + 2;
+        const float4* xv = (const float4*)(x + b * 32);
+        #pragma unroll
+        for (int q = 0; q < 8; q++) {
+            unsigned packed;
+            memcpy(&packed, qs + q * 4, 4);
+            float4 x4 = xv[q];
+            acc += scale * ((float)(signed char)(packed & 0xffu) * x4.x +
+                            (float)(signed char)((packed >> 8) & 0xffu) * x4.y +
+                            (float)(signed char)((packed >> 16) & 0xffu) * x4.z +
+                            (float)(signed char)((packed >> 24) & 0xffu) * x4.w);
         }
     }
-    __shared__ float partial[128];
-    partial[tid] = acc;
-    __syncthreads();
-    for (int stride = 64; stride > 0; stride >>= 1) {
-        if (tid < stride) partial[tid] += partial[tid + stride];
-        __syncthreads();
-    }
-    if (tid == 0) y[row] = partial[0];
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+        acc += __shfl_down_sync(0xffffffffu, acc, off);
+    if (lane == 0) y[row] = acc;
 }
 "#;
 
@@ -294,6 +309,224 @@ extern "C" __global__ void decode_attention(const float* q,
         outh[d] = acc[chunk] * inv_l;
         chunk++;
     }
+}
+"#;
+
+
+/// Split-K flash-decoding attention (f32 KV), 2026-12-15 rewrite.
+/// The legacy kernel ran one 128-thread block per head, sequential
+/// over positions with a block sync per token: 32 blocks on a 58-SM
+/// L4 and +~110 ms at the full 3001 ring. Here: grid =
+/// num_heads * splits blocks x 256 threads (8 warps); each warp owns
+/// positions strided by 8 within its split chunk, lanes split
+/// head_dim (<= 256, multiple of 32 for stock/tiny shapes; smaller
+/// head_dim handled by lane guard), online softmax per warp, block
+/// merge of the 8 warp partials, then either direct write
+/// (splits == 1) or partials + atomic-counter last-block reduction.
+/// `partials`: [num_heads, splits, head_dim + 2] f32 (acc, m, l)
+/// followed by num_heads f32-as-int counters (zeroed by the last
+/// block for the next layer; buffer is alloc_zeros at startup).
+pub const DECODE_ATTENTION_SPLIT_CU: &str = r#"
+extern "C" __global__ void decode_attention_split(
+        const float* q, const float* k_cache, const float* v_cache,
+        float* out, float* partials, int num_heads, int head_dim,
+        int capacity, int seq_len, int start_pos, float scale,
+        int splits) {
+    int head = blockIdx.x / splits;
+    int split = blockIdx.x % splits;
+    if (head >= num_heads) return;
+    int tid = threadIdx.x;
+    int warp = tid >> 5;
+    int lane = tid & 31;
+    const float* qh = q + head * head_dim;
+    float* outh = out + head * head_dim;
+    if (seq_len == 0) {
+        if (split == 0)
+            for (int d = tid; d < head_dim; d += 256) outh[d] = 0.0f;
+        return;
+    }
+    // Lane's slice of head_dim: vec = ceil(head_dim/32) elems.
+    int vec = (head_dim + 31) / 32;
+    float qv[8];
+    for (int c = 0; c < vec; c++) {
+        int d = lane * vec + c;
+        qv[c] = (d < head_dim) ? qh[d] : 0.0f;
+    }
+    float acc[8];
+    for (int c = 0; c < 8; c++) acc[c] = 0.0f;
+    float m = -1.0e30f;
+    float l = 0.0f;
+    const float* kh = k_cache + (size_t)head * capacity * head_dim;
+    const float* vh = v_cache + (size_t)head * capacity * head_dim;
+    int chunk = (seq_len + splits - 1) / splits;
+    int t0 = split * chunk;
+    int t1 = min(seq_len, t0 + chunk);
+    for (int t = t0 + warp; t < t1; t += 8) {
+        int slot = start_pos + t;
+        if (slot >= capacity) slot -= capacity;
+        const float* kt = kh + (size_t)slot * head_dim;
+        const float* vt = vh + (size_t)slot * head_dim;
+        float dot = 0.0f;
+        for (int c = 0; c < vec; c++) {
+            int d = lane * vec + c;
+            if (d < head_dim) dot += qv[c] * kt[d];
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1)
+            dot += __shfl_down_sync(0xffffffffu, dot, off);
+        float score = __shfl_sync(0xffffffffu, dot, 0) * scale;
+        float m_new = fmaxf(m, score);
+        float alpha = expf(m - m_new);
+        float prob = expf(score - m_new);
+        l = l * alpha + prob;
+        m = m_new;
+        for (int c = 0; c < vec; c++) {
+            int d = lane * vec + c;
+            if (d < head_dim) acc[c] = acc[c] * alpha + prob * vt[d];
+        }
+    }
+    // Block merge of 8 warp partials via shared memory.
+    __shared__ float s_acc[8 * 256];
+    __shared__ float s_m[8];
+    __shared__ float s_l[8];
+    for (int c = 0; c < vec; c++) {
+        int d = lane * vec + c;
+        if (d < head_dim) s_acc[warp * head_dim + d] = acc[c];
+    }
+    if (lane == 0) { s_m[warp] = m; s_l[warp] = l; }
+    __syncthreads();
+    float bm = -1.0e30f;
+    for (int w = 0; w < 8; w++) bm = fmaxf(bm, s_m[w]);
+    if (splits == 1) {
+        if (tid < head_dim) {
+            float a = 0.0f, bl = 0.0f;
+            for (int w = 0; w < 8; w++) {
+                float p = expf(s_m[w] - bm);
+                a += p * s_acc[w * head_dim + tid];
+                bl += p * s_l[w];
+            }
+            outh[tid] = a / bl;
+        }
+        return;
+    }
+    float* part = partials + ((size_t)head * splits + split) * (head_dim + 2);
+    if (tid < head_dim) {
+        float a = 0.0f;
+        for (int w = 0; w < 8; w++)
+            a += expf(s_m[w] - bm) * s_acc[w * head_dim + tid];
+        part[tid] = a;
+    }
+    if (tid == 0) {
+        float bl = 0.0f;
+        for (int w = 0; w < 8; w++) bl += expf(s_m[w] - bm) * s_l[w];
+        part[head_dim] = bm;
+        part[head_dim + 1] = bl;
+    }
+    __threadfence();
+    __syncthreads();
+    if (tid == 0) {
+        int* counters = (int*)(partials +
+            (size_t)num_heads * splits * (head_dim + 2));
+        unsigned int done = atomicAdd((unsigned int*)&counters[head], 1u);
+        // Stash "am I last" in shared via s_m[0] sign trick is
+        // fragile; use a dedicated shared flag instead.
+        s_l[0] = (done == (unsigned int)(splits - 1)) ? 1.0f : 0.0f;
+    }
+    __syncthreads();
+    if (s_l[0] < 0.5f) return;
+    // Last split for this head: reduce all partials.
+    float gm = -1.0e30f;
+    for (int sp = 0; sp < splits; sp++)
+        gm = fmaxf(gm, partials[((size_t)head * splits + sp) * (head_dim + 2) + head_dim]);
+    if (tid < head_dim) {
+        float a = 0.0f, gl = 0.0f;
+        for (int sp = 0; sp < splits; sp++) {
+            const float* pp = partials + ((size_t)head * splits + sp) * (head_dim + 2);
+            float p = expf(pp[head_dim] - gm);
+            a += p * pp[tid];
+            gl += p * pp[head_dim + 1];
+        }
+        outh[tid] = a / gl;
+    }
+    if (tid == 0) {
+        int* counters = (int*)(partials +
+            (size_t)num_heads * splits * (head_dim + 2));
+        counters[head] = 0;  // reset for next layer (stream-ordered)
+    }
+}
+"#;
+
+/// Fused residual_add + RMSNorm (2026-12-15 launch fusion):
+/// `res[i] = a[i] + b[i]`, `normed = rms_norm(res) * gamma`.
+/// One 256-thread block; dim <= 8192. Saves one launch per block
+/// (residual_attn -> ffn_norm) in both stacks.
+pub const RESIDUAL_RMS_NORM_CU: &str = r#"
+extern "C" __global__ void residual_rms_norm(const float* a,
+                                             const float* b,
+                                             const float* gamma,
+                                             float* res, float* normed,
+                                             int dim, float eps) {
+    int tid = threadIdx.x;
+    float sum = 0.0f;
+    for (int i = tid; i < dim; i += 256) {
+        float v = a[i] + b[i];
+        res[i] = v;
+        sum += v * v;
+    }
+    __shared__ float partial[256];
+    partial[tid] = sum;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) partial[tid] += partial[tid + s];
+        __syncthreads();
+    }
+    float inv = rsqrtf(partial[0] / (float)dim + eps);
+    for (int i = tid; i < dim; i += 256)
+        normed[i] = res[i] * inv * gamma[i];
+}
+"#;
+
+/// Fused RoPE(Q,K) + f32 KV ring write (2026-12-15 launch fusion,
+/// temporal only): applies RoPE in place to Q and K heads of the
+/// fused qkv buffer and copies roped K / raw V into the caches.
+/// One thread per element of dim; each thread handles its Q, K, V
+/// element (RoPE pair partner read from qkv, written once by the
+/// even-index thread of each pair to avoid double-write races:
+/// odd threads compute but only even writes qkv; cache writes are
+/// per-element unique).
+pub const ROPE_KV_WRITE_CU: &str = r#"
+extern "C" __global__ void rope_kv_write(float* qkv, float* k_cache,
+                                         float* v_cache, int dim,
+                                         int head_dim, int capacity,
+                                         int slot, int position,
+                                         float theta) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    // Stage this block's Q/K elements in shared first: RoPE pairs
+    // are adjacent elements, and in-place writes would race the
+    // partner thread's reads. Block size 256 (even) keeps pairs
+    // inside one block.
+    __shared__ float sq[256];
+    __shared__ float sk[256];
+    if (i < dim) {
+        sq[threadIdx.x] = qkv[i];
+        sk[threadIdx.x] = qkv[dim + i];
+    }
+    __syncthreads();
+    if (i >= dim) return;
+    int head = i / head_dim;
+    int d = i % head_dim;
+    int pair_local = (threadIdx.x & ~1);
+    float freq = powf(theta, -2.0f * (float)((d & ~1) / 2) / (float)head_dim);
+    float angle = (float)position * freq;
+    float c = cosf(angle);
+    float s = sinf(angle);
+    float q0 = sq[pair_local], q1 = sq[pair_local + 1];
+    qkv[i] = ((d & 1) == 0) ? (q0 * c - q1 * s) : (q0 * s + q1 * c);
+    float k0 = sk[pair_local], k1 = sk[pair_local + 1];
+    float kr = ((d & 1) == 0) ? (k0 * c - k1 * s) : (k0 * s + k1 * c);
+    size_t dst = ((size_t)head * capacity + slot) * head_dim + d;
+    k_cache[dst] = kr;
+    v_cache[dst] = qkv[2 * dim + i];
 }
 "#;
 
@@ -881,6 +1114,21 @@ pub const ALL_KERNELS: &[KernelSource] = &[
         source: DECODE_ATTENTION_CU,
     },
     KernelSource {
+        name: "decode_attention_split",
+        entry_point: "decode_attention_split",
+        source: DECODE_ATTENTION_SPLIT_CU,
+    },
+    KernelSource {
+        name: "residual_rms_norm",
+        entry_point: "residual_rms_norm",
+        source: RESIDUAL_RMS_NORM_CU,
+    },
+    KernelSource {
+        name: "rope_kv_write",
+        entry_point: "rope_kv_write",
+        source: ROPE_KV_WRITE_CU,
+    },
+    KernelSource {
         name: "silu_mul",
         entry_point: "silu_mul",
         source: SILU_MUL_CU,
@@ -985,7 +1233,8 @@ pub mod geometry {
 
     /// Dequant matvec (Q4_K / Q8_0): one 128-thread block per row.
     pub const fn matvec_launch(out_dim: u32) -> LaunchGeometry {
-        LaunchGeometry::new(out_dim, 128)
+        // Warp per row, 4 rows per block.
+        LaunchGeometry::new(ceil_div(out_dim, 4), 128)
     }
 
     /// RMSNorm: one 256-thread block per row.
@@ -1001,6 +1250,14 @@ pub mod geometry {
     /// Decode attention: one 128-thread block per head.
     pub const fn decode_attention_launch(num_heads: u32) -> LaunchGeometry {
         LaunchGeometry::new(num_heads, 128)
+    }
+
+    /// Split-K flash-decoding attention: heads*splits 256-thread blocks.
+    pub const fn decode_attention_split_launch(
+        num_heads: u32,
+        splits: u32,
+    ) -> LaunchGeometry {
+        LaunchGeometry::new(num_heads * splits, 256)
     }
 
     /// silu_mul / residual_add / embed_sum: one thread per element.
@@ -1086,9 +1343,9 @@ mod tests {
     #[test]
     fn launch_geometry_for_moshi_shapes() {
         // Temporal d=4096, ff=16384.
-        assert_eq!(matvec_launch(3 * 4096).grid, (12288, 1, 1));
+        assert_eq!(matvec_launch(3 * 4096).grid, (3072, 1, 1)); // warp/row, 4 rows/block
         assert_eq!(matvec_launch(3 * 4096).block, (128, 1, 1));
-        assert_eq!(matvec_launch(2 * 16384).grid, (32768, 1, 1));
+        assert_eq!(matvec_launch(2 * 16384).grid, (8192, 1, 1));
         assert_eq!(elementwise_launch(16384).grid, (64, 1, 1));
         assert_eq!(rms_norm_launch(1).grid, (1, 1, 1));
         assert_eq!(rms_norm_launch(1).block, (256, 1, 1));
@@ -1096,8 +1353,8 @@ mod tests {
         assert_eq!(decode_attention_launch(32).grid, (32, 1, 1));
         assert_eq!(decode_attention_launch(32).block, (128, 1, 1));
         // Depth d=1024, ff=4096, vocab=2048.
-        assert_eq!(matvec_launch(3 * 1024).grid, (3072, 1, 1));
-        assert_eq!(matvec_launch(2048).grid, (2048, 1, 1));
+        assert_eq!(matvec_launch(3 * 1024).grid, (768, 1, 1));
+        assert_eq!(matvec_launch(2048).grid, (512, 1, 1));
         assert_eq!(elementwise_launch(1024).grid, (4, 1, 1));
         assert_eq!(rope_launch(16, 64).grid, (2, 1, 1));
         assert_eq!(decode_attention_launch(16).grid, (16, 1, 1));

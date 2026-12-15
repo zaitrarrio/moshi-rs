@@ -238,8 +238,15 @@ pub fn parallel_for(
         });
     }
     pool.remaining.store(chunks - 1, Ordering::Release);
-    pool.generation.fetch_add(1, Ordering::AcqRel);
-    pool.wake.notify_all();
+    // Bump + notify under the job lock: a worker that just checked
+    // the generation and is about to park must not miss the wakeup
+    // (lost-wakeup hang observed on the L4 host at threads=2 and 7,
+    // while 4 happened to win the race).
+    {
+        let _job = pool.job.lock().unwrap();
+        pool.generation.fetch_add(1, Ordering::AcqRel);
+        pool.wake.notify_all();
+    }
     let (lo, hi) = chunk_range(n, chunks, 0);
     IN_CHUNK.with(|c| c.set(true));
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(0, lo, hi)));

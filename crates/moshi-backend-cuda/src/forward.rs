@@ -28,15 +28,14 @@
 //!    6 pre-norm blocks (**no RoPE, no final norm**), output head
 //!    over `audio_vocab - 1` (pad can never be emitted), sampled
 //!    token. Depth KV is fresh per frame, carried slice-to-slice.
-//!    70 launches per slice at stock depth dims.
+//!    64 launches per slice at stock depth dims.
 //!
-//! Launch accounting vs wgpu: the base count is identical
-//! (stock: temporal `1 + 32*12 + 3 = 388`, depth
-//! `8 * (2 + 6*11 + 2) = 560`, total **948**). The wgpu plan
-//! reports **949** at stock shape because its 128 MiB
-//! storage-binding cap row-shards the 139.3 MB Q8 text head into two
-//! matvec dispatches; CUDA has no such cap, so the head is one
-//! buffer and one launch. That is the only count difference.
+//! Launch accounting: fused plan (2026-12-15) is **836** at stock
+//! f32 KV (temporal `1 + 32*10 + 3 = 324`, depth
+//! `8 * (2 + 6*10 + 2) = 512`); rope+kv_write and
+//! residual+ffn_norm are single kernels, attention is split-K
+//! flash-decoding. Packed KV keeps separate rope/kv temporal
+//! launches (868). Pre-fusion count was 948 (= wgpu base).
 //!
 //! Deliberate differences from the wgpu path, following
 //! `moshi-core::model` where they disagree:
@@ -327,15 +326,16 @@ impl CudaForwardConfig {
     }
 
     /// Launches in the temporal stage: embed gather +
-    /// layers * 12 + out_norm + text head + sample.
+    /// layers * 10 (f32 KV; 11 packed) + out_norm + text head + sample.
     pub fn temporal_launches(&self) -> usize {
-        1 + self.temporal.num_layers * 12 + 3
+        let per_layer = if self.kv_storage == KvStorage::F32 { 10 } else { 11 };
+        1 + self.temporal.num_layers * per_layer + 3
     }
 
     /// Launches in the depth stage:
-    /// codebooks * (linear_in + embed gather + layers * 11 + head + sample).
+    /// codebooks * (linear_in + embed gather + layers * 10 + head + sample).
     pub fn depth_launches(&self) -> usize {
-        self.codebooks * (2 + self.depth.num_layers * 11 + 2)
+        self.codebooks * (2 + self.depth.num_layers * 10 + 2)
     }
 
     pub fn total_launches(&self) -> usize {
@@ -816,7 +816,7 @@ pub struct BufferRef<'a> {
 /// Typed kernel arguments for one launch. Buffer fields are buffer
 /// names from the plan; offsets are in elements. Scalar values are
 /// concrete for the plan's frame position (the executor rebuilds
-/// the launch list per frame — 948 small structs, negligible next
+/// the launch list per frame — 836 small structs, negligible next
 /// to the GPU work; buffers/uploads are built once).
 #[derive(Debug, Clone, PartialEq)]
 pub enum LaunchArgs {
@@ -871,6 +871,11 @@ pub enum LaunchArgs {
         v_scale: Option<String>,
         storage: KvStorage,
         out: String,
+        /// Split-K partials scratch (f32 storage only; named but
+        /// unused for packed storage).
+        partials: String,
+        /// Split-K factor (f32 storage; 1 for packed).
+        splits: usize,
         num_heads: usize,
         head_dim: usize,
         capacity: usize,
@@ -891,6 +896,28 @@ pub enum LaunchArgs {
         b: String,
         out: String,
         n: usize,
+    },
+    /// Fused residual_add + RMSNorm (2026-12-15).
+    ResidualRmsNorm {
+        a: String,
+        b: String,
+        gamma: String,
+        res: String,
+        normed: String,
+        dim: usize,
+        eps: f32,
+    },
+    /// Fused RoPE(Q,K) + f32 KV write (temporal, 2026-12-15).
+    RopeKvWrite {
+        qkv: String,
+        k_cache: String,
+        v_cache: String,
+        dim: usize,
+        head_dim: usize,
+        capacity: usize,
+        slot: usize,
+        position: usize,
+        theta: f32,
     },
     EmbedGatherQ8 {
         tables: String,
@@ -934,9 +961,17 @@ impl LaunchArgs {
             LaunchArgs::RmsNorm { .. } => "rms_norm",
             LaunchArgs::Rope { .. } => "rope_apply",
             LaunchArgs::KvWrite { storage, .. } => kv_write_kernel(*storage),
-            LaunchArgs::Attention { storage, .. } => attention_kernel(*storage),
+            LaunchArgs::Attention { storage, .. } => {
+                if *storage == KvStorage::F32 {
+                    "decode_attention_split"
+                } else {
+                    attention_kernel(*storage)
+                }
+            }
             LaunchArgs::SiluMul { .. } => "silu_mul",
             LaunchArgs::ResidualAdd { .. } => "residual_add",
+            LaunchArgs::ResidualRmsNorm { .. } => "residual_rms_norm",
+            LaunchArgs::RopeKvWrite { .. } => "rope_kv_write",
             LaunchArgs::EmbedGatherQ8 { .. } => "embed_gather_q8",
             LaunchArgs::Sample { .. } => "sample_topk",
         }
@@ -1026,6 +1061,8 @@ impl LaunchArgs {
                 k_scale,
                 v_scale,
                 out,
+                partials,
+                splits,
                 num_heads,
                 head_dim,
                 capacity,
@@ -1033,6 +1070,12 @@ impl LaunchArgs {
             } => {
                 let d = (*num_heads * *head_dim) as u64;
                 let mut refs = vec![
+                    r(
+                        partials,
+                        ReadWrite,
+                        0,
+                        (*num_heads * *splits * (*head_dim + 2) + *num_heads) as u64,
+                    ),
                     r(q, Read, 0, d),
                     r(k_cache, Read, 0, *capacity as u64 * d),
                     r(v_cache, Read, 0, *capacity as u64 * d),
@@ -1059,6 +1102,33 @@ impl LaunchArgs {
                 r(a, Read, 0, *n as u64),
                 r(b, Read, 0, *n as u64),
                 r(out, Write, 0, *n as u64),
+            ],
+            LaunchArgs::ResidualRmsNorm {
+                a,
+                b,
+                gamma,
+                res,
+                normed,
+                dim,
+                ..
+            } => vec![
+                r(a, Read, 0, *dim as u64),
+                r(b, Read, 0, *dim as u64),
+                r(gamma, Read, 0, *dim as u64),
+                r(res, Write, 0, *dim as u64),
+                r(normed, Write, 0, *dim as u64),
+            ],
+            LaunchArgs::RopeKvWrite {
+                qkv,
+                k_cache,
+                v_cache,
+                dim,
+                capacity,
+                ..
+            } => vec![
+                r(qkv, ReadWrite, 0, (3 * *dim) as u64),
+                r(k_cache, Write, 0, (*capacity * *dim) as u64),
+                r(v_cache, Write, 0, (*capacity * *dim) as u64),
             ],
             LaunchArgs::EmbedGatherQ8 {
                 tables,
@@ -1420,23 +1490,6 @@ impl Planner {
             qkv,
             0,
         );
-        if stage == Stage::Temporal {
-            // RoPE over concatenated Q+K heads in the qkv buffer.
-            self.launch(
-                "rope_qk",
-                stage,
-                layer,
-                slice,
-                geometry::rope_launch(2 * t.num_heads as u32, t.head_dim() as u32),
-                LaunchArgs::Rope {
-                    x: qkv.to_string(),
-                    num_heads: 2 * t.num_heads,
-                    head_dim: t.head_dim(),
-                    position,
-                    theta: t.rope_max_period,
-                },
-            );
-        }
         let (slot, seq_len, start_pos) = match stage {
             Stage::Temporal => {
                 let cap = t.context;
@@ -1452,40 +1505,91 @@ impl Planner {
         } else {
             (None, None)
         };
-        self.launch(
-            "kv_write",
-            stage,
-            layer,
-            slice,
-            // Q8 write is one block per head (absmax reduction);
-            // f32/f16 write is elementwise. Launch count unchanged.
-            if storage == KvStorage::Q8 {
-                geometry::kv_write_q8_launch(t.num_heads as u32)
-            } else {
-                geometry::kv_write_launch(d as u32)
-            },
-            LaunchArgs::KvWrite {
-                qkv: qkv.to_string(),
-                k_cache: k_cache.to_string(),
-                v_cache: v_cache.to_string(),
-                k_scale: k_scale.clone(),
-                v_scale: v_scale.clone(),
-                storage,
-                dim: d,
-                num_heads: t.num_heads,
-                head_dim: t.head_dim(),
-                capacity: t.context,
-                slot,
-                k_off: d,
-                v_off: 2 * d,
-            },
-        );
+        if stage == Stage::Temporal && storage == KvStorage::F32 {
+            // Fused RoPE(Q,K) + KV write (one launch).
+            self.launch(
+                "rope_kv_write",
+                stage,
+                layer,
+                slice,
+                geometry::elementwise_launch(d as u32),
+                LaunchArgs::RopeKvWrite {
+                    qkv: qkv.to_string(),
+                    k_cache: k_cache.to_string(),
+                    v_cache: v_cache.to_string(),
+                    dim: d,
+                    head_dim: t.head_dim(),
+                    capacity: t.context,
+                    slot,
+                    position,
+                    theta: t.rope_max_period,
+                },
+            );
+        } else {
+            if stage == Stage::Temporal {
+                self.launch(
+                    "rope_qk",
+                    stage,
+                    layer,
+                    slice,
+                    geometry::rope_launch(2 * t.num_heads as u32, t.head_dim() as u32),
+                    LaunchArgs::Rope {
+                        x: qkv.to_string(),
+                        num_heads: 2 * t.num_heads,
+                        head_dim: t.head_dim(),
+                        position,
+                        theta: t.rope_max_period,
+                    },
+                );
+            }
+            self.launch(
+                "kv_write",
+                stage,
+                layer,
+                slice,
+                if storage == KvStorage::Q8 {
+                    geometry::kv_write_q8_launch(t.num_heads as u32)
+                } else {
+                    geometry::kv_write_launch(d as u32)
+                },
+                LaunchArgs::KvWrite {
+                    qkv: qkv.to_string(),
+                    k_cache: k_cache.to_string(),
+                    v_cache: v_cache.to_string(),
+                    k_scale: k_scale.clone(),
+                    v_scale: v_scale.clone(),
+                    storage,
+                    dim: d,
+                    num_heads: t.num_heads,
+                    head_dim: t.head_dim(),
+                    capacity: t.context,
+                    slot,
+                    k_off: d,
+                    v_off: 2 * d,
+                },
+            );
+        }
+        let splits = if storage == KvStorage::F32 {
+            // MOSHI_ATTN_SPLITS overrides for tuning (clamped to the
+            // partials scratch capacity of 32).
+            std::env::var("MOSHI_ATTN_SPLITS")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .map(|v| v.clamp(1, 32))
+                .unwrap_or_else(|| seq_len.div_ceil(384).clamp(1, 32)) // splits=8 at full ring: measured best
+        } else {
+            1
+        };
         self.launch(
             "attention",
             stage,
             layer,
             slice,
-            geometry::decode_attention_launch(t.num_heads as u32),
+            if storage == KvStorage::F32 {
+                geometry::decode_attention_split_launch(t.num_heads as u32, splits as u32)
+            } else {
+                geometry::decode_attention_launch(t.num_heads as u32)
+            },
             LaunchArgs::Attention {
                 q: qkv.to_string(),
                 k_cache: k_cache.to_string(),
@@ -1494,6 +1598,8 @@ impl Planner {
                 v_scale,
                 storage,
                 out: attn.to_string(),
+                partials: "attn_partials".to_string(),
+                splits,
                 num_heads: t.num_heads,
                 head_dim: t.head_dim(),
                 capacity: t.context,
@@ -1505,8 +1611,22 @@ impl Planner {
         self.matvec(
             "attn_out", stage, layer, slice, wo_w, d, d, quant, attn, proj, 0,
         );
-        self.residual("residual_attn", stage, layer, slice, x, proj, x_tmp, d);
-        self.rms("ffn_norm", stage, layer, slice, x_tmp, ffn_norm, normed, d);
+        self.launch(
+            "residual_ffn_norm",
+            stage,
+            layer,
+            slice,
+            geometry::rms_norm_launch(1),
+            LaunchArgs::ResidualRmsNorm {
+                a: x.to_string(),
+                b: proj.to_string(),
+                gamma: ffn_norm,
+                res: x_tmp.to_string(),
+                normed: normed.to_string(),
+                dim: d,
+                eps: RMS_EPS,
+            },
+        );
         self.matvec(
             "gate_up",
             stage,
@@ -1624,6 +1744,16 @@ impl LaunchPlan {
             (1 + cb) as u64,
         );
         p.buffer("rng_state", BufferKind::Tokens, ElemKind::U32, 1);
+        // Split-K attention partials: max over stacks of
+        // heads * 32 splits * (head_dim + 2) + head counters.
+        p.scratch(
+            "attn_partials",
+            [&config.temporal, &config.depth]
+                .iter()
+                .map(|t| t.num_heads * 32 * (t.head_dim() + 2) + t.num_heads)
+                .max()
+                .unwrap_or(0),
+        );
         p.scratch(
             "sample_scratch",
             config.text_out_vocab.max(config.audio_vocab - 1),
@@ -2259,6 +2389,10 @@ mod executor {
         buffers: HashMap<String, DevBuf>,
         state: StepState,
         position: usize,
+        /// MOSHI_CUDA_ATTN=legacy: A/B the pre-split attention.
+        legacy_attn: bool,
+        /// MOSHI_CUDA_PROFILE=1: per-kernel event timing to stderr.
+        profile: bool,
     }
 
     impl CudaForward {
@@ -2369,6 +2503,12 @@ mod executor {
                 buffers,
                 state: StepState::new(&config),
                 position: 0,
+                legacy_attn: std::env::var("MOSHI_CUDA_ATTN")
+                    .map(|v| v == "legacy")
+                    .unwrap_or(false),
+                profile: std::env::var("MOSHI_CUDA_PROFILE")
+                    .map(|v| v == "1")
+                    .unwrap_or(false),
             })
         }
 
@@ -2438,8 +2578,26 @@ mod executor {
                 "input_tokens",
                 &input.stream_tokens(),
             )?;
+            let mut prof: Vec<(
+                &'static str,
+                cudarc::driver::CudaEvent,
+                cudarc::driver::CudaEvent,
+            )> = Vec::new();
             for launch in &plan.launches {
-                self.launch(launch)?;
+                if self.profile {
+                    let ev = |s: &Self| {
+                        s.backend
+                            .stream
+                            .record_event(None)
+                            .map_err(|e| drv("profile event", e))
+                    };
+                    let start = ev(self)?;
+                    self.launch(launch)?;
+                    let end = ev(self)?;
+                    prof.push((launch.kernel(), start, end));
+                } else {
+                    self.launch(launch)?;
+                }
             }
             let tokens = self.download_u32("token_out")?;
             let (text_logits, depth_logits) = if want_logits {
@@ -2455,6 +2613,23 @@ mod executor {
                 .stream
                 .synchronize()
                 .map_err(|e| drv("synchronize after frame", e))?;
+            if self.profile {
+                let mut totals: std::collections::BTreeMap<&str, (f32, usize)> =
+                    Default::default();
+                for (kernel, start, end) in &prof {
+                    if let Ok(ms) = start.elapsed_ms(end) {
+                        let e = totals.entry(kernel).or_default();
+                        e.0 += ms;
+                        e.1 += 1;
+                    }
+                }
+                let mut rows: Vec<_> = totals.into_iter().collect();
+                rows.sort_by(|a, b| b.1 .0.partial_cmp(&a.1 .0).unwrap());
+                eprintln!("profile pos={} launches={}", self.position, prof.len());
+                for (kernel, (ms, n)) in rows {
+                    eprintln!("profile {kernel} total_ms={ms:.3} n={n}");
+                }
+            }
             let out = FrameOutput {
                 text_token: tokens[0],
                 audio_tokens: tokens[1..].to_vec(),
@@ -2522,8 +2697,18 @@ mod executor {
         fn launch(&self, launch: &LaunchSpec) -> Result<()> {
             // Greedy sample launches run the plain argmax kernel,
             // 1-for-1 (same geometry: one 256-thread block).
+            let legacy_attn = self.legacy_attn
+                && matches!(
+                    launch.args,
+                    LaunchArgs::Attention {
+                        storage: KvStorage::F32,
+                        ..
+                    }
+                );
             let kernel = if launch.args.is_greedy_sample() {
                 "argmax"
+            } else if legacy_attn {
+                "decode_attention"
             } else {
                 launch.kernel()
             };
@@ -2629,6 +2814,8 @@ mod executor {
                     v_scale,
                     storage,
                     out,
+                    partials,
+                    splits,
                     num_heads,
                     head_dim,
                     capacity,
@@ -2636,7 +2823,9 @@ mod executor {
                     start_pos,
                     scale,
                 } => {
-                    // decode_attention{,_f16}: (q, k, v, out, ...).
+                    // decode_attention_split (f32): (q, k, v, out,
+                    // partials, ..., splits). Legacy f32 via
+                    // MOSHI_CUDA_ATTN=legacy: (q, k, v, out, ...).
                     // decode_attention_q8: (q, k, v, k_scale,
                     // v_scale, out, ...).
                     self.push_ptr(&mut guards, &mut args, q, 0)?;
@@ -2655,10 +2844,17 @@ mod executor {
                         self.push_ptr(&mut guards, &mut args, vs, 0)?;
                     }
                     self.push_ptr(&mut guards, &mut args, out, 0)?;
+                    let split = *storage == KvStorage::F32 && !self.legacy_attn;
+                    if split {
+                        self.push_ptr(&mut guards, &mut args, partials, 0)?;
+                    }
                     for v in [num_heads, head_dim, capacity, seq_len, start_pos] {
                         args.push(KernelArg::I32(*v as i32));
                     }
                     args.push(KernelArg::F32(*scale));
+                    if split {
+                        args.push(KernelArg::I32(*splits as i32));
+                    }
                 }
                 LaunchArgs::SiluMul {
                     gate,
@@ -2678,6 +2874,42 @@ mod executor {
                     self.push_ptr(&mut guards, &mut args, b, 0)?;
                     self.push_ptr(&mut guards, &mut args, out, 0)?;
                     args.push(KernelArg::I32(*n as i32));
+                }
+                LaunchArgs::ResidualRmsNorm {
+                    a,
+                    b,
+                    gamma,
+                    res,
+                    normed,
+                    dim,
+                    eps,
+                } => {
+                    self.push_ptr(&mut guards, &mut args, a, 0)?;
+                    self.push_ptr(&mut guards, &mut args, b, 0)?;
+                    self.push_ptr(&mut guards, &mut args, gamma, 0)?;
+                    self.push_ptr(&mut guards, &mut args, res, 0)?;
+                    self.push_ptr(&mut guards, &mut args, normed, 0)?;
+                    args.push(KernelArg::I32(*dim as i32));
+                    args.push(KernelArg::F32(*eps));
+                }
+                LaunchArgs::RopeKvWrite {
+                    qkv,
+                    k_cache,
+                    v_cache,
+                    dim,
+                    head_dim,
+                    capacity,
+                    slot,
+                    position,
+                    theta,
+                } => {
+                    self.push_ptr(&mut guards, &mut args, qkv, 0)?;
+                    self.push_ptr(&mut guards, &mut args, k_cache, 0)?;
+                    self.push_ptr(&mut guards, &mut args, v_cache, 0)?;
+                    for v in [dim, head_dim, capacity, slot, position] {
+                        args.push(KernelArg::I32(*v as i32));
+                    }
+                    args.push(KernelArg::F32(*theta));
                 }
                 LaunchArgs::EmbedGatherQ8 {
                     tables,
@@ -2736,10 +2968,23 @@ mod executor {
                     }
                 }
             }
-            let cfg = LaunchConfig {
-                grid_dim: launch.geometry.grid,
-                block_dim: launch.geometry.block,
-                shared_mem_bytes: launch.geometry.shared_mem_bytes,
+            let cfg = if legacy_attn {
+                let heads = match &launch.args {
+                    LaunchArgs::Attention { num_heads, .. } => *num_heads as u32,
+                    _ => unreachable!(),
+                };
+                let geo = geometry::decode_attention_launch(heads);
+                LaunchConfig {
+                    grid_dim: geo.grid,
+                    block_dim: geo.block,
+                    shared_mem_bytes: geo.shared_mem_bytes,
+                }
+            } else {
+                LaunchConfig {
+                    grid_dim: launch.geometry.grid,
+                    block_dim: launch.geometry.block,
+                    shared_mem_bytes: launch.geometry.shared_mem_bytes,
+                }
             };
             let mut builder = self.backend.stream.launch_builder(func);
             for arg in &args {
@@ -2870,30 +3115,28 @@ mod tests {
 
     #[test]
     fn stock_launch_counts_vs_wgpu() {
-        // wgpu base formula (ForwardConfig::total_dispatches):
-        // temporal 1 + 32*12 + 3 = 388, depth 8*(2 + 6*11 + 2) =
-        // 560, total 948. The wgpu upload plan reports 949 because
-        // the 128 MiB binding cap shards the text head; CUDA has no
-        // cap, so 948 is the exact count here.
+        // Fused plan (2026-12-15): temporal 1 + 32*10 + 3 = 324
+        // (rope+kv and residual+ffn_norm fused), depth
+        // 8*(2 + 6*10 + 2) = 512, total 836 (was 948 pre-fusion).
         for quant in [QuantKind::Q8_0, QuantKind::Q4_K] {
             let plan = stock_plan(quant, 0);
-            assert_eq!(plan.temporal_launches(), 388);
-            assert_eq!(plan.depth_launches(), 560);
-            assert_eq!(plan.launches.len(), 948);
-            assert_eq!(plan.launches.len(), 949 - 1, "wgpu 949 minus head shard");
+            assert_eq!(plan.temporal_launches(), 324);
+            assert_eq!(plan.depth_launches(), 512);
+            assert_eq!(plan.launches.len(), 836);
         }
         let plan = stock_plan(QuantKind::Q8_0, 0);
         let by_kernel = plan.launches_by_kernel();
         assert_eq!(by_kernel["embed_gather_q8"], 9); // 1 temporal + 8 depth
-        assert_eq!(by_kernel["rms_norm"], 161); // 32*2 + 1 + 8*6*2
+        assert_eq!(by_kernel["rms_norm"], 81); // attn norms 32 + out 1 + depth 48
         assert_eq!(by_kernel["dequant_matvec_q8_0"], 337); // 32*4+1 + 8*(1+24+1)
-        assert_eq!(by_kernel["rope_apply"], 32);
-        assert_eq!(by_kernel["kv_write"], 80);
-        assert_eq!(by_kernel["decode_attention"], 80);
-        assert_eq!(by_kernel["residual_add"], 160);
+        assert_eq!(by_kernel["rope_kv_write"], 32);
+        assert_eq!(by_kernel["kv_write"], 48); // depth only
+        assert_eq!(by_kernel["decode_attention_split"], 80);
+        assert_eq!(by_kernel["residual_add"], 80); // residual_ffn only
+        assert_eq!(by_kernel["residual_rms_norm"], 80);
         assert_eq!(by_kernel["silu_mul"], 80);
         assert_eq!(by_kernel["sample_topk"], 9);
-        assert_eq!(by_kernel.values().sum::<usize>(), 948);
+        assert_eq!(by_kernel.values().sum::<usize>(), 836);
         // Q4_K: matrices switch kernel, embeddings/heads stay Q8.
         let q4 = stock_plan(QuantKind::Q4_K, 0);
         let by_kernel = q4.launches_by_kernel();
@@ -2904,12 +3147,12 @@ mod tests {
 
     #[test]
     fn tiny_and_medium_launch_counts() {
-        // Same formulas as wgpu tiny (28 + 208 = 236).
+        // Fused formulas: tiny 24 + 192 = 216.
         let tiny =
             LaunchPlan::build(CudaForwardConfig::tiny(), FrameSampling::default(), 0).unwrap();
-        assert_eq!(tiny.temporal_launches(), 28);
-        assert_eq!(tiny.depth_launches(), 208);
-        assert_eq!(tiny.launches.len(), 236);
+        assert_eq!(tiny.temporal_launches(), 24);
+        assert_eq!(tiny.depth_launches(), 192);
+        assert_eq!(tiny.launches.len(), 216);
         for quant in [QuantKind::Q8_0, QuantKind::Q4_K] {
             let medium = LaunchPlan::build(
                 CudaForwardConfig::medium(quant),
@@ -2917,7 +3160,7 @@ mod tests {
                 3,
             )
             .unwrap();
-            assert_eq!(medium.launches.len(), 236);
+            assert_eq!(medium.launches.len(), 216);
             medium.validate().unwrap();
         }
     }
@@ -2989,18 +3232,16 @@ mod tests {
         let plan = stock_plan(QuantKind::Q8_0, 0);
         let labels: Vec<&str> = plan.launches.iter().map(|l| l.label).collect();
         assert_eq!(labels[0], "embed_sum");
-        // Temporal layer 0: 12 launches in block order.
+        // Temporal layer 0: 10 launches in block order (fused).
         assert_eq!(
-            &labels[1..13],
+            &labels[1..11],
             [
                 "attn_norm",
                 "qkv",
-                "rope_qk",
-                "kv_write",
+                "rope_kv_write",
                 "attention",
                 "attn_out",
-                "residual_attn",
-                "ffn_norm",
+                "residual_ffn_norm",
                 "gate_up",
                 "silu_mul",
                 "down",
@@ -3008,7 +3249,7 @@ mod tests {
             ]
         );
         // After 32 layers: out_norm -> text_head -> text_sample.
-        let tail = 1 + 32 * 12;
+        let tail = 1 + 32 * 10;
         assert_eq!(
             &labels[tail..tail + 3],
             ["out_norm", "text_head", "text_sample"]
@@ -3038,7 +3279,7 @@ mod tests {
             }
             other => panic!("embed_add args: {other:?}"),
         }
-        // No RoPE in the depformer; depth blocks are 11 launches.
+        // No RoPE in the depformer; depth blocks are 10 launches.
         assert!(plan
             .launches
             .iter()
@@ -3093,8 +3334,8 @@ mod tests {
             other => panic!("depth sample args: {other:?}"),
         }
         // Geometry spot checks at stock shapes.
-        assert_eq!(plan.launches[2].geometry.grid, (12288, 1, 1)); // qkv matvec rows
-        assert_eq!(plan.launches[3].geometry.grid, (16, 1, 1)); // rope 64 heads x 64 pairs / 256
+        assert_eq!(plan.launches[2].geometry.grid, (3072, 1, 1)); // qkv matvec rows/4
+        assert_eq!(plan.launches[3].geometry.grid, (16, 1, 1)); // rope_kv_write dim/256
     }
 
     #[test]
@@ -3145,32 +3386,23 @@ mod tests {
         match &wrapped
             .launches
             .iter()
-            .find(|l| l.label == "kv_write" && l.stage == Stage::Temporal)
+            .find(|l| l.label == "rope_kv_write" && l.stage == Stage::Temporal)
             .unwrap()
             .args
         {
-            LaunchArgs::KvWrite { slot, capacity, .. } => {
-                assert_eq!((*slot, *capacity), (0, 3001));
-            }
-            _ => unreachable!(),
-        }
-        match &wrapped
-            .launches
-            .iter()
-            .find(|l| l.label == "rope_qk")
-            .unwrap()
-            .args
-        {
-            LaunchArgs::Rope {
+            LaunchArgs::RopeKvWrite {
+                slot,
+                capacity,
                 position,
-                num_heads,
                 head_dim,
                 theta,
                 ..
-            } => assert_eq!(
-                (*position, *num_heads, *head_dim, *theta),
-                (3001, 64, 128, 10000.0)
-            ),
+            } => {
+                assert_eq!(
+                    (*slot, *capacity, *position, *head_dim, *theta),
+                    (0, 3001, 3001, 128, 10000.0)
+                );
+            }
             _ => unreachable!(),
         }
         // Depth KV: slice s writes slot s, attends over s+1.
@@ -3231,7 +3463,7 @@ mod tests {
             audio_tokens: audio,
             text_logits: None,
             depth_logits: None,
-            launches: 948,
+            launches: 836,
             position: 0,
         };
         // Sampled text = pad 3: next step embeds 3.
@@ -3337,7 +3569,7 @@ mod tests {
         let temporal_elems: u64 = 32 * 3001 * 4096 * 2;
         let depth_elems: u64 = 6 * 8 * 1024 * 2;
         let cases = [
-            (KvStorage::F32, "kv_write", "decode_attention", 4u64, 0u64),
+            (KvStorage::F32, "rope_kv_write", "decode_attention_split", 4u64, 0u64),
             (KvStorage::F16, "kv_write_f16", "decode_attention_f16", 2, 0),
             (
                 KvStorage::Q8,
@@ -3351,14 +3583,15 @@ mod tests {
             let config = CudaForwardConfig::stock(QuantKind::Q8_0).with_kv_storage(storage);
             let plan = LaunchPlan::build(config, FrameSampling::upstream(), 3001).unwrap();
             plan.validate().unwrap();
-            // Launch counts unchanged: 948 total, 80 kv_write +
-            // 80 attention under the storage-specific kernels, and
-            // no other storage's kernels present.
-            assert_eq!(plan.launches.len(), 948, "{storage:?}");
+            // Fused f32: 836 total; packed keeps separate rope/kv
+            // temporal launches: 868. 80 attention either way.
+            let want_total = if storage == KvStorage::F32 { 836 } else { 868 };
+            assert_eq!(plan.launches.len(), want_total, "{storage:?}");
             let by_kernel = plan.launches_by_kernel();
-            assert_eq!(by_kernel[write_kernel], 80, "{storage:?}");
+            let want_write = if storage == KvStorage::F32 { 32 } else { 80 };
+            assert_eq!(by_kernel[write_kernel], want_write, "{storage:?}");
             assert_eq!(by_kernel[attn_kernel], 80, "{storage:?}");
-            assert_eq!(by_kernel.values().sum::<usize>(), 948);
+            assert_eq!(by_kernel.values().sum::<usize>(), want_total);
             // Exact KV bytes (temporal + depth, scales included).
             assert_eq!(
                 plan.kv_bytes(),
@@ -3455,7 +3688,10 @@ mod tests {
             )
             .unwrap();
             tiny.validate().unwrap();
-            assert_eq!(tiny.launches.len(), 236);
+            assert_eq!(
+                tiny.launches.len(),
+                if storage == KvStorage::F32 { 216 } else { 218 }
+            );
             let medium = LaunchPlan::build(
                 CudaForwardConfig::medium(QuantKind::Q4_K).with_kv_storage(storage),
                 FrameSampling::upstream(),
@@ -3463,7 +3699,10 @@ mod tests {
             )
             .unwrap();
             medium.validate().unwrap();
-            assert_eq!(medium.launches.len(), 236);
+            assert_eq!(
+                medium.launches.len(),
+                if storage == KvStorage::F32 { 216 } else { 218 }
+            );
             // Tiny KV: temporal 2L x 64 x 64 x 2 + depth
             // 2L x 8 x 32 x 2 elements; Q8 scales temporal
             // 2 x 64 x 2 x 4 heads x 4 B + depth 2 x 8 x 2 x 4 x 4 B.

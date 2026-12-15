@@ -132,7 +132,8 @@ impl Config {
             kv_window: std::env::var("MOSHI_KV_WINDOW")
                 .ok()
                 .and_then(|v| v.parse().ok()),
-            kv_storage: env_or("MOSHI_KV_STORAGE", "f16"),
+            // f32 measured fastest on L4 2026-12-15 (packed KV dequant loses).
+            kv_storage: env_or("MOSHI_KV_STORAGE", "f32"),
             seed: env_or("MOSHI_SEED", "42").parse().unwrap_or(42),
             weights: WeightsKind::parse(&env_or("MOSHI_WEIGHTS", "q8"))?,
             shard_dir,
