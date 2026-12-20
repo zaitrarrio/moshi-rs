@@ -2,8 +2,9 @@
 //!
 //! `step --weights` and `parity --weights` run the complete 7B LM
 //! step on real GGUF weights via the moshi-core CPU reference
-//! (seconds/frame, not realtime). Everything else is synthetic and
-//! says so wherever a number could be mistaken for 7B performance.
+//! (seconds/frame). `infer` connects that model to Mimi for offline audio.
+
+mod infer;
 
 use moshi_audio::resample_linear;
 use moshi_audio::{FRAME_SAMPLES, SAMPLE_RATE};
@@ -83,10 +84,8 @@ fn info() {
         plan.shards.len(), plan.total_bytes, plan.total_bytes as f64 / 1e9);
     println!();
     println!("backend matrix:");
-    println!("  cpu   (moshi-core reference forward)  tiny config + full 7B step from GGUF");
-    println!(
-        "                                        (step --weights; seconds/frame, not realtime)"
-    );
+    println!("  cpu   (moshi-core reference forward)  full 7B step and offline WAV inference");
+    println!("                                        (step --weights / infer; seconds/frame)");
     println!(
         "  wgpu  (moshi-backend-wgpu, WGSL)      temporal+depth forward wired, one submit/frame;"
     );
@@ -97,8 +96,7 @@ fn info() {
     println!("  wasm  (moshi-wasm)                    tiny config in browser worker today");
     println!();
     println!("status: full temporal+depth CPU step implemented (docs/PARITY.md);");
-    println!("real-weight stage parity measured on range-fetched tensors; full-GGUF");
-    println!("run + GPU execution still pending hardware. See docs/PARITY.md.");
+    println!("upstream token parity and GPU hardware validation are pending.");
 }
 
 fn benchmark(frames: usize) {
@@ -1060,6 +1058,13 @@ fn main() -> ExitCode {
             binding_cap_mib,
         }),
         Ok(Command::File { input, output, log }) => match file(&input, &output, log.as_deref()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        Ok(Command::Infer(args)) => match infer::run(args) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("error: {e}");
