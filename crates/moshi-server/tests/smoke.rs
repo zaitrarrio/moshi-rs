@@ -35,6 +35,10 @@ fn server_smoke_tiny() {
         mimi_gpu: false,
         style_dir: None,
         expressive_weights: false,
+        text_temp: None,
+        audio_temp: None,
+        text_topk: None,
+        audio_topk: None,
     };
     std::thread::spawn(move || {
         let _ = moshi_server::serve(cfg);
@@ -198,6 +202,10 @@ fn server_style_session_tiny() {
         mimi_gpu: false,
         style_dir: None,
         expressive_weights: false,
+        text_temp: None,
+        audio_temp: None,
+        text_topk: None,
+        audio_topk: None,
     };
     std::thread::spawn(move || {
         let _ = moshi_server::serve(cfg);
@@ -243,6 +251,10 @@ fn server_style_session_tiny() {
     assert!(!hello.contains("\"pinned_frames\":0"), "{hello}");
     assert!(hello.contains("synthetic-tiny"), "{hello}");
     assert!(hello.contains("plumbing only"), "{hello}");
+    // Top-level gate for clients (test page pickers): stock/tiny
+    // weights must never read as expressive, styled or not.
+    assert!(hello.contains("\"expressive_weights\":false"), "{hello}");
+    assert!(hello.contains("\"conditioning\":"), "{hello}");
 
     // Audio flows after prefill.
     s.write_all(&masked_frame(0x2, &vec![0u8; 3840])).unwrap();

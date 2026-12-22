@@ -24,23 +24,37 @@ select{font-size:16px;padding:8px;border-radius:8px}
 <option value="3">I3</option>
 </select></label>
 <label>Language <select id="language" disabled><option value="en">en</option></select></label>
-<button id="switch" disabled title="Disabled on stock weights">Switch style (disabled: stock weights)</button></p>
-<p id="style-note">Style is conditioning plumbing until expressive-trained weights are served — the hello/ack events state the label. Switching stalls audio briefly while the new prefix is injected.</p>
+<button id="switch" disabled title="Enabled only when the server hello reports expressive-trained weights">Switch style</button></p>
+<p id="style-note">Style pickers stay disabled until a server hello reports expressive-trained weights (stock-weight prefixes wreck audio). Switching stalls audio briefly while the new prefix is injected.</p>
 <button id="btn">Connect</button> <span id="st">idle</span>
 <p><a href="status.txt">status.txt</a> · <a href="server.log">server.log</a></p>
 <h3>Inner monologue</h3><div id="mono"></div><h3>Log</h3><div id="log"></div>
 <script>
-// The token comes in the URL fragment (#token=...), which the browser
-// never sends to the page server; launch.py writes the full link to pod.json.
-const TOKEN=new URLSearchParams(location.hash.slice(1)).get("token")||"";
+// Plain-URL deploys: boot.sh embeds the session token below at pod
+// boot (placeholder in the repo copy), so the bare page URL works.
+// Anyone who can open this page can use the GPU — share it like a
+// password. A #token=... fragment, when present, overrides it.
+const EMBEDDED_TOKEN="__MOSHI_TOKEN__";
+const TOKEN=new URLSearchParams(location.hash.slice(1)).get("token")||(EMBEDDED_TOKEN.startsWith("__")?"":EMBEDDED_TOKEN);
 const host=location.hostname.replace("-8999.","-8998.");
-let ws,ctx,stream,playT=0,framesIn=0,framesOut=0,helloSeen=false,sources=new Set(),eq=null;
+let ws,ctx,stream,playT=0,framesIn=0,framesOut=0,helloSeen=false,sources=new Map();
+// Style UI gate: enabled only after a hello with
+// expressive_weights:true. Remembered for this origin so a styled
+// reconnect (pinned prefix) can pick the style before connecting;
+// a stock hello clears it again.
+let expressiveKnown=sessionStorage.getItem('moshiExpressive')==='1';
+function setStyleGate(on,why){
+ expressiveKnown=on;
+ for(const id of ['style','intensity'])document.getElementById(id).disabled=!on;
+ document.getElementById('switch').disabled=!(on&&ws&&ws.readyState===1);
+ document.getElementById('style-note').textContent=why;
+ if(on)sessionStorage.setItem('moshiExpressive','1');else sessionStorage.removeItem('moshiExpressive')}
 const log=m=>{document.getElementById('log').textContent+=m+"\n"};
 const st=m=>document.getElementById('st').textContent=m;
 const sel=id=>document.getElementById(id).value;
 function wsUrl(){
  const q=new URLSearchParams({token:TOKEN});
- if(sel('style')){q.set('style',sel('style'));q.set('intensity',sel('intensity'));q.set('language',sel('language'))}
+ if(expressiveKnown&&sel('style')){q.set('style',sel('style'));q.set('intensity',sel('intensity'));q.set('language',sel('language'))}
  return `wss://${host}/api/chat?${q}`}
 // Mid-session switch: same pickers, control message instead of reconnect.
 document.getElementById('switch').onclick=()=>{
@@ -51,14 +65,23 @@ document.getElementById('switch').onclick=()=>{
  ws.send(JSON.stringify(msg))};
 document.getElementById('btn').onclick=async()=>{
  if(ws){ws.close();return}
- if(!TOKEN){log('no token: open the link from pod.json (it ends in #token=...)');return}
- ctx=new AudioContext();eq=ctx.createBiquadFilter();eq.type='highshelf';eq.frequency.value=2200;eq.gain.value=10;const comp=ctx.createDynamicsCompressor();eq.connect(comp);comp.connect(ctx.destination);log('audio context sampleRate='+ctx.sampleRate+' (playback buffers are 24000 Hz, browser resamples; mic downsampled with averaging)');
+ if(!TOKEN){log('no token: this page copy has none embedded and no #token= fragment');return}
+ // 24 kHz context (original page): the browser resampler produces
+ // 24 kHz mic audio and the worklet ratio is 1 (identity). Fall back
+ // to the native rate only if 24 kHz is refused; the worklet then
+ // box-averages down (ratio = sampleRate/24000, correct both paths).
+ // Playback is direct (gain 0.9 -> destination): no EQ/compressor —
+ // a +10 dB treble shelf amplified Mimi codec hiss/buzz (2026-12-22).
+ try{ctx=new AudioContext({sampleRate:24000})}catch(e){ctx=new AudioContext()}
+ log('audio context sampleRate='+ctx.sampleRate+(ctx.sampleRate===24000?' (native 24k, browser resamples mic)':' (fallback native rate, worklet box-average downsamples mic to 24k)'));
  stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true,channelCount:1}});
  const src=ctx.createMediaStreamSource(stream);
  const worklet=`class P extends AudioWorkletProcessor{constructor(){super();this.buf=[];this.acc=0;this.n=0;this.phase=0}
   process(inp){const ch=inp[0][0];if(!ch)return true;const ratio=sampleRate/24000;
-   // Box-average downsample (anti-aliased), phase-continuous across
-   // render quanta. Nearest-neighbour decimation aliases badly at 48k.
+   // Ratio 1 at a 24 kHz context = identity (acc/n is the sample
+   // itself). Native-rate fallback: box-average downsample,
+   // phase-continuous across render quanta (nearest-neighbour
+   // decimation aliases badly at 48k).
    for(let i=0;i<ch.length;i++){this.acc+=ch[i];this.n++;this.phase+=1;
     if(this.phase>=ratio){this.phase-=ratio;this.buf.push(this.acc/this.n);this.acc=0;this.n=0;
      if(this.buf.length>=1920){const p=new Int16Array(1920);
@@ -77,7 +100,8 @@ document.getElementById('btn').onclick=async()=>{
   if(typeof e.data==='string'){const ev=JSON.parse(e.data);log(e.data);
    if(ev.text!==undefined)document.getElementById('mono').textContent+=ev.text;
    if(ev.type==='session'){helloSeen=true;st('connected — talk!');
-    /* style switch stays disabled until expressive-trained weights are served (stock-weight prefix wrecked audio, pinned_frames=0) */
+    if(ev.expressive_weights===true){setStyleGate(true,'Expressive-trained weights confirmed by hello ('+(ev.conditioning||'')+'). Pick a style, then Switch now (unpinned if this session started unstyled) or reconnect for a pinned prefix.');log('style pickers enabled: expressive weights')}
+    else{setStyleGate(false,'Stock weights per hello ('+(ev.conditioning||'no expressive label')+') — style pickers disabled; a stock-weight prefix wrecks audio.');log('style pickers disabled: not expressive weights')}
     log('engine: '+(ev.engine||JSON.stringify(ev)));
     if(ev.style)log('style: '+JSON.stringify(ev.style))}
    if(ev.type==='style_switch_ack')st(`style switched: ${ev.style} I${ev.intensity} (pinned ${ev.pinned_frames}) — talk!`);
@@ -85,12 +109,20 @@ document.getElementById('btn').onclick=async()=>{
    return}
   framesIn++;const p=new Int16Array(e.data);const b=ctx.createBuffer(1,p.length,24000);
   const d=b.getChannelData(0);for(let i=0;i<p.length;i++)d[i]=p[i]/32768;
-  const s=ctx.createBufferSource();s.buffer=b;const g=ctx.createGain();g.gain.value=0.9;s.connect(g);g.connect(eq);sources.add(s);s.onended=()=>sources.delete(s);
-  if(playT>ctx.currentTime+0.6){for(const q of sources){try{q.stop()}catch(e){}}sources.clear();playT=ctx.currentTime+0.15;log('playback lag reset (cancelled queued frames)')} // cap lag without overlap
-  playT=Math.max(playT,ctx.currentTime+0.05);s.start(playT);playT+=b.duration;
+  // Lag reset: cancel only future-scheduled frames, never hard-stop
+  // the frame currently playing (that truncated audio with a click).
+  if(playT>ctx.currentTime+0.6){let keptEnd=ctx.currentTime+0.05,cancelled=0;
+   for(const [q,t] of sources){if(t.start>ctx.currentTime+0.02){try{q.stop()}catch(e){}sources.delete(q);cancelled++}
+    else keptEnd=Math.max(keptEnd,t.end)}
+   playT=keptEnd;log(`playback lag reset (cancelled ${cancelled} future frames, playing frame kept)`)}
+  const s=ctx.createBufferSource();s.buffer=b;const g=ctx.createGain();g.gain.value=0.9;s.connect(g);g.connect(ctx.destination);
+  playT=Math.max(playT,ctx.currentTime+0.05);sources.set(s,{start:playT,end:playT+b.duration});s.onended=()=>sources.delete(s);
+  s.start(playT);playT+=b.duration;
   if(framesIn%50===0)st(`live — sent ${framesOut} frames, received ${framesIn}`)};
  ws.onclose=()=>{st('closed');document.getElementById('btn').textContent='Connect';
   document.getElementById('switch').disabled=true;ws=null;helloSeen=false;
+  /* pickers keep the hello gate so a styled reconnect can be set up */
   if(stream)stream.getTracks().forEach(t=>t.stop())};
  ws.onerror=()=>log('ws error (server may still be loading — check status.txt, retry)')};
+if(expressiveKnown)setStyleGate(true,'Expressive weights confirmed by an earlier hello on this origin — pick a style before connecting for a pinned prefix. The next hello re-checks.');
 </script></body></html>

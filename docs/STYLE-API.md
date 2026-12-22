@@ -46,7 +46,14 @@ event; clients should wait for the hello before sending mic audio
  "styles":["warm_neutral", …]}
 ```
 
-`style` is `null` for legacy sessions. An explicit style request
+`style` is `null` for legacy sessions. Every hello also carries
+top-level `"expressive_weights":bool` and `"conditioning":"..."`
+(also for legacy sessions) so clients can gate style UI on the
+weights actually served: true only when
+`MOSHI_EXPRESSIVE_WEIGHTS=1` and a real (non-tiny) engine is
+serving. The RunPod test page enables its style/intensity pickers
+and switch button only after such a hello (remembered per origin
+so a styled reconnect can preselect; a stock hello clears it). An explicit style request
 that cannot be served (e.g. no `tokenizer.model` for descriptor
 tokenization, prefix longer than a capped KV ring) sends a
 `style_error` event and closes — never silently unstyled.

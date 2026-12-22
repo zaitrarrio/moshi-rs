@@ -2059,6 +2059,13 @@ fn run_session(
         "mimi_gpu": shared.cfg.mimi_gpu,
         "style": style_hello,
         "styles": style::STYLES,
+        // Top-level (also for legacy sessions, where style is null)
+        // so clients can gate style UI on the weights actually
+        // served, not on operator hope. True only when the operator
+        // asserted expressive-trained weights AND a real engine is
+        // serving (tiny synthetic never counts).
+        "expressive_weights": shared.cfg.expressive_weights && !kind.starts_with("tiny"),
+        "conditioning": conditioning_label(&shared.cfg, kind),
         "realtime": false,
         "note": "cpu backend is functional, not realtime at 7B; tiny engine is synthetic, not speech"
     });

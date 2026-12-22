@@ -20,22 +20,28 @@ session token and the test-page link.
   `/healthz`, `/readyz`, `/metrics`). 8999 = a test page (mic in, speaker
   out, inner monologue) with `status.txt`, `build.log` and `server.log`.
 - **Token.** A fresh 32-char `AUTH_TOKEN` per pod, kept in the pod's
-  env and in pod.json only. The test page reads it from the URL
-  fragment (`#token=…`), which browsers never send to the server, so the
-  page itself carries no secret. Anyone with the full link can use the
-  GPU: share it like a password.
-- **Lifetime.** `--hours` (default 2, max 12) sets `MOSHI_DEADLINE`; the
-  boot script then terminates its own pod with the pod-scoped
+  env and in pod.json. boot.sh embeds it in the served test page so
+  the plain page URL works (`--no-embed-token` restores the
+  `#token=` fragment link). Anyone who can open the page can use
+  the GPU: share the URL like a password.
+- **Lifetime.** `--hours` (default 2, min 0.25, max 12) sets
+  `MOSHI_DEADLINE`; the boot script then terminates its own pod with the pod-scoped
   `RUNPOD_API_KEY` RunPod injects. Nothing else stops it: there is no
-  idle timeout.
-- **Weights.** Q4_K shards (4.56 GB, per-shard SHA-256 from their
-  manifest), Mimi and the SentencePiece tokenizer (both SHA-256-pinned)
-  from the moshi-rs-app Worker's `/weights/`. With the tokenizer the
-  session's `text` events carry the inner monologue.
+  idle timeout. A non-numeric/zero/absurd deadline at first boot
+  falls back to +2 h with a WARN in status.txt instead of killing
+  the pod (watchdog guard).
+- **Weights.** Stock Q4_K shards (4.56 GB, per-shard SHA-256 from
+  their manifest) by default, Mimi and the SentencePiece tokenizer
+  (both SHA-256-pinned) from the moshi-rs-app Worker's `/weights/`.
+  `--weights q8 --model-url/--model-sha256` or `--weights q4k
+  --shard-base-url` serve other (e.g. expressive finetuned) weights;
+  `--expressive` asserts trained weights and refuses stock sources.
+  See EXPRESSIVE.md. With the tokenizer the session's `text` events
+  carry the inner monologue.
 - **GPUs.** Tried in order until one has stock: L4 (where the server was
   verified, docs/CUDA-FORWARD.md), RTX 4090, A40, RTX A5000. At least
   8 vCPU (`--min-vcpu`): Mimi encode/decode runs on the CPU, and
-  realtime was measured on an 8 vCPU host with `MOSHI_MIMI_THREADS=7`.
+  realtime was measured on an 8 vCPU host; per-direction Mimi pools default enc 3 / dec 4 (`--mimi-enc-threads`/`--mimi-dec-threads`). `--cloud community` selects the cheaper pool (e.g. RTX 3090).
 - **First boot** = apt + rustup + `cargo build --release` + weights
   download; follow it in `status.txt`. A restart of the same pod
   rebuilds (no volume). Measured 2026-12-15 (L4, RunPod secure cloud,
