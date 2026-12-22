@@ -144,6 +144,31 @@ pub struct Config {
     /// style prefix conditioning (`MOSHI_EXPRESSIVE_WEIGHTS=1`).
     /// Only changes the honesty label in hello/ack events.
     pub expressive_weights: bool,
+    /// Sampling overrides (`MOSHI_TEXT_TEMP`, `MOSHI_AUDIO_TEMP`,
+    /// `MOSHI_TEXT_TOPK`, `MOSHI_AUDIO_TOPK`); `None` = upstream
+    /// defaults (text 0.8/25, audio 0.8/250).
+    pub text_temp: Option<f32>,
+    pub audio_temp: Option<f32>,
+    pub text_topk: Option<usize>,
+    pub audio_topk: Option<usize>,
+}
+
+/// Apply `MOSHI_*_TEMP/TOPK` sampling overrides (CUDA engines).
+#[cfg(feature = "cuda")]
+fn apply_sampling_env(
+    sampling: &mut moshi_backend_cuda::forward::FrameSampling,
+    cfg: &Config,
+) {
+    if let Some(t) = cfg.text_temp { sampling.text.temperature = t; }
+    if let Some(t) = cfg.audio_temp { sampling.depth.temperature = t; }
+    if let Some(k) = cfg.text_topk { sampling.text.top_k = k; }
+    if let Some(k) = cfg.audio_topk { sampling.depth.top_k = k; }
+    log("sampling", &[
+        ("text_temp", &sampling.text.temperature.to_string()),
+        ("text_topk", &sampling.text.top_k.to_string()),
+        ("audio_temp", &sampling.depth.temperature.to_string()),
+        ("audio_topk", &sampling.depth.top_k.to_string()),
+    ]);
 }
 
 impl Config {
@@ -197,6 +222,10 @@ impl Config {
                 .ok()
                 .filter(|v| !v.trim().is_empty())
                 .map(PathBuf::from),
+            text_temp: std::env::var("MOSHI_TEXT_TEMP").ok().and_then(|v| v.parse().ok()),
+            audio_temp: std::env::var("MOSHI_AUDIO_TEMP").ok().and_then(|v| v.parse().ok()),
+            text_topk: std::env::var("MOSHI_TEXT_TOPK").ok().and_then(|v| v.parse().ok()),
+            audio_topk: std::env::var("MOSHI_AUDIO_TOPK").ok().and_then(|v| v.parse().ok()),
             expressive_weights: matches!(
                 env_or("MOSHI_EXPRESSIVE_WEIGHTS", "0")
                     .trim()
@@ -897,6 +926,7 @@ impl Engine {
                     );
                     let mut sampling = FrameSampling::upstream();
                     sampling.seed = cfg.seed as u32;
+                    apply_sampling_env(&mut sampling, cfg);
                     // [kv-storage] MOSHI_KV_STORAGE applies to CUDA too
                     // (env default f16; f32 = historical). KV_WINDOW is
                     // CPU-only: CUDA ring fixed at context+1.
@@ -956,6 +986,7 @@ impl Engine {
                 let file = MmapGguf::open(&gguf).map_err(|e| format!("gguf: {e}"))?;
                 let mut sampling = FrameSampling::upstream();
                 sampling.seed = cfg.seed as u32;
+                apply_sampling_env(&mut sampling, cfg);
                 let mut source = GgufByteSource::new(&file);
                 let kv_storage = parse_kv_storage(&cfg.kv_storage)
                     .map_err(|e| format!("MOSHI_KV_STORAGE: {e}"))?;
@@ -2423,6 +2454,10 @@ mod tests {
             mimi_gpu: false,
             style_dir: None,
             expressive_weights: false,
+            text_temp: None,
+            audio_temp: None,
+            text_topk: None,
+            audio_topk: None,
         };
         assert!(authorized(
             &cfg,
@@ -2452,6 +2487,10 @@ mod tests {
             mimi_gpu: false,
             style_dir: None,
             expressive_weights: false,
+            text_temp: None,
+            audio_temp: None,
+            text_topk: None,
+            audio_topk: None,
         }
     }
 
@@ -2706,6 +2745,10 @@ mod tests {
             mimi_gpu: false,
             style_dir: None,
             expressive_weights: false,
+            text_temp: None,
+            audio_temp: None,
+            text_topk: None,
+            audio_topk: None,
         };
         let mut e = Engine::load(&cfg).unwrap();
         assert_eq!(e.kind(), "tiny-synthetic-not-speech");

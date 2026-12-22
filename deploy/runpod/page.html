@@ -6,7 +6,7 @@ select{font-size:16px;padding:8px;border-radius:8px}
 #log{white-space:pre-wrap;background:#1c1c1c;padding:12px;border-radius:10px;min-height:120px}
 #mono{font-size:20px;line-height:1.5;min-height:90px}</style></head><body>
 <h2>Moshi live test</h2><p>Headphones recommended. English only. Tap connect, allow mic, just talk — interrupt anytime.</p>
-<p><label>Style <select id="style">
+<p><label>Style <select id="style" disabled title="Disabled on stock weights">
 <option value="">none (legacy, no prefix)</option>
 <option value="warm_neutral">warm_neutral</option>
 <option value="cheerful">cheerful</option>
@@ -17,14 +17,14 @@ select{font-size:16px;padding:8px;border-radius:8px}
 <option value="frustrated_firm">frustrated_firm</option>
 <option value="surprised_curious">surprised_curious</option>
 </select></label>
-<label>Intensity <select id="intensity">
+<label>Intensity <select id="intensity" disabled>
 <option value="0">I0</option>
 <option value="1" selected>I1</option>
 <option value="2">I2</option>
 <option value="3">I3</option>
 </select></label>
 <label>Language <select id="language" disabled><option value="en">en</option></select></label>
-<button id="switch" disabled>Switch style</button></p>
+<button id="switch" disabled title="Disabled on stock weights">Switch style (disabled: stock weights)</button></p>
 <p id="style-note">Style is conditioning plumbing until expressive-trained weights are served — the hello/ack events state the label. Switching stalls audio briefly while the new prefix is injected.</p>
 <button id="btn">Connect</button> <span id="st">idle</span>
 <p><a href="status.txt">status.txt</a> · <a href="server.log">server.log</a></p>
@@ -34,7 +34,7 @@ select{font-size:16px;padding:8px;border-radius:8px}
 // never sends to the page server; launch.py writes the full link to pod.json.
 const TOKEN=new URLSearchParams(location.hash.slice(1)).get("token")||"";
 const host=location.hostname.replace("-8999.","-8998.");
-let ws,ctx,stream,playT=0,framesIn=0,framesOut=0,helloSeen=false;
+let ws,ctx,stream,playT=0,framesIn=0,framesOut=0,helloSeen=false,sources=new Set(),eq=null;
 const log=m=>{document.getElementById('log').textContent+=m+"\n"};
 const st=m=>document.getElementById('st').textContent=m;
 const sel=id=>document.getElementById(id).value;
@@ -52,15 +52,18 @@ document.getElementById('switch').onclick=()=>{
 document.getElementById('btn').onclick=async()=>{
  if(ws){ws.close();return}
  if(!TOKEN){log('no token: open the link from pod.json (it ends in #token=...)');return}
- ctx=new AudioContext({sampleRate:24000});
- stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true}});
+ ctx=new AudioContext();eq=ctx.createBiquadFilter();eq.type='highshelf';eq.frequency.value=2200;eq.gain.value=10;const comp=ctx.createDynamicsCompressor();eq.connect(comp);comp.connect(ctx.destination);log('audio context sampleRate='+ctx.sampleRate+' (playback buffers are 24000 Hz, browser resamples; mic downsampled with averaging)');
+ stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true,channelCount:1}});
  const src=ctx.createMediaStreamSource(stream);
- const worklet=`class P extends AudioWorkletProcessor{constructor(){super();this.buf=[]}
+ const worklet=`class P extends AudioWorkletProcessor{constructor(){super();this.buf=[];this.acc=0;this.n=0;this.phase=0}
   process(inp){const ch=inp[0][0];if(!ch)return true;const ratio=sampleRate/24000;
-   for(let i=0;i<ch.length;i+=ratio){this.buf.push(ch[Math.floor(i)]);
-    if(this.buf.length>=1920){const p=new Int16Array(1920);
-     for(let j=0;j<1920;j++)p[j]=Math.max(-32768,Math.min(32767,this.buf[j]*32767));
-     this.port.postMessage(p.buffer,[p.buffer]);this.buf=[]}}return true}}
+   // Box-average downsample (anti-aliased), phase-continuous across
+   // render quanta. Nearest-neighbour decimation aliases badly at 48k.
+   for(let i=0;i<ch.length;i++){this.acc+=ch[i];this.n++;this.phase+=1;
+    if(this.phase>=ratio){this.phase-=ratio;this.buf.push(this.acc/this.n);this.acc=0;this.n=0;
+     if(this.buf.length>=1920){const p=new Int16Array(1920);
+      for(let j=0;j<1920;j++)p[j]=Math.max(-32768,Math.min(32767,this.buf[j]*32767));
+      this.port.postMessage(p.buffer,[p.buffer]);this.buf=[]}}}return true}}
   registerProcessor('p',P)`;
  await ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([worklet],{type:'application/javascript'})));
  const node=new AudioWorkletNode(ctx,'p');src.connect(node);
@@ -74,7 +77,7 @@ document.getElementById('btn').onclick=async()=>{
   if(typeof e.data==='string'){const ev=JSON.parse(e.data);log(e.data);
    if(ev.text!==undefined)document.getElementById('mono').textContent+=ev.text;
    if(ev.type==='session'){helloSeen=true;st('connected — talk!');
-    document.getElementById('switch').disabled=false;
+    /* style switch stays disabled until expressive-trained weights are served (stock-weight prefix wrecked audio, pinned_frames=0) */
     log('engine: '+(ev.engine||JSON.stringify(ev)));
     if(ev.style)log('style: '+JSON.stringify(ev.style))}
    if(ev.type==='style_switch_ack')st(`style switched: ${ev.style} I${ev.intensity} (pinned ${ev.pinned_frames}) — talk!`);
@@ -82,7 +85,8 @@ document.getElementById('btn').onclick=async()=>{
    return}
   framesIn++;const p=new Int16Array(e.data);const b=ctx.createBuffer(1,p.length,24000);
   const d=b.getChannelData(0);for(let i=0;i<p.length;i++)d[i]=p[i]/32768;
-  const s=ctx.createBufferSource();s.buffer=b;s.connect(ctx.destination);
+  const s=ctx.createBufferSource();s.buffer=b;const g=ctx.createGain();g.gain.value=0.9;s.connect(g);g.connect(eq);sources.add(s);s.onended=()=>sources.delete(s);
+  if(playT>ctx.currentTime+0.6){for(const q of sources){try{q.stop()}catch(e){}}sources.clear();playT=ctx.currentTime+0.15;log('playback lag reset (cancelled queued frames)')} // cap lag without overlap
   playT=Math.max(playT,ctx.currentTime+0.05);s.start(playT);playT+=b.duration;
   if(framesIn%50===0)st(`live — sent ${framesOut} frames, received ${framesIn}`)};
  ws.onclose=()=>{st('closed');document.getElementById('btn').textContent='Connect';
