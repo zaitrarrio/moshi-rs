@@ -79,7 +79,8 @@
 //!
 //! CUDA graphs: the launch list is position-independent — every
 //! per-frame scalar (temporal RoPE position, KV slot/window,
-//! forced-pad warmup) lives in the 5-word `frame_scalars` device
+//! forced-pad warmup, pinned-prefix count) lives in the 6-word
+//! `frame_scalars` device
 //! buffer ([`FrameScalars`], uploaded per frame outside the graph,
 //! like `input_tokens`), depth scalars are slice-static and stay
 //! baked, and split-K attention geometry is pinned by ring capacity
@@ -856,35 +857,67 @@ pub const FRAME_SCALARS_BUFFER: &str = "frame_scalars";
 /// at every position (incl. ring wrap and forced-pad warmup).
 /// Layout (`to_array`, matching the `MOSHI_FS_*` defines in
 /// `kernels::CUDA_COMMON`): `[position, slot, seq_len, start_pos,
-/// forced_pad]`.
+/// forced_pad, pinned]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FrameScalars {
     /// Frame position (temporal RoPE angle index).
     pub position: u32,
-    /// Temporal KV ring slot: `position % capacity`.
+    /// Temporal KV ring slot this frame writes (see
+    /// [`FrameScalars::for_position_pinned`] for the pinned mapping).
     pub slot: u32,
     /// Temporal attention window: `min(position + 1, capacity)`.
+    /// Pinned or not, this never exceeds capacity — a pinned prefix
+    /// shrinks the live window, not the attended length, so ring
+    /// geometry (splits, graph, p95 budget) is unchanged.
     pub seq_len: u32,
-    /// Ring slot of the oldest attended position.
+    /// Oldest attended live position's offset: ring slot when
+    /// unpinned, offset within the live region when pinned (the
+    /// kernel's `moshi_ring_slot` interprets it per `pinned`).
     pub start_pos: u32,
-    /// Forced-pad warmup active (`position < acoustic_delay`):
-    /// depformer slices >= 2 embed the audio pad.
+    /// Forced-pad warmup active: depformer slices >= 2 embed the
+    /// audio pad. Dialogue-step based (see `CudaForward::step`):
+    /// with a style prefix the first dialogue frames are at
+    /// positions `>= pinned` but still warm up.
     pub forced_pad: bool,
+    /// Pinned prefix slots (style conditioning; 0 = plain ring).
+    pub pinned: u32,
 }
 
 impl FrameScalars {
     /// Words in the device buffer.
-    pub const COUNT: usize = 5;
+    pub const COUNT: usize = 6;
 
     pub fn for_position(config: &CudaForwardConfig, position: usize) -> Self {
+        Self::for_position_pinned(config, position, 0)
+    }
+
+    /// Scalars for `position` with `pinned` prefix slots reserved:
+    /// positions `< pinned` write their own slot; live positions
+    /// ring through `pinned..capacity`. Mirrors
+    /// `moshi_core::kv::KvRingCache::slot_for` exactly.
+    pub fn for_position_pinned(config: &CudaForwardConfig, position: usize, pinned: usize) -> Self {
         let cap = config.temporal.context;
+        assert!(pinned < cap, "pinned {pinned} must leave a live slot");
         let seq_len = (position + 1).min(cap);
+        let (slot, start_pos) = if pinned == 0 {
+            (position % cap, (position + 1 - seq_len) % cap)
+        } else if position < pinned {
+            (position, 0)
+        } else {
+            let live_cap = cap - pinned;
+            let live_n = (position - pinned + 1).min(live_cap);
+            (
+                pinned + (position - pinned) % live_cap,
+                (position - pinned + 1 - live_n) % live_cap,
+            )
+        };
         Self {
             position: position as u32,
-            slot: (position % cap) as u32,
+            slot: slot as u32,
             seq_len: seq_len as u32,
-            start_pos: ((position + 1 - seq_len) % cap) as u32,
+            start_pos: start_pos as u32,
             forced_pad: position < config.acoustic_delay,
+            pinned: pinned as u32,
         }
     }
 
@@ -895,6 +928,7 @@ impl FrameScalars {
             self.seq_len,
             self.start_pos,
             self.forced_pad as u32,
+            self.pinned,
         ]
     }
 }
@@ -2503,6 +2537,7 @@ pub struct StepState {
     codebooks: usize,
     audio_vocab: usize,
     text_start: u32,
+    text_pad: u32,
     prev_text_token: u32,
     step: usize,
 }
@@ -2519,6 +2554,7 @@ impl StepState {
             codebooks: config.codebooks,
             audio_vocab: config.audio_vocab,
             text_start: config.text_start(),
+            text_pad: config.text_pad_token,
             prev_text_token: config.text_start(),
             step: 0,
         }
@@ -2532,6 +2568,14 @@ impl StepState {
         self.aligner.reset();
         self.prev_text_token = self.text_start;
         self.step = 0;
+    }
+
+    /// After a forced style prefix: the first dialogue step embeds
+    /// the text pad (mirrors CPU `MoshiModel::step_forced`), and
+    /// dialogue step counting / delay lines start fresh — only the
+    /// temporal position has advanced.
+    pub fn begin_dialogue_after_prefix(&mut self) {
+        self.prev_text_token = self.text_pad;
     }
 
     /// Begin one step with this frame's user Mimi codes.
@@ -2665,6 +2709,14 @@ mod executor {
         plan: LaunchPlan,
         state: StepState,
         position: usize,
+        /// Pinned style-prefix slots (0 = plain ring). Set only at
+        /// position 0, cleared on reset; carried in frame_scalars,
+        /// so the captured graph serves pinned and unpinned
+        /// sessions alike.
+        pinned: usize,
+        /// Dialogue-step forced-pad override for the next
+        /// `step_frame` (set by `step`, consumed there).
+        forced_pad_override: Option<bool>,
         /// MOSHI_CUDA_ATTN=legacy: A/B the pre-split attention.
         legacy_attn: bool,
         /// MOSHI_MATVEC: v2 (default) or v1 matvec substitution.
@@ -2816,6 +2868,8 @@ mod executor {
                 plan,
                 state: StepState::new(&config),
                 position: 0,
+                pinned: 0,
+                forced_pad_override: None,
                 legacy_attn: std::env::var("MOSHI_CUDA_ATTN")
                     .map(|v| v == "legacy")
                     .unwrap_or(false),
@@ -2894,6 +2948,8 @@ mod executor {
         pub fn reset(&mut self) -> Result<()> {
             self.state.reset();
             self.position = 0;
+            self.pinned = 0;
+            self.forced_pad_override = None;
             upload_u32(
                 &self.stream,
                 &mut self.buffers,
@@ -2914,9 +2970,146 @@ mod executor {
             want_logits: bool,
         ) -> Result<(FrameOutput, Option<Vec<u32>>)> {
             let input = self.state.begin(user_tokens).map_err(CudaError::Invalid)?;
-            let out = self.step_frame(&input, want_logits)?;
+            // Forced-pad warmup counts dialogue steps, not temporal
+            // positions: after a style prefix the position is
+            // already >= pinned, but the depformer warmup still
+            // applies to the first dialogue frames.
+            self.forced_pad_override = Some(self.state.step_idx() < self.config.acoustic_delay);
+            let out = self.step_frame(&input, want_logits);
+            self.forced_pad_override = None;
+            let out = out?;
             let aligned = self.state.finish(&out);
             Ok((out, aligned))
+        }
+
+        /// Reserve `n` pinned prefix slots (style conditioning).
+        /// Only at position 0 (after `reset`, before the prefix
+        /// frames): changing the slot mapping mid-session would
+        /// reinterpret live KV.
+        pub fn set_pinned_prefix(&mut self, n: usize) -> Result<()> {
+            if self.position != 0 {
+                return Err(CudaError::Invalid(format!(
+                    "set_pinned_prefix at position {} (want 0)",
+                    self.position
+                )));
+            }
+            if n >= self.config.temporal.context {
+                return Err(CudaError::Invalid(format!(
+                    "pinned {n} must leave a live slot in ring {}",
+                    self.config.temporal.context
+                )));
+            }
+            self.pinned = n;
+            Ok(())
+        }
+
+        pub fn pinned_prefix(&self) -> usize {
+            self.pinned
+        }
+
+        /// One forced prefix frame (style conditioning): full frame
+        /// launch/graph replay with the exact 17-stream input,
+        /// sampled output discarded. Temporal KV is written exactly
+        /// as a dialogue frame's; dialogue state (aligner, step
+        /// count) does not advance, and the next dialogue step
+        /// embeds the text pad. Cost is a full frame step per
+        /// prefix frame — there is no temporal-only/batched prefill
+        /// plan yet, so a ~116-frame prefix is ~116 frame times of
+        /// session-start (or switch) stall.
+        pub fn step_forced(&mut self, input: &FrameInput) -> Result<usize> {
+            let out = self.step_frame(input, false)?;
+            self.state.begin_dialogue_after_prefix();
+            Ok(out.position)
+        }
+
+        /// Mid-session switch repin: copy the last `pinned` live
+        /// frames' temporal K/V (every layer, plus Q8 scales) over
+        /// the pinned slots via the `kv_repin` kernel, so the newly
+        /// injected prefix is what survives ring wrap. Runs outside
+        /// the captured graph (switch-time only), stream-ordered
+        /// after the injection frames, synchronized before return.
+        pub fn repin_prefix(&mut self) -> Result<()> {
+            let pinned = self.pinned;
+            if pinned == 0 {
+                return Err(CudaError::Invalid(
+                    "repin_prefix with no pinned prefix".into(),
+                ));
+            }
+            if self.position < 2 * pinned {
+                return Err(CudaError::Invalid(format!(
+                    "repin_prefix at position {} < pinned+injected {}",
+                    self.position,
+                    2 * pinned
+                )));
+            }
+            let cap = self.config.temporal.context;
+            let live_cap = cap - pinned;
+            // Live-region offset of the first injected frame
+            // (position - pinned).
+            let src_start = (self.position - 2 * pinned) % live_cap;
+            let heads = self.config.temporal.num_heads;
+            let head_dim = self.config.temporal.head_dim();
+            let elem_bytes = match self.config.kv_storage {
+                KvStorage::F32 => 4,
+                KvStorage::F16 => 2,
+                KvStorage::Q8 => 1,
+            };
+            let func = self
+                .backend
+                .function("kv_repin")
+                .ok_or_else(|| CudaError::Driver("kernel kv_repin not loaded".into()))?;
+            let mut targets: Vec<(String, usize, usize)> = Vec::new();
+            for layer in 0..self.config.temporal.num_layers {
+                for kv in ["k", "v"] {
+                    let cache = format!("temporal_{kv}_cache.{layer}");
+                    targets.push((cache.clone(), head_dim, elem_bytes));
+                    if self.config.kv_storage == KvStorage::Q8 {
+                        targets.push((kv_scale_name(&cache), 1, 4));
+                    }
+                }
+            }
+            for (name, hd, eb) in &targets {
+                let ptr = self.buffer_ptr(name, 0)?;
+                let total = heads * pinned * hd * eb;
+                let blocks = total.div_ceil(256).clamp(1, 1024) as u32;
+                let cfg = LaunchConfig {
+                    grid_dim: (blocks, 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                let args: Vec<KernelArg> = vec![
+                    KernelArg::Ptr(ptr),
+                    KernelArg::I32(heads as i32),
+                    KernelArg::I32(cap as i32),
+                    KernelArg::I32(*hd as i32),
+                    KernelArg::I32(pinned as i32),
+                    KernelArg::I32(src_start as i32),
+                    KernelArg::I32(*eb as i32),
+                ];
+                let mut builder = self.stream.launch_builder(func);
+                for arg in &args {
+                    match arg {
+                        KernelArg::Ptr(v) => {
+                            builder.arg(v);
+                        }
+                        KernelArg::I32(v) => {
+                            builder.arg(v);
+                        }
+                        KernelArg::F32(v) => {
+                            builder.arg(v);
+                        }
+                    }
+                }
+                // SAFETY: arg order/types match kv_repin in
+                // kernels.rs; pointer is into a buffer owned by
+                // self; single stream ordering; args outlive launch.
+                unsafe {
+                    builder.launch(cfg).map_err(|e| drv("launch kv_repin", e))?;
+                }
+            }
+            self.stream
+                .synchronize()
+                .map_err(|e| drv("synchronize after repin", e))
         }
 
         /// One frame from a pre-aligned [`FrameInput`] (the caller
@@ -2933,7 +3126,11 @@ mod executor {
                 "input_tokens",
                 &input.stream_tokens(),
             )?;
-            let scalars = FrameScalars::for_position(&self.config, self.position);
+            let mut scalars =
+                FrameScalars::for_position_pinned(&self.config, self.position, self.pinned);
+            if let Some(forced) = self.forced_pad_override {
+                scalars.forced_pad = forced;
+            }
             upload_u32(
                 &self.stream,
                 &mut self.buffers,
@@ -3891,17 +4088,21 @@ mod tests {
                 seq_len: 1,
                 start_pos: 0,
                 forced_pad: true,
+                pinned: 0,
             }
         );
         // Position 1 still warmup (acoustic_delay = 2); 2 is not.
         assert!(scalars_at(1).forced_pad);
         assert!(!scalars_at(2).forced_pad);
-        assert_eq!(scalars_at(5).to_array(), [5, 5, 6, 0, 0]);
+        assert_eq!(scalars_at(5).to_array(), [5, 5, 6, 0, 0, 0]);
         // Full ring: position 3000 fills slot 3000, window starts 0.
-        assert_eq!(scalars_at(3000).to_array(), [3000, 3000, 3001, 0, 0]);
+        assert_eq!(scalars_at(3000).to_array(), [3000, 3000, 3001, 0, 0, 0]);
         // Wrap: position 3001 -> slot 0, full window from slot 1.
-        assert_eq!(scalars_at(3001).to_array(), [3001, 0, 3001, 1, 0]);
-        assert_eq!(scalars_at(6002).to_array(), [6002, 0, 3001, 3002 % 3001, 0]);
+        assert_eq!(scalars_at(3001).to_array(), [3001, 0, 3001, 1, 0, 0]);
+        assert_eq!(
+            scalars_at(6002).to_array(),
+            [6002, 0, 3001, 3002 % 3001, 0, 0]
+        );
         // Temporal launches are dynamic; depth launches bake
         // slice-static scalars (slot = slice, seq_len = slice + 1).
         for launch in &plan0.launches {
@@ -3933,9 +4134,9 @@ mod tests {
             })
             .collect();
         assert_eq!(depth_attn, (1..=8).map(|s| (s, 0)).collect::<Vec<_>>());
-        // frame_scalars buffer is in the plan (5 u32 words).
+        // frame_scalars buffer is in the plan (6 u32 words).
         let buf = plan0.buffer(FRAME_SCALARS_BUFFER).unwrap();
-        assert_eq!((buf.elems, buf.bytes()), (5, 20));
+        assert_eq!((buf.elems, buf.bytes()), (6, 24));
         // MOSHI_CUDA_GRAPHS parsing: default on.
         assert!(parse_graphs_env(None));
         assert!(parse_graphs_env(Some("1")));
@@ -3971,6 +4172,78 @@ mod tests {
             QuantKind::Q8_0.matvec_kernel_v2(1),
             "dequant_matvec_q8_0_v2_r1"
         );
+    }
+
+    #[test]
+    fn pinned_scalars_slot_window_and_wrap() {
+        // Stock ring 3001, pinned prefix 116: attended length caps
+        // at 3001 exactly as unpinned (ring geometry / p95 budget
+        // unchanged), live window is 2885, pinned slots never
+        // written by live positions. Mirrors the CPU oracle
+        // (moshi_core kv pinned tests) position for position.
+        let cfg = CudaForwardConfig::stock(QuantKind::Q4_K);
+        let at = |pos: usize| FrameScalars::for_position_pinned(&cfg, pos, 116);
+        assert_eq!(at(0).to_array(), [0, 0, 1, 0, 1, 116]);
+        assert_eq!(at(115).slot, 115);
+        assert_eq!(at(115).seq_len, 116);
+        assert_eq!(at(116).to_array(), [116, 116, 117, 0, 0, 116]);
+        assert_eq!(at(3000).to_array(), [3000, 3000, 3001, 0, 0, 116]);
+        // Wrap: live region wraps to slot 116, oldest live offset 1.
+        assert_eq!(at(3001).to_array(), [3001, 116, 3001, 1, 0, 116]);
+        // >3001 steps / >240 s: position 10116 (116 + 10000 live).
+        let s = at(10_116);
+        assert_eq!(s.seq_len, 3001);
+        assert_eq!(s.slot, 116 + (10_000 % 2885) as u32);
+        assert_eq!(s.start_pos, ((10_001 - 2885) % 2885) as u32);
+        let ring_slot = |t: usize, start: usize| -> usize {
+            if t < 116 {
+                t
+            } else {
+                116 + (start + (t - 116)) % 2885
+            }
+        };
+        for pos in [116usize, 1000, 3000, 3001, 5886, 10_116, 22_500] {
+            let s = at(pos);
+            assert!(s.slot >= 116, "pos {pos} writes pinned slot {}", s.slot);
+            let visited: Vec<usize> = (0..s.seq_len as usize)
+                .map(|t| ring_slot(t, s.start_pos as usize))
+                .collect();
+            assert_eq!(&visited[..116], &(0..116).collect::<Vec<_>>()[..]);
+            let mut live = visited[116..].to_vec();
+            live.sort_unstable();
+            live.dedup();
+            assert_eq!(live.len(), visited.len() - 116, "pos {pos} live dupes");
+            assert!(live.iter().all(|&slot| (116..3001).contains(&slot)));
+            assert_eq!(*visited.last().unwrap(), s.slot as usize);
+        }
+        assert!(crate::kernels::CUDA_COMMON.contains("moshi_ring_slot"));
+        for src in [
+            crate::kernels::DECODE_ATTENTION_CU,
+            crate::kernels::DECODE_ATTENTION_SPLIT_CU,
+            crate::kernels::DECODE_ATTENTION_F16_CU,
+            crate::kernels::DECODE_ATTENTION_Q8_CU,
+        ] {
+            assert!(
+                src.contains("MOSHI_FS_PINNED"),
+                "attn kernel missing pinned"
+            );
+            assert!(src.contains("moshi_ring_slot(t, start_pos, capacity, pinned)"));
+        }
+        assert!(crate::kernels::KV_REPIN_CU.contains("kv_repin"));
+        assert!(ALL_KERNELS.iter().any(|k| k.entry_point == "kv_repin"));
+    }
+
+    #[test]
+    fn step_state_prefix_dialogue_text_pad() {
+        let cfg = CudaForwardConfig::stock(QuantKind::Q4_K);
+        let mut st = StepState::new(&cfg);
+        assert_eq!(st.begin(&[0; 8]).unwrap().text_token, cfg.text_start());
+        st.reset();
+        st.begin_dialogue_after_prefix();
+        let input = st.begin(&[0; 8]).unwrap();
+        assert_eq!(input.text_token, cfg.text_pad_token);
+        assert!(input.own_tokens.iter().all(|&t| t == cfg.audio_pad()));
+        assert_eq!(st.step_idx(), 0);
     }
 
     #[test]

@@ -584,6 +584,9 @@ pub struct StepDiagnostics {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelStepOut {
     pub step: usize,
+    /// Temporal position (RoPE/KV index) this step ran at: dialogue
+    /// step plus any forced prefix frames injected before it.
+    pub position: usize,
     /// Codes embedded this step (generated streams, then user).
     pub input_codes: Vec<u32>,
     /// Text token embedded this step (start token at step 0).
@@ -613,6 +616,11 @@ pub struct MoshiModel<W: WeightSource> {
     /// temporal ring; the depth cache always spans its 8 slices.
     kv_storage: KvStorage,
     aligner: StreamAligner,
+    /// Temporal position counter: dialogue steps + forced prefix
+    /// frames. RoPE/KV indexing uses this, not the dialogue step,
+    /// so a pinned style prefix occupies positions `0..P` and the
+    /// first dialogue frame runs at position `P`.
+    position: usize,
     prev_text_token: u32,
     rng: Rng,
     text_sampling: SamplingParams,
@@ -687,6 +695,7 @@ impl<W: WeightSource> MoshiModel<W> {
                 cfg.acoustic_delay_frames,
                 cfg.audio_pad(),
             ),
+            position: 0,
             prev_text_token: cfg.text_start(),
             rng: Rng::new(seed),
             text_sampling: SamplingParams {
@@ -714,6 +723,29 @@ impl<W: WeightSource> MoshiModel<W> {
 
     pub fn step_idx(&self) -> usize {
         self.aligner.step_idx()
+    }
+
+    /// Temporal position the next step (dialogue or forced) runs at.
+    pub fn position(&self) -> usize {
+        self.position
+    }
+
+    /// Reserve `n` pinned prefix slots in the temporal KV ring
+    /// (style conditioning; see [`KvRingCache::set_pinned`]). Call
+    /// after `reset`, before the prefix `step_forced` frames.
+    pub fn set_pinned_prefix(&mut self, n: usize) {
+        self.temporal_kv.set_pinned(n);
+    }
+
+    pub fn pinned_prefix(&self) -> usize {
+        self.temporal_kv.pinned()
+    }
+
+    /// Mid-session switch repin: copy the last `pinned_prefix`
+    /// forced frames' KV over the pinned slots (see
+    /// [`KvRingCache::repin_last`]).
+    pub fn repin_prefix(&mut self) {
+        self.temporal_kv.repin_last();
     }
 
     /// Bytes allocated by the temporal KV cache so far (lazy).
@@ -748,6 +780,7 @@ impl<W: WeightSource> MoshiModel<W> {
     pub fn reset(&mut self, seed: u64) {
         self.temporal_kv.clear();
         self.aligner.reset();
+        self.position = 0;
         self.prev_text_token = self.cfg.text_start();
         self.rng = Rng::new(seed);
     }
@@ -771,6 +804,7 @@ impl<W: WeightSource> MoshiModel<W> {
             )));
         }
         let step = self.aligner.step_idx();
+        let position = self.position;
         let input_codes = self.aligner.begin_step(user_tokens);
         let input_text_token = self.prev_text_token;
 
@@ -787,7 +821,7 @@ impl<W: WeightSource> MoshiModel<W> {
                 &x,
                 &mut self.temporal_kv,
                 layer,
-                step,
+                position,
                 true,
             )?;
         }
@@ -843,9 +877,11 @@ impl<W: WeightSource> MoshiModel<W> {
         // 5. Timeline write-back + emittable frame.
         let aligned_audio_tokens = self.aligner.finish_step(&audio_tokens);
         self.prev_text_token = text_token;
+        self.position += 1;
 
         Ok(ModelStepOut {
             step,
+            position,
             input_codes,
             input_text_token,
             text_token,
@@ -861,6 +897,78 @@ impl<W: WeightSource> MoshiModel<W> {
                 depth_argmaxes,
             },
         })
+    }
+
+    /// One forced prefix frame (style conditioning): embed exactly
+    /// `text_token` + `own_tokens` + `user_tokens` (the 17-stream
+    /// sum, no delay aligner) and run the temporal transformer so
+    /// the frame's K/V lands in the ring (pinned slots for the
+    /// initial prefix, live slots for a switch injection). No text
+    /// or audio sampling, no depformer (its KV is per-frame and
+    /// stateless across frames), no aligner advance: dialogue step
+    /// counting, delay lines and emittable-frame timing are exactly
+    /// as if the prefix were not there, only temporal positions
+    /// shift by the prefix length. The next dialogue step embeds
+    /// the text pad as its input text token (the prefix's last
+    /// frames are delimiters; training dialogue resumes from its
+    /// own alignment, whose first text token is pad until speech).
+    ///
+    /// Note the CUDA forward's forced frames run the full frame
+    /// (depformer + sampling, output discarded) because its launch
+    /// plan/graph is whole-frame; the temporal KV written is the
+    /// same, but RNG consumption differs between backends when a
+    /// style prefix is used.
+    pub fn step_forced(
+        &mut self,
+        text_token: u32,
+        own_tokens: &[u32],
+        user_tokens: &[u32],
+    ) -> Result<usize> {
+        let cfg = self.cfg;
+        let cb = cfg.audio_codebooks;
+        if own_tokens.len() != cb || user_tokens.len() != cb {
+            return Err(ModelError::Invalid(format!(
+                "forced own/user len {}/{} != codebooks {cb}",
+                own_tokens.len(),
+                user_tokens.len()
+            )));
+        }
+        if text_token as usize >= cfg.text_in_vocab {
+            return Err(ModelError::Invalid(format!(
+                "forced text token {text_token} >= text_in_vocab {}",
+                cfg.text_in_vocab
+            )));
+        }
+        if let Some(&t) = own_tokens
+            .iter()
+            .chain(user_tokens)
+            .find(|&&t| t as usize >= cfg.audio_vocab)
+        {
+            return Err(ModelError::Invalid(format!(
+                "forced audio token {t} >= audio_vocab {}",
+                cfg.audio_vocab
+            )));
+        }
+        let position = self.position;
+        let mut codes = Vec::with_capacity(2 * cb);
+        codes.extend_from_slice(own_tokens);
+        codes.extend_from_slice(user_tokens);
+        let mut x = embed_sum(&self.weights, &cfg, text_token, &codes)?;
+        for layer in 0..cfg.temporal.num_layers {
+            x = block_forward(
+                &self.weights,
+                &format!("transformer.layers.{layer}"),
+                &cfg.temporal,
+                &x,
+                &mut self.temporal_kv,
+                layer,
+                position,
+                true,
+            )?;
+        }
+        self.position += 1;
+        self.prev_text_token = cfg.text_pad();
+        Ok(position)
     }
 }
 
@@ -1066,5 +1174,54 @@ mod tests {
         let mut m = MoshiModel::new(small_cfg(), SyntheticWeights { seed: 1 }, 1);
         assert!(m.step(&[0; 4]).is_err());
         assert!(m.step(&[2049; 8]).is_err());
+    }
+
+    #[test]
+    fn forced_prefix_shifts_position_not_dialogue_step() {
+        let cfg = small_cfg();
+        let mut m = MoshiModel::new(cfg, SyntheticWeights { seed: 7 }, 42);
+        m.set_sampling(SamplingParams::greedy(), SamplingParams::greedy());
+        m.set_pinned_prefix(4);
+        for i in 0..4 {
+            let pos = m.step_forced(100 + i, &[2048; 8], &[7; 8]).unwrap();
+            assert_eq!(pos, i as usize);
+        }
+        assert_eq!(m.position(), 4);
+        assert_eq!(m.step_idx(), 0);
+        assert_eq!(m.pinned_prefix(), 4);
+        // First dialogue step: position 4, dialogue step 0, input
+        // text is the pad (not start, not a sampled prefix token),
+        // delay line behaves as a fresh session.
+        let out = m.step(&[2048; 8]).unwrap();
+        assert_eq!((out.step, out.position), (0, 4));
+        assert_eq!(out.input_text_token, cfg.text_pad());
+        assert!(out.aligned_audio_tokens.is_none());
+        let out = m.step(&[2048; 8]).unwrap();
+        assert_eq!((out.step, out.position), (1, 5));
+        // Switch: inject 4 forced frames, repin, dialogue continues.
+        for i in 0..4 {
+            m.step_forced(200 + i, &[2048; 8], &[9; 8]).unwrap();
+        }
+        m.repin_prefix();
+        let out = m.step(&[2048; 8]).unwrap();
+        assert_eq!((out.step, out.position), (2, 10));
+        assert_eq!(out.input_text_token, cfg.text_pad());
+        // Reset drops pinning and positions.
+        m.reset(42);
+        assert_eq!(m.pinned_prefix(), 0);
+        assert_eq!(m.position(), 0);
+        let out = m.step(&[2048; 8]).unwrap();
+        assert_eq!((out.step, out.position), (0, 0));
+        assert_eq!(out.input_text_token, cfg.text_start());
+    }
+
+    #[test]
+    fn step_forced_rejects_bad_tokens() {
+        let cfg = small_cfg();
+        let mut m = MoshiModel::new(cfg, SyntheticWeights { seed: 7 }, 42);
+        assert!(m.step_forced(32001, &[2048; 8], &[0; 8]).is_err());
+        assert!(m.step_forced(0, &[2049; 8], &[0; 8]).is_err());
+        assert!(m.step_forced(0, &[0; 4], &[0; 8]).is_err());
+        assert_eq!(m.position(), 0);
     }
 }

@@ -60,6 +60,30 @@ pub const CUDA_COMMON: &str = r#"
 #define MOSHI_FS_SEQ_LEN 2
 #define MOSHI_FS_START_POS 3
 #define MOSHI_FS_FORCED_PAD 4
+#define MOSHI_FS_PINNED 5
+
+// Ring slot for logical attention index `t` (0 = oldest attended).
+// Pinned prefix (style conditioning): indices `t < pinned` are the
+// pinned slots `0..pinned`, never overwritten; the rest ring through
+// the live region `pinned..capacity`, with `start_pos` the live
+// region's oldest offset (0-based within the region). `pinned == 0`
+// is the historical mapping. The subtract-once form is exact because
+// `start_pos < live_cap` and `t - pinned < live_cap` (seq_len <=
+// capacity), so the sum is `< 2 * live_cap`. Mirrors
+// `moshi_core::kv::KvRingCache::slot_for` / `iter` ordering.
+__device__ __forceinline__ int moshi_ring_slot(int t, int start_pos,
+                                               int capacity, int pinned) {
+    if (pinned == 0) {
+        int slot = start_pos + t;
+        if (slot >= capacity) slot -= capacity;
+        return slot;
+    }
+    if (t < pinned) return t;
+    int live_cap = capacity - pinned;
+    int u = start_pos + (t - pinned);
+    if (u >= live_cap) u -= live_cap;
+    return pinned + u;
+}
 
 __device__ __forceinline__ float moshi_f16_to_f32(unsigned short h) {
     unsigned sign = (h >> 15) & 1u;
@@ -565,9 +589,11 @@ extern "C" __global__ void decode_attention(const float* q,
                                             int start_pos, float scale,
                                             const unsigned int* frame_scalars,
                                             int dynamic) {
+    int pinned = 0;
     if (dynamic) {
         seq_len = (int)frame_scalars[MOSHI_FS_SEQ_LEN];
         start_pos = (int)frame_scalars[MOSHI_FS_START_POS];
+        pinned = (int)frame_scalars[MOSHI_FS_PINNED];
     }
     int head = blockIdx.x;
     if (head >= num_heads) return;
@@ -586,7 +612,7 @@ extern "C" __global__ void decode_attention(const float* q,
     const float* vh = v_cache + (size_t)head * capacity * head_dim;
     __shared__ float partial[128];
     for (int t = 0; t < seq_len; t++) {
-        int slot = (start_pos + t) % capacity;
+        int slot = moshi_ring_slot(t, start_pos, capacity, pinned);
         const float* kt = kh + (size_t)slot * head_dim;
         const float* vt = vh + (size_t)slot * head_dim;
         float dot = 0.0f;
@@ -638,9 +664,11 @@ extern "C" __global__ void decode_attention_split(
         float* out, float* partials, int num_heads, int head_dim,
         int capacity, int seq_len, int start_pos, float scale,
         int splits, const unsigned int* frame_scalars, int dynamic) {
+    int pinned = 0;
     if (dynamic) {
         seq_len = (int)frame_scalars[MOSHI_FS_SEQ_LEN];
         start_pos = (int)frame_scalars[MOSHI_FS_START_POS];
+        pinned = (int)frame_scalars[MOSHI_FS_PINNED];
     }
     int head = blockIdx.x / splits;
     int split = blockIdx.x % splits;
@@ -672,8 +700,7 @@ extern "C" __global__ void decode_attention_split(
     int t0 = split * chunk;
     int t1 = min(seq_len, t0 + chunk);
     for (int t = t0 + warp; t < t1; t += 8) {
-        int slot = start_pos + t;
-        if (slot >= capacity) slot -= capacity;
+        int slot = moshi_ring_slot(t, start_pos, capacity, pinned);
         const float* kt = kh + (size_t)slot * head_dim;
         const float* vt = vh + (size_t)slot * head_dim;
         float dot = 0.0f;
@@ -1075,9 +1102,11 @@ extern "C" __global__ void decode_attention_f16(const float* q,
                                                 float scale,
                                                 const unsigned int* frame_scalars,
                                                 int dynamic) {
+    int pinned = 0;
     if (dynamic) {
         seq_len = (int)frame_scalars[MOSHI_FS_SEQ_LEN];
         start_pos = (int)frame_scalars[MOSHI_FS_START_POS];
+        pinned = (int)frame_scalars[MOSHI_FS_PINNED];
     }
     int head = blockIdx.x;
     if (head >= num_heads) return;
@@ -1096,7 +1125,7 @@ extern "C" __global__ void decode_attention_f16(const float* q,
     const unsigned short* vh = v_cache + (size_t)head * capacity * head_dim;
     __shared__ float partial[128];
     for (int t = 0; t < seq_len; t++) {
-        int slot = (start_pos + t) % capacity;
+        int slot = moshi_ring_slot(t, start_pos, capacity, pinned);
         const unsigned short* kt = kh + (size_t)slot * head_dim;
         const unsigned short* vt = vh + (size_t)slot * head_dim;
         float dot = 0.0f;
@@ -1153,9 +1182,11 @@ extern "C" __global__ void decode_attention_q8(const float* q,
                                                float scale,
                                                const unsigned int* frame_scalars,
                                                int dynamic) {
+    int pinned = 0;
     if (dynamic) {
         seq_len = (int)frame_scalars[MOSHI_FS_SEQ_LEN];
         start_pos = (int)frame_scalars[MOSHI_FS_START_POS];
+        pinned = (int)frame_scalars[MOSHI_FS_PINNED];
     }
     int head = blockIdx.x;
     if (head >= num_heads) return;
@@ -1176,7 +1207,7 @@ extern "C" __global__ void decode_attention_q8(const float* q,
     const float* vsh = v_scale + (size_t)head * capacity;
     __shared__ float partial[128];
     for (int t = 0; t < seq_len; t++) {
-        int slot = (start_pos + t) % capacity;
+        int slot = moshi_ring_slot(t, start_pos, capacity, pinned);
         const signed char* kt = kh + (size_t)slot * head_dim;
         const signed char* vt = vh + (size_t)slot * head_dim;
         float dot = 0.0f;
@@ -1434,6 +1465,40 @@ extern "C" __global__ void sample_topk(const float* logits, float* scratch,
 }
 "#;
 
+/// Style-switch repin copy: overwrite pinned slots `0..pinned` of one
+/// KV cache buffer with the most recent `pinned` live frames. Cache
+/// layout `[num_heads, capacity, head_dim]` of `elem_bytes`-wide
+/// elements (f32/f16/q8 payloads; the q8 scale buffers repin with
+/// head_dim = 1, elem_bytes = 4). The injected prefix frames are the
+/// last `pinned` positions, whose live-region offsets start at
+/// `src_start` (wrapping within the live region). Byte copy, one
+/// thread per byte strided over the whole destination: switch-time
+/// only (~120 MB at stock shape), never on the per-frame path, and
+/// not part of the captured graph.
+pub const KV_REPIN_CU: &str = r#"
+extern "C" __global__ void kv_repin(unsigned char* cache, int num_heads,
+                                    int capacity, int head_dim,
+                                    int pinned, int src_start,
+                                    int elem_bytes) {
+    int live_cap = capacity - pinned;
+    int row_bytes = head_dim * elem_bytes;
+    long long total = (long long)num_heads * pinned * row_bytes;
+    for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+         i < total; i += (long long)gridDim.x * blockDim.x) {
+        int byte_in_row = (int)(i % row_bytes);
+        long long row = i / row_bytes;          // head * pinned + dst slot
+        int dst_slot = (int)(row % pinned);
+        int head = (int)(row / pinned);
+        int u = src_start + dst_slot;
+        if (u >= live_cap) u -= live_cap;
+        int src_slot = pinned + u;
+        size_t dst = ((size_t)head * capacity + dst_slot) * row_bytes + byte_in_row;
+        size_t src = ((size_t)head * capacity + src_slot) * row_bytes + byte_in_row;
+        cache[dst] = cache[src];
+    }
+}
+"#;
+
 /// Every kernel source (without [`CUDA_COMMON`]; see [`module_source`]).
 pub const ALL_KERNELS: &[KernelSource] = &[
     KernelSource {
@@ -1564,6 +1629,11 @@ pub const ALL_KERNELS: &[KernelSource] = &[
         name: "embed_gather_q8",
         entry_point: "embed_gather_q8",
         source: EMBED_GATHER_Q8_CU,
+    },
+    KernelSource {
+        name: "kv_repin",
+        entry_point: "kv_repin",
+        source: KV_REPIN_CU,
     },
     KernelSource {
         name: "sample_topk",

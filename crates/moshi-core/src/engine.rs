@@ -206,6 +206,11 @@ impl TinyDuplexEngine {
         self.model.step_idx()
     }
 
+    /// Temporal position incl. forced prefix frames.
+    pub fn temporal_position(&self) -> usize {
+        self.model.position()
+    }
+
     /// Set sampling parameters for text + audio token sampling.
     pub fn set_sampling(&mut self, temperature: f32, top_k: usize) {
         self.sampling.temperature = temperature.clamp(0.0, 2.0);
@@ -215,6 +220,31 @@ impl TinyDuplexEngine {
 
     pub fn sampling(&self) -> SamplingParams {
         self.sampling
+    }
+
+    /// Style-prefix plumbing for the tiny engine (synthetic codes,
+    /// labelled as such by the server): reserve pinned slots, inject
+    /// forced prefix frames, repin on switch. Same model calls the
+    /// real CPU engine makes.
+    pub fn set_pinned_prefix(&mut self, n: usize) {
+        self.model.set_pinned_prefix(n);
+    }
+
+    pub fn pinned_prefix(&self) -> usize {
+        self.model.pinned_prefix()
+    }
+
+    pub fn step_forced(
+        &mut self,
+        text_token: u32,
+        own_tokens: &[u32],
+        user_tokens: &[u32],
+    ) -> Result<usize, crate::model::ModelError> {
+        self.model.step_forced(text_token, own_tokens, user_tokens)
+    }
+
+    pub fn repin_prefix(&mut self) {
+        self.model.repin_prefix();
     }
 
     /// Stub user tokenization (NOT Mimi): per-codebook energy /

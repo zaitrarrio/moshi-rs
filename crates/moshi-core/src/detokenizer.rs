@@ -34,11 +34,14 @@
 //!   not monologue text.
 //! * `<unk>` and any id beyond the model pad render as U+FFFD.
 //!
-//! Limits, stated plainly: **no encoder** (text -> ids needs the
-//! unigram Viterbi search; nothing here does that), no normalizer
-//! (the real file's normalizer is `identity` anyway), scores are
-//! parsed but unused, and USER_DEFINED pieces (none in this model)
-//! render as their literal text.
+//! Limits, stated plainly: the encoder ([`Detokenizer::encode`]) is
+//! the unigram Viterbi search over piece scores with byte fallback,
+//! added for style-descriptor prefix tokens; it assumes the real
+//! file's `identity` normalizer plus SentencePiece's dummy-prefix /
+//! whitespace-escape conventions, and does not reproduce
+//! SentencePiece's exact unknown-piece penalty or
+//! extra-whitespace removal. USER_DEFINED pieces (none in this
+//! model) render as their literal text and encode as single pieces.
 
 use thiserror::Error;
 
@@ -213,12 +216,98 @@ impl Detokenizer {
     }
 
     /// Id of a piece by exact text (test/fixture lookup; linear scan,
-    /// not a hot path — there is no encoder here).
+    /// not a hot path).
     pub fn id_of(&self, text: &str) -> Option<u32> {
         self.pieces
             .iter()
             .position(|p| p.text == text)
             .map(|i| i as u32)
+    }
+
+    /// Encode text to piece ids: unigram Viterbi (max total piece
+    /// score) over `\u{2581}`-escaped text with a dummy prefix,
+    /// byte-fallback pieces for characters no piece covers. This is
+    /// the serving half of style-descriptor conditioning: the
+    /// trainer tokenizes the same descriptor with SentencePiece, so
+    /// the ids must match its segmentation — same model file, same
+    /// scores, same optimum (ties broken toward the longer piece,
+    /// then the lower id). No BOS/EOS is added (Moshi's text stream
+    /// carries its own start/pad conventions).
+    pub fn encode(&self, text: &str) -> Vec<u32> {
+        if text.is_empty() {
+            return Vec::new();
+        }
+        let normalized: String = std::iter::once('\u{2581}')
+            .chain(text.chars().map(|c| if c == ' ' { '\u{2581}' } else { c }))
+            .collect();
+        // Candidate pieces by first char (normal + user-defined only;
+        // control/byte/unk pieces never match literal text).
+        let mut by_first: std::collections::HashMap<char, Vec<u32>> =
+            std::collections::HashMap::new();
+        for (id, piece) in self.pieces.iter().enumerate() {
+            if matches!(piece.ty, PieceType::Normal | PieceType::UserDefined) {
+                if let Some(first) = piece.text.chars().next() {
+                    by_first.entry(first).or_default().push(id as u32);
+                }
+            }
+        }
+        let byte_id = |b: u8| -> Option<u32> { self.id_of(&format!("<0x{b:02X}>")) };
+        // DP over byte offsets at char boundaries.
+        let n = normalized.len();
+        let mut best = vec![f32::NEG_INFINITY; n + 1];
+        let mut prev: Vec<Option<(usize, Vec<u32>)>> = vec![None; n + 1];
+        best[0] = 0.0;
+        for (pos, ch) in normalized.char_indices() {
+            if best[pos] == f32::NEG_INFINITY {
+                continue;
+            }
+            let rest = &normalized[pos..];
+            let mut matched = false;
+            if let Some(cands) = by_first.get(&ch) {
+                for &id in cands {
+                    let piece = &self.pieces[id as usize];
+                    if rest.starts_with(&piece.text) {
+                        matched = true;
+                        let end = pos + piece.text.len();
+                        let score = best[pos] + piece.score;
+                        // Tie-break: longer piece (later end reached
+                        // from an earlier pos is handled by DP order);
+                        // here prefer strictly better, keep first.
+                        if score > best[end] {
+                            best[end] = score;
+                            prev[end] = Some((pos, vec![id]));
+                        }
+                    }
+                }
+            }
+            if !matched {
+                // Byte fallback for this char (or <unk> if the model
+                // has no byte pieces), with a stiff penalty so any
+                // real segmentation wins.
+                let end = pos + ch.len_utf8();
+                let mut buf = [0u8; 4];
+                let bytes = ch.encode_utf8(&mut buf).as_bytes();
+                let ids: Vec<u32> = bytes.iter().map(|&b| byte_id(b).unwrap_or(0)).collect();
+                let score = best[pos] - 20.0 * bytes.len() as f32;
+                if score > best[end] {
+                    best[end] = score;
+                    prev[end] = Some((pos, ids));
+                }
+            }
+        }
+        let mut out: Vec<u32> = Vec::new();
+        let mut pos = n;
+        while pos > 0 {
+            match &prev[pos] {
+                Some((p, ids)) => {
+                    out.extend(ids.iter().rev());
+                    pos = *p;
+                }
+                None => break, // unreachable: byte fallback always advances
+            }
+        }
+        out.reverse();
+        out
     }
 
     /// Decode a full id sequence. One leading space (from the first
@@ -436,6 +525,17 @@ mod tests {
         assert_eq!(d.decode(&[0]), "\u{fffd}");
         assert_eq!(d.decode(&[999]), "\u{fffd}");
         assert_eq!(d.decode(&[]), "");
+    }
+
+    #[test]
+    fn encode_unigram_viterbi_and_byte_fallback() {
+        let d = synthetic();
+        assert_eq!(d.encode("Hello world."), vec![6, 7, 8]);
+        assert_eq!(d.encode(""), Vec::<u32>::new());
+        // é has no normal piece: dummy-prefix piece + byte fallback.
+        assert_eq!(d.encode("\u{e9}"), vec![9, 4, 5]);
+        // Round-trip through decode.
+        assert_eq!(d.decode(&d.encode("Hello world.")), "Hello world.");
     }
 
     #[test]

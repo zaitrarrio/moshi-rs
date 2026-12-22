@@ -52,6 +52,7 @@
 //! shard manifest's per-shard SHA-256). Produce a shard directory
 //! from the Q8 GGUF with `moshi-cli convert-q4k`.
 
+pub mod style;
 pub mod ws;
 
 use moshi_core::detokenizer::{Detokenizer, StreamingDetokenizer};
@@ -135,6 +136,14 @@ pub struct Config {
     /// Requires `MOSHI_BACKEND=cuda` and the `cuda` feature;
     /// transformer + RVQ remain CPU either way.
     pub mimi_gpu: bool,
+    /// Style asset directory (`MOSHI_STYLE_DIR`): marker code cache
+    /// and exemplar WAV/JSON bank (see [`style`]). `None` means
+    /// live-encode silence/marker, text-only prefixes (labelled).
+    pub style_dir: Option<PathBuf>,
+    /// Operator assertion that served weights are LoRA-trained for
+    /// style prefix conditioning (`MOSHI_EXPRESSIVE_WEIGHTS=1`).
+    /// Only changes the honesty label in hello/ack events.
+    pub expressive_weights: bool,
 }
 
 impl Config {
@@ -183,6 +192,17 @@ impl Config {
                     .to_ascii_lowercase()
                     .as_str(),
                 "0" | "false" | "no"
+            ),
+            style_dir: std::env::var("MOSHI_STYLE_DIR")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .map(PathBuf::from),
+            expressive_weights: matches!(
+                env_or("MOSHI_EXPRESSIVE_WEIGHTS", "0")
+                    .trim()
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "1" | "true" | "yes"
             ),
         })
     }
@@ -253,6 +273,12 @@ pub struct Metrics {
     pub sessions_total: AtomicU64,
     pub sessions_rejected_busy: AtomicU64,
     pub sessions_rejected_drain: AtomicU64,
+    /// Sessions that requested a style (prefix prefilled + pinned).
+    pub style_sessions: AtomicU64,
+    /// Successful mid-session style switches (seam+prefix+repin).
+    pub style_switches: AtomicU64,
+    /// Style parse/prefill/switch errors reported to the client.
+    pub style_errors: AtomicU64,
     /// Buckets: <=10,25,40,60,80,120,200,500,>500 ms. Per output
     /// frame end-to-end latency: input frame arrival -> audio
     /// frame written (sequential path: same span, since compute
@@ -316,6 +342,9 @@ impl Metrics {
         s += &format!("moshi_frame_ms_sum {}\n", g(&self.frame_ms_sum));
         s += &format!("moshi_frame_ms_count {}\n", cum);
         s += &format!("moshi_decode_dropped_total {}\n", g(&self.decode_dropped));
+        s += &format!("moshi_style_sessions_total {}\n", g(&self.style_sessions));
+        s += &format!("moshi_style_switches_total {}\n", g(&self.style_switches));
+        s += &format!("moshi_style_errors_total {}\n", g(&self.style_errors));
         if let Ok(q) = self.frame_ms_samples.lock() {
             for window in [500usize, 2000] {
                 let start = q.len().saturating_sub(window);
@@ -324,7 +353,11 @@ impl Metrics {
                     continue;
                 }
                 v.sort_unstable();
-                let pct = |p: usize| v[((v.len() * p).div_ceil(100)).saturating_sub(1).min(v.len() - 1)];
+                let pct = |p: usize| {
+                    v[((v.len() * p).div_ceil(100))
+                        .saturating_sub(1)
+                        .min(v.len() - 1)]
+                };
                 s += &format!(
                     "moshi_frame_ms_last{window}_count {}\nmoshi_frame_ms_last{window}_p50 {}\nmoshi_frame_ms_last{window}_p95 {}\nmoshi_frame_ms_last{window}_max {}\n",
                     v.len(),
@@ -1154,6 +1187,330 @@ impl Engine {
     }
 }
 
+/// Process-wide cache of Mimi-encoded prefix codes (silence, marker,
+/// exemplars by id): assets are immutable per deployment, and live
+/// encoding 64+ frames per session would add seconds to connect.
+pub type StyleCodeCache = Mutex<std::collections::HashMap<String, Vec<[u32; 8]>>>;
+
+/// Outcome of a style prefill/switch, reported in hello/ack events.
+#[derive(Debug, Clone)]
+pub struct StyleReport {
+    /// Prefix frames forced (excluding switch seam frames).
+    pub prefix_frames: usize,
+    /// Pinned slots after the operation (0 = unpinned legacy switch).
+    pub pinned_frames: usize,
+    pub descriptor_tokens: usize,
+    /// "wav" | "json" | "missing-text-only" | "synthetic-tiny".
+    pub exemplar_source: &'static str,
+    /// Exemplar asset id actually used (fallback may differ).
+    pub exemplar_id: Option<String>,
+    /// "exact" | "seam-padded" | "exemplar-truncated".
+    pub fit: &'static str,
+    /// Temporal position after the operation.
+    pub position: usize,
+}
+
+fn encode_pcm_frames(
+    enc: &mut CodecEncoder,
+    pcm: &[f32],
+    frames: usize,
+) -> Result<Vec<[u32; 8]>, String> {
+    let mut out = Vec::with_capacity(frames);
+    for f in 0..frames {
+        let start = f * FRAME_SAMPLES;
+        let mut frame = vec![0.0f32; FRAME_SAMPLES];
+        if start < pcm.len() {
+            let end = (start + FRAME_SAMPLES).min(pcm.len());
+            frame[..end - start].copy_from_slice(&pcm[start..end]);
+        }
+        let tokens = enc.encode_frame(&frame)?;
+        let arr: [u32; 8] = tokens
+            .try_into()
+            .map_err(|_| "mimi encode returned != 8 codebooks".to_string())?;
+        out.push(arr);
+    }
+    Ok(out)
+}
+
+impl Engine {
+    /// Temporal position incl. forced prefix frames.
+    pub fn position(&self) -> usize {
+        match self {
+            Engine::Real { model, .. } => model.position(),
+            Engine::Tiny { inner } => inner.temporal_position(),
+            #[cfg(feature = "cuda")]
+            Engine::Cuda { fwd, .. } => fwd.position(),
+        }
+    }
+
+    pub fn pinned_prefix(&self) -> usize {
+        match self {
+            Engine::Real { model, .. } => model.pinned_prefix(),
+            Engine::Tiny { inner } => inner.pinned_prefix(),
+            #[cfg(feature = "cuda")]
+            Engine::Cuda { fwd, .. } => fwd.pinned_prefix(),
+        }
+    }
+
+    fn descriptor_tokens(&self, sel: &style::SessionStyle) -> Result<Vec<u32>, String> {
+        let descriptor = sel.descriptor();
+        match self {
+            Engine::Tiny { .. } => {
+                // Synthetic plumbing only: one hashed token per word
+                // (tiny text vocab 512), labelled in hello/ack.
+                Ok(descriptor
+                    .split_whitespace()
+                    .map(|w| {
+                        let mut h: u32 = 2166136261;
+                        for b in w.bytes() {
+                            h = (h ^ b as u32).wrapping_mul(16777619);
+                        }
+                        4 + h % 500
+                    })
+                    .collect())
+            }
+            Engine::Real { detok, .. } => {
+                detok
+                    .as_ref()
+                    .map(|d| d.encode(&descriptor))
+                    .ok_or_else(|| {
+                        "style conditioning requires tokenizer.model in the model dir \
+                     (descriptor tokenization)"
+                            .to_string()
+                    })
+            }
+            #[cfg(feature = "cuda")]
+            Engine::Cuda { detok, .. } => {
+                detok
+                    .as_ref()
+                    .map(|d| d.encode(&descriptor))
+                    .ok_or_else(|| {
+                        "style conditioning requires tokenizer.model in the model dir \
+                     (descriptor tokenization)"
+                            .to_string()
+                    })
+            }
+        }
+    }
+
+    /// Silence/marker/exemplar codes for a style selection, from
+    /// assets or live Mimi encoding (cached). Encoder state is
+    /// reset afterwards so live user encoding starts clean.
+    fn prefix_codes(
+        &mut self,
+        sel: &style::SessionStyle,
+        assets: &style::StyleAssets,
+        cache: &StyleCodeCache,
+    ) -> Result<(style::PrefixCodes, Option<String>), String> {
+        if matches!(self, Engine::Tiny { .. }) {
+            // Synthetic codes, labelled: silence = audio pad (255 in
+            // tiny vocab), marker/exemplar distinct constants.
+            return Ok((
+                style::PrefixCodes {
+                    silence: vec![[255; 8]],
+                    marker: vec![[100; 8]],
+                    exemplar: Some(vec![[50 + sel.intensity as u32 * 10; 8]; 8]),
+                    exemplar_source: "synthetic-tiny",
+                },
+                Some(sel.exemplar_id()),
+            ));
+        }
+        // Exemplar lookup with trainer fallback chain (exact, then
+        // same style at I1).
+        let exact = sel.exemplar_id();
+        let fallback = format!("{}__{}__i1", sel.style, sel.language);
+        let mut exemplar: Option<Vec<[u32; 8]>> = None;
+        let mut exemplar_source = "missing-text-only";
+        let mut exemplar_id: Option<String> = None;
+        for cand in [&exact, &fallback] {
+            if let Some(codes) = assets.exemplar_json(cand)? {
+                exemplar = Some(codes);
+                exemplar_source = "json";
+                exemplar_id = Some(cand.clone());
+                break;
+            }
+            if let Some(wav) = assets.exemplar_wav(cand) {
+                let cached = cache.lock().unwrap().get(cand).cloned();
+                let codes = match cached {
+                    Some(c) => c,
+                    None => {
+                        let pcm = style::read_wav_pcm16_24k(&wav)?;
+                        let frames = (pcm.len() / FRAME_SAMPLES).min(style::MAX_EXEMPLAR_FRAMES);
+                        if frames == 0 {
+                            return Err(format!(
+                                "exemplar {} shorter than one 80 ms frame",
+                                wav.display()
+                            ));
+                        }
+                        let enc = match self {
+                            Engine::Real { enc, .. } => enc,
+                            #[cfg(feature = "cuda")]
+                            Engine::Cuda { enc, .. } => enc,
+                            Engine::Tiny { .. } => unreachable!(),
+                        };
+                        let codes = encode_pcm_frames(enc, &pcm, frames);
+                        enc.reset();
+                        let codes = codes?;
+                        cache.lock().unwrap().insert(cand.clone(), codes.clone());
+                        codes
+                    }
+                };
+                exemplar = Some(codes);
+                exemplar_source = "wav";
+                exemplar_id = Some(cand.clone());
+                break;
+            }
+        }
+        // Silence/marker: trainer cache asset, else live encode.
+        let (silence, marker) = match assets.marker_codes()? {
+            Some(pair) => pair,
+            None => {
+                let cached = {
+                    let c = cache.lock().unwrap();
+                    (c.get("silence").cloned(), c.get("marker").cloned())
+                };
+                match cached {
+                    (Some(s), Some(m)) => (s, m),
+                    _ => {
+                        let frames = style::MAX_EXEMPLAR_FRAMES;
+                        let enc = match self {
+                            Engine::Real { enc, .. } => enc,
+                            #[cfg(feature = "cuda")]
+                            Engine::Cuda { enc, .. } => enc,
+                            Engine::Tiny { .. } => unreachable!(),
+                        };
+                        let silence = encode_pcm_frames(enc, &style::silence_pcm(frames), frames);
+                        enc.reset();
+                        let silence = silence?;
+                        let marker = encode_pcm_frames(enc, &style::marker_pcm(frames), frames);
+                        enc.reset();
+                        let marker = marker?;
+                        let mut c = cache.lock().unwrap();
+                        c.insert("silence".into(), silence.clone());
+                        c.insert("marker".into(), marker.clone());
+                        (silence, marker)
+                    }
+                }
+            }
+        };
+        Ok((
+            style::PrefixCodes {
+                silence,
+                marker,
+                exemplar,
+                exemplar_source,
+            },
+            exemplar_id,
+        ))
+    }
+
+    fn step_forced_frame(&mut self, frame: &style::PrefixFrame) -> Result<(), String> {
+        match self {
+            Engine::Real { model, .. } => model
+                .step_forced(frame.text, &frame.own, &frame.user)
+                .map(|_| ())
+                .map_err(|e| e.to_string()),
+            Engine::Tiny { inner } => inner
+                .step_forced(frame.text, &frame.own, &frame.user)
+                .map(|_| ())
+                .map_err(|e| e.to_string()),
+            #[cfg(feature = "cuda")]
+            Engine::Cuda { fwd, .. } => fwd
+                .step_forced(&moshi_backend_cuda::forward::FrameInput {
+                    text_token: frame.text,
+                    own_tokens: frame.own.to_vec(),
+                    user_tokens: frame.user.to_vec(),
+                })
+                .map(|_| ())
+                .map_err(|e| e.to_string()),
+        }
+    }
+
+    /// Apply a style selection.
+    ///
+    /// `initial = true` (session start, position 0): build the
+    /// prefix, reserve its length as pinned slots, force it.
+    /// `initial = false` (mid-session switch): force 2 seam frames
+    /// and the new prefix fitted to the pinned length, then repin
+    /// so the new style survives ring wrap. In a legacy (unpinned)
+    /// session a switch still injects seam+prefix, unpinned — it
+    /// evicts after ~240 s and the ack says so (`pinned_frames: 0`).
+    ///
+    /// Blocking: a full frame step per prefix frame (~116 max).
+    /// The session loop stalls audio processing for the duration;
+    /// the drop policy resyncs afterwards. Documented in
+    /// docs/STYLE-API.md.
+    pub fn apply_style(
+        &mut self,
+        sel: &style::SessionStyle,
+        assets: &style::StyleAssets,
+        cache: &StyleCodeCache,
+        initial: bool,
+    ) -> Result<StyleReport, String> {
+        let descriptor_tokens = self.descriptor_tokens(sel)?;
+        let (codes, exemplar_id) = self.prefix_codes(sel, assets, cache)?;
+        let frames = style::build_prefix(&descriptor_tokens, &codes)?;
+        let pinned_before = self.pinned_prefix();
+        let (frames, fit) = if initial {
+            if self.position() != 0 {
+                return Err("initial style prefill must run at position 0".into());
+            }
+            // Ring must leave at least one live slot.
+            let ring = match self {
+                Engine::Real { model, .. } => model.kv_window(),
+                Engine::Tiny { inner } => inner.config().temporal.context + 1,
+                #[cfg(feature = "cuda")]
+                Engine::Cuda { fwd, .. } => fwd.config().temporal.context,
+            };
+            if frames.len() >= ring {
+                return Err(format!(
+                    "prefix {} frames does not fit KV ring {ring} (raise MOSHI_KV_WINDOW)",
+                    frames.len()
+                ));
+            }
+            match self {
+                Engine::Real { model, .. } => model.set_pinned_prefix(frames.len()),
+                Engine::Tiny { inner } => inner.set_pinned_prefix(frames.len()),
+                #[cfg(feature = "cuda")]
+                Engine::Cuda { fwd, .. } => fwd
+                    .set_pinned_prefix(frames.len())
+                    .map_err(|e| e.to_string())?,
+            }
+            (frames, "exact")
+        } else if pinned_before > 0 {
+            style::fit_prefix_len(frames, &codes, pinned_before)
+        } else {
+            (frames, "exact")
+        };
+        if !initial {
+            for frame in style::seam_frames(&codes) {
+                self.step_forced_frame(&frame)?;
+            }
+        }
+        let prefix_frames = frames.len();
+        for frame in &frames {
+            self.step_forced_frame(frame)?;
+        }
+        if !initial && pinned_before > 0 {
+            match self {
+                Engine::Real { model, .. } => model.repin_prefix(),
+                Engine::Tiny { inner } => inner.repin_prefix(),
+                #[cfg(feature = "cuda")]
+                Engine::Cuda { fwd, .. } => fwd.repin_prefix().map_err(|e| e.to_string())?,
+            }
+        }
+        Ok(StyleReport {
+            prefix_frames,
+            pinned_frames: self.pinned_prefix(),
+            descriptor_tokens: descriptor_tokens.len(),
+            exemplar_source: codes.exemplar_source,
+            exemplar_id,
+            fit,
+            position: self.position(),
+        })
+    }
+}
+
 /// Output of [`Engine::step`]: text side plus the delay-aligned
 /// audio tokens to decode (`None` = pad silence, no decode call).
 pub struct StepResult {
@@ -1191,6 +1548,8 @@ pub struct Shared {
     pub busy: AtomicBool,
     pub metrics: Arc<Metrics>,
     pub engine_kind: Mutex<&'static str>,
+    /// Cached Mimi-encoded style prefix codes (process-wide).
+    pub style_cache: StyleCodeCache,
 }
 
 pub fn log(event: &str, fields: &[(&str, &str)]) {
@@ -1264,6 +1623,7 @@ pub fn serve(cfg: Config) -> Result<(), String> {
         draining: AtomicBool::new(false),
         busy: AtomicBool::new(false),
         metrics: Arc::new(Metrics::default()),
+        style_cache: Mutex::new(std::collections::HashMap::new()),
     });
     unsafe {
         libc::signal(libc::SIGTERM, on_sigterm as *const () as usize);
@@ -1357,6 +1717,7 @@ fn handle_conn(
      -> Result<(), String> {
         let reason = match code {
             200 => "OK",
+            400 => "Bad Request",
             401 => "Unauthorized",
             404 => "Not Found",
             409 => "Conflict",
@@ -1405,6 +1766,13 @@ fn handle_conn(
                     .fetch_add(1, Ordering::Relaxed);
                 return reply(&mut stream, 503, "text/plain", "draining\n");
             }
+            let session_style = match style::parse_query(&query) {
+                Ok(sel) => sel,
+                Err(e) => {
+                    shared.metrics.style_errors.fetch_add(1, Ordering::Relaxed);
+                    return reply(&mut stream, 400, "text/plain", &format!("{e}\n"));
+                }
+            };
             if shared.busy.swap(true, Ordering::SeqCst) {
                 shared
                     .metrics
@@ -1417,7 +1785,14 @@ fn handle_conn(
                     "session in progress (1/pod)\n",
                 );
             }
-            let result = run_session(&mut stream, &mut reader, &headers, &shared, &engine);
+            let result = run_session(
+                &mut stream,
+                &mut reader,
+                &headers,
+                &shared,
+                &engine,
+                session_style,
+            );
             shared.busy.store(false, Ordering::SeqCst);
             result
         }
@@ -1520,12 +1895,45 @@ fn spawn_decode_worker(
     (tx, done_rx)
 }
 
+/// Honesty label for style conditioning in hello/ack events.
+fn conditioning_label(cfg: &Config, engine_kind: &str) -> &'static str {
+    if engine_kind.starts_with("tiny") {
+        "tiny-synthetic: style plumbing only, not speech"
+    } else if cfg.expressive_weights {
+        "trained-expressive-weights (operator-asserted via MOSHI_EXPRESSIVE_WEIGHTS=1)"
+    } else {
+        "untrained-stock-weights: conditioning plumbing only, no expressive claim"
+    }
+}
+
+fn style_report_json(
+    sel: &style::SessionStyle,
+    report: &StyleReport,
+    cfg: &Config,
+    engine_kind: &str,
+) -> serde_json::Value {
+    let mut v = sel.to_json();
+    v["prefix_frames"] = report.prefix_frames.into();
+    v["pinned_frames"] = report.pinned_frames.into();
+    v["descriptor_tokens"] = report.descriptor_tokens.into();
+    v["exemplar_source"] = report.exemplar_source.into();
+    v["exemplar_id"] = match &report.exemplar_id {
+        Some(id) => id.clone().into(),
+        None => serde_json::Value::Null,
+    };
+    v["fit"] = report.fit.into();
+    v["position"] = report.position.into();
+    v["conditioning"] = conditioning_label(cfg, engine_kind).into();
+    v
+}
+
 fn run_session(
     stream: &mut TcpStream,
     reader: &mut BufReader<TcpStream>,
     headers: &[(String, String)],
     shared: &Arc<Shared>,
     engine: &Arc<Mutex<Engine>>,
+    session_style: Option<style::SessionStyle>,
 ) -> Result<(), String> {
     let key = headers
         .iter()
@@ -1545,6 +1953,51 @@ fn run_session(
     let kind = *shared.engine_kind.lock().unwrap();
     let mut engine = engine.lock().unwrap();
     engine.reset(shared.cfg.seed);
+    // Style prefill (optional): forced hybrid prefix, KV pinned.
+    // Runs before hello so the hello reports the outcome, and
+    // before the drop-policy epoch so prefill stall (a full frame
+    // step per prefix frame) is not charged to live pacing.
+    // Clients should wait for hello before sending mic audio.
+    let style_assets = style::StyleAssets {
+        dir: shared.cfg.style_dir.clone(),
+    };
+    let mut current_style = session_style;
+    let mut style_hello = serde_json::Value::Null;
+    if let Some(sel) = &current_style {
+        let t0 = Instant::now();
+        match engine.apply_style(sel, &style_assets, &shared.style_cache, true) {
+            Ok(report) => {
+                shared
+                    .metrics
+                    .style_sessions
+                    .fetch_add(1, Ordering::Relaxed);
+                log(
+                    "style_prefill",
+                    &[
+                        ("style", &sel.style),
+                        ("intensity", &sel.intensity.to_string()),
+                        ("prefix_frames", &report.prefix_frames.to_string()),
+                        ("pinned_frames", &report.pinned_frames.to_string()),
+                        ("exemplar_source", report.exemplar_source),
+                        ("ms", &t0.elapsed().as_millis().to_string()),
+                    ],
+                );
+                style_hello = style_report_json(sel, &report, &shared.cfg, kind);
+            }
+            Err(e) => {
+                shared.metrics.style_errors.fetch_add(1, Ordering::Relaxed);
+                log("style_prefill_error", &[("error", &e)]);
+                // Explicit style request that cannot be served:
+                // fail the session loudly, never silently unstyled.
+                let writer: SharedWriter =
+                    Arc::new(Mutex::new(stream.try_clone().map_err(|e| e.to_string())?));
+                let ev = serde_json::json!({"type":"style_error","error":e});
+                let _ = write_ws(&writer, ws::OP_TEXT, ev.to_string().as_bytes());
+                let _ = write_ws(&writer, ws::OP_CLOSE, &[]);
+                return Err(format!("style prefill: {e}"));
+            }
+        }
+    }
     // Pipeline: decode(N) on a worker overlaps encode+step(N+1)
     // here. No added frame of latency: the job is enqueued the
     // moment step N returns and the worker starts immediately.
@@ -1573,6 +2026,8 @@ fn run_session(
         "mimi_dec_threads": moshi_mimi::decode_threads(),
         "mimi_spin": moshi_mimi::spin_iterations(),
         "mimi_gpu": shared.cfg.mimi_gpu,
+        "style": style_hello,
+        "styles": style::STYLES,
         "realtime": false,
         "note": "cpu backend is functional, not realtime at 7B; tiny engine is synthetic, not speech"
     });
@@ -1758,7 +2213,82 @@ fn run_session(
                 }
                 frames += 1;
             }
-            _ => {} // text control frames ignored for now
+            ws::OP_TEXT => {
+                // Control messages: {"type":"style_switch",...}.
+                // Switch semantics: 2 seam frames + fresh prefix
+                // fitted to the pinned length + repin, executed
+                // inline between audio frames (audio processing
+                // stalls for the injection, ~a frame step per
+                // prefix frame; drop policy resyncs after). Old
+                // style KV is overwritten in the pinned slots; the
+                // injected frames also remain in the live ring
+                // until they age out. Acked with style_switch_ack;
+                // errors are style_error and the session continues
+                // in the previous style.
+                let text = String::from_utf8_lossy(&frame.payload);
+                match style::parse_control(&text) {
+                    Ok(Some(sel)) => {
+                        let t0 = Instant::now();
+                        match engine.apply_style(&sel, &style_assets, &shared.style_cache, false) {
+                            Ok(report) => {
+                                shared
+                                    .metrics
+                                    .style_switches
+                                    .fetch_add(1, Ordering::Relaxed);
+                                log(
+                                    "style_switch",
+                                    &[
+                                        ("style", &sel.style),
+                                        ("intensity", &sel.intensity.to_string()),
+                                        ("prefix_frames", &report.prefix_frames.to_string()),
+                                        ("pinned_frames", &report.pinned_frames.to_string()),
+                                        ("fit", report.fit),
+                                        ("ms", &t0.elapsed().as_millis().to_string()),
+                                    ],
+                                );
+                                let mut ev = style_report_json(&sel, &report, &shared.cfg, kind);
+                                ev["type"] = "style_switch_ack".into();
+                                ev["dialogue_frames"] = frames.into();
+                                if report.pinned_frames == 0 {
+                                    ev["warning"] = "unpinned: session started without                                         style, injected prefix evicts after ~240 s"
+                                        .into();
+                                }
+                                current_style = Some(sel);
+                                if let Err(e) =
+                                    write_ws(&writer, ws::OP_TEXT, ev.to_string().as_bytes())
+                                {
+                                    end_reason = "write_error";
+                                    fatal = Some(e.to_string());
+                                    break;
+                                }
+                            }
+                            Err(e) => {
+                                shared.metrics.style_errors.fetch_add(1, Ordering::Relaxed);
+                                log("style_switch_error", &[("error", &e)]);
+                                let ev = serde_json::json!({"type":"style_error","error":e});
+                                if let Err(e) =
+                                    write_ws(&writer, ws::OP_TEXT, ev.to_string().as_bytes())
+                                {
+                                    end_reason = "write_error";
+                                    fatal = Some(e.to_string());
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    Ok(None) => {} // other control types ignored
+                    Err(e) => {
+                        shared.metrics.style_errors.fetch_add(1, Ordering::Relaxed);
+                        let ev = serde_json::json!({"type":"style_error","error":e});
+                        if let Err(e) = write_ws(&writer, ws::OP_TEXT, ev.to_string().as_bytes()) {
+                            end_reason = "write_error";
+                            fatal = Some(e.to_string());
+                            break;
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
     }
     // Drain queued decodes before the end event so no audio frame
@@ -1782,7 +2312,8 @@ fn run_session(
         }
     }
     let end = serde_json::json!({"type":"end","reason":end_reason,"frames":frames,
-        "secs": start.elapsed().as_secs()});
+        "secs": start.elapsed().as_secs(),
+        "style": current_style.as_ref().map(|sel| sel.to_json())});
     let _ = write_ws(&writer, ws::OP_TEXT, end.to_string().as_bytes());
     let _ = write_ws(&writer, ws::OP_CLOSE, &[]);
     log(
@@ -1890,6 +2421,8 @@ mod tests {
             shard_verify_sha256: true,
             pipeline: true,
             mimi_gpu: false,
+            style_dir: None,
+            expressive_weights: false,
         };
         assert!(authorized(
             &cfg,
@@ -1917,6 +2450,8 @@ mod tests {
             shard_verify_sha256: true,
             pipeline: true,
             mimi_gpu: false,
+            style_dir: None,
+            expressive_weights: false,
         }
     }
 
@@ -2169,6 +2704,8 @@ mod tests {
             shard_verify_sha256: true,
             pipeline: true,
             mimi_gpu: false,
+            style_dir: None,
+            expressive_weights: false,
         };
         let mut e = Engine::load(&cfg).unwrap();
         assert_eq!(e.kind(), "tiny-synthetic-not-speech");

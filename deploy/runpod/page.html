@@ -1,9 +1,31 @@
 <!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Moshi live test</title><style>body{font-family:system-ui;margin:24px;max-width:720px;background:#111;color:#eee}
 button{font-size:18px;padding:12px 28px;border-radius:10px;border:0;background:#4f7cff;color:#fff}
+button:disabled{background:#444}
+select{font-size:16px;padding:8px;border-radius:8px}
 #log{white-space:pre-wrap;background:#1c1c1c;padding:12px;border-radius:10px;min-height:120px}
 #mono{font-size:20px;line-height:1.5;min-height:90px}</style></head><body>
 <h2>Moshi live test</h2><p>Headphones recommended. English only. Tap connect, allow mic, just talk — interrupt anytime.</p>
+<p><label>Style <select id="style">
+<option value="">none (legacy, no prefix)</option>
+<option value="warm_neutral">warm_neutral</option>
+<option value="cheerful">cheerful</option>
+<option value="playful">playful</option>
+<option value="empathetic">empathetic</option>
+<option value="sad">sad</option>
+<option value="anxious_urgent">anxious_urgent</option>
+<option value="frustrated_firm">frustrated_firm</option>
+<option value="surprised_curious">surprised_curious</option>
+</select></label>
+<label>Intensity <select id="intensity">
+<option value="0">I0</option>
+<option value="1" selected>I1</option>
+<option value="2">I2</option>
+<option value="3">I3</option>
+</select></label>
+<label>Language <select id="language" disabled><option value="en">en</option></select></label>
+<button id="switch" disabled>Switch style</button></p>
+<p id="style-note">Style is conditioning plumbing until expressive-trained weights are served — the hello/ack events state the label. Switching stalls audio briefly while the new prefix is injected.</p>
 <button id="btn">Connect</button> <span id="st">idle</span>
 <p><a href="status.txt">status.txt</a> · <a href="server.log">server.log</a></p>
 <h3>Inner monologue</h3><div id="mono"></div><h3>Log</h3><div id="log"></div>
@@ -12,10 +34,21 @@ button{font-size:18px;padding:12px 28px;border-radius:10px;border:0;background:#
 // never sends to the page server; launch.py writes the full link to pod.json.
 const TOKEN=new URLSearchParams(location.hash.slice(1)).get("token")||"";
 const host=location.hostname.replace("-8999.","-8998.");
-const WS=`wss://${host}/api/chat?token=${encodeURIComponent(TOKEN)}`;
-let ws,ctx,stream,playT=0,framesIn=0,framesOut=0;
+let ws,ctx,stream,playT=0,framesIn=0,framesOut=0,helloSeen=false;
 const log=m=>{document.getElementById('log').textContent+=m+"\n"};
 const st=m=>document.getElementById('st').textContent=m;
+const sel=id=>document.getElementById(id).value;
+function wsUrl(){
+ const q=new URLSearchParams({token:TOKEN});
+ if(sel('style')){q.set('style',sel('style'));q.set('intensity',sel('intensity'));q.set('language',sel('language'))}
+ return `wss://${host}/api/chat?${q}`}
+// Mid-session switch: same pickers, control message instead of reconnect.
+document.getElementById('switch').onclick=()=>{
+ if(!ws||ws.readyState!==1)return;
+ if(!sel('style')){log('pick a style first (none = legacy session, switch would be unpinned)');return}
+ const msg={type:'style_switch',style:sel('style'),intensity:Number(sel('intensity')),language:sel('language')};
+ log('switch -> '+JSON.stringify(msg));st('switching style… (audio stalls during prefix injection)');
+ ws.send(JSON.stringify(msg))};
 document.getElementById('btn').onclick=async()=>{
  if(ws){ws.close();return}
  if(!TOKEN){log('no token: open the link from pod.json (it ends in #token=...)');return}
@@ -31,20 +64,29 @@ document.getElementById('btn').onclick=async()=>{
   registerProcessor('p',P)`;
  await ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([worklet],{type:'application/javascript'})));
  const node=new AudioWorkletNode(ctx,'p');src.connect(node);
- ws=new WebSocket(WS);ws.binaryType='arraybuffer';st('connecting…');
- ws.onopen=()=>{st('connected — talk!');document.getElementById('btn').textContent='Disconnect';playT=ctx.currentTime+0.3};
- node.port.onmessage=e=>{if(ws&&ws.readyState===1){ws.send(e.data);framesOut++}};
+ helloSeen=false;
+ ws=new WebSocket(wsUrl());ws.binaryType='arraybuffer';st(sel('style')?'connecting + style prefill…':'connecting…');
+ ws.onopen=()=>{document.getElementById('btn').textContent='Disconnect';playT=ctx.currentTime+0.3};
+ // Gate mic audio until the hello: style prefill runs before it,
+ // and frames sent during prefill would burst into the drop policy.
+ node.port.onmessage=e=>{if(ws&&ws.readyState===1&&helloSeen){ws.send(e.data);framesOut++}};
  ws.onmessage=e=>{
   if(typeof e.data==='string'){const ev=JSON.parse(e.data);log(e.data);
    if(ev.text!==undefined)document.getElementById('mono').textContent+=ev.text;
-   if(ev.type==='session')log('engine: '+(ev.engine||JSON.stringify(ev)));return}
+   if(ev.type==='session'){helloSeen=true;st('connected — talk!');
+    document.getElementById('switch').disabled=false;
+    log('engine: '+(ev.engine||JSON.stringify(ev)));
+    if(ev.style)log('style: '+JSON.stringify(ev.style))}
+   if(ev.type==='style_switch_ack')st(`style switched: ${ev.style} I${ev.intensity} (pinned ${ev.pinned_frames}) — talk!`);
+   if(ev.type==='style_error')st('style error: '+ev.error);
+   return}
   framesIn++;const p=new Int16Array(e.data);const b=ctx.createBuffer(1,p.length,24000);
   const d=b.getChannelData(0);for(let i=0;i<p.length;i++)d[i]=p[i]/32768;
   const s=ctx.createBufferSource();s.buffer=b;s.connect(ctx.destination);
   playT=Math.max(playT,ctx.currentTime+0.05);s.start(playT);playT+=b.duration;
   if(framesIn%50===0)st(`live — sent ${framesOut} frames, received ${framesIn}`)};
- ws.onclose=()=>{st('closed');document.getElementById('btn').textContent='Connect';ws=null;
+ ws.onclose=()=>{st('closed');document.getElementById('btn').textContent='Connect';
+  document.getElementById('switch').disabled=true;ws=null;helloSeen=false;
   if(stream)stream.getTracks().forEach(t=>t.stop())};
  ws.onerror=()=>log('ws error (server may still be loading — check status.txt, retry)')};
 </script></body></html>
-
