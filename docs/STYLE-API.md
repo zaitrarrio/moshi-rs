@@ -127,8 +127,10 @@ Identical to the trainer's `prefix_conditioning/codes.py` splice
   dialogue continues the training alignment. Embedding prefix
   columns synchronously and restarting dialogue from audio pads
   collapsed styled sessions to digital silence (fixed
-  2026-12-23; switch injections into live state were audible
-  throughout and are unchanged). First dialogue frame embeds
+  2026-12-23; switch injections use the same delay-shift with
+  live aligner history + tail priming, after a synchronous
+  switch was found to silence an audible styled session).
+  First dialogue frame embeds
   text PAD; the first 2 emittable frames are suppressed
   (prefix-tail semantics), mirroring LMGen's discard.
 

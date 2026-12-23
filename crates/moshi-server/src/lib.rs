@@ -1466,7 +1466,9 @@ impl Engine {
     /// `initial = true` (session start, position 0): build the
     /// prefix, reserve its length as pinned slots, force it.
     /// `initial = false` (mid-session switch): force 2 seam frames
-    /// and the new prefix fitted to the pinned length, then repin
+    /// + the new prefix (fitted so seam+prefix+flush == pinned
+    /// length), delay-shifted with live aligner history, prime the
+    /// aligner from its tail, then repin
     /// so the new style survives ring wrap. In a legacy (unpinned)
     /// session a switch still injects seam+prefix, unpinned — it
     /// evicts after ~240 s and the ack says so (`pinned_frames: 0`).
@@ -1485,62 +1487,90 @@ impl Engine {
         let descriptor_tokens = self.descriptor_tokens(sel)?;
         let (codes, exemplar_id) = self.prefix_codes(sel, assets, cache)?;
         let frames = style::build_prefix(&descriptor_tokens, &codes)?;
-        // Initial prefill must embed the prefix through the same
-        // delay pattern dialogue uses (aligner: semantic codes from
-        // timeline frame s-1, acoustic from s-3; text synchronous),
-        // plus 3 flush frames so the exemplar/delimiter acoustics
-        // land, and prime the dialogue aligner from the prefix tail.
-        // Embedding all 17 streams of a prefix column synchronously
-        // and then starting dialogue from audio-pad embeddings is
-        // out-of-distribution: styled sessions collapsed to digital
-        // silence (36/36 clips, 2026-12-23 sampling sweep) while a
-        // mid-session switch injection into live dialogue state was
-        // audible. Delay-shifted prefill + priming restored audible,
-        // coherent styled speech (RMS 0.033 vs 0.00022 silent).
-        // Switch injections keep live aligner state and are forced
-        // synchronously as before (proven audible); only the
-        // initial prefill is shifted/primed.
-        let tail: Vec<style::PrefixFrame> =
-            frames[frames.len().saturating_sub(4)..].to_vec();
-        let frames = if initial {
-            let pad = match self {
-                Engine::Real { model, .. } => model.config().audio_pad(),
-                Engine::Tiny { inner } => inner.config().audio_pad(),
-                #[cfg(feature = "cuda")]
-                Engine::Cuda { fwd, .. } => fwd.config().audio_pad(),
-            };
-            let p = frames.len();
-            let pick = |s: usize, delay: usize| -> Option<usize> {
-                (s >= delay).then(|| (s - delay).min(p - 1))
-            };
-            (0..p + 3)
-                .map(|s| {
-                    let mut own = [pad; 8];
-                    let mut user = [pad; 8];
-                    if let Some(i) = pick(s, 1) {
-                        own[0] = frames[i].own[0];
-                    }
-                    if let Some(i) = pick(s, 3) {
-                        own[1..].copy_from_slice(&frames[i].own[1..]);
-                    }
-                    if let Some(i) = pick(s, 1) {
-                        user[0] = frames[i].user[0];
-                    }
-                    if let Some(i) = pick(s, 3) {
-                        user[1..].copy_from_slice(&frames[i].user[1..]);
-                    }
-                    style::PrefixFrame {
-                        text: if s < p { frames[s].text } else { style::TEXT_PAD },
-                        own,
-                        user,
-                    }
-                })
-                .collect()
-        } else {
-            frames
-        };
         let pinned_before = self.pinned_prefix();
-        let (frames, fit) = if initial {
+        // Prefix columns to force. A switch prepends the 2 seam
+        // frames and fits the prefix so seam + fitted + 3 delay
+        // flush frames == pinned length (repin then copies exactly
+        // the injected block). Unpinned switch: seam + prefix as-is.
+        let (cols, fit) = if initial {
+            (frames, "exact")
+        } else if pinned_before > 0 {
+            let (fitted, fit) =
+                style::fit_prefix_len(frames, &codes, pinned_before - 5);
+            let mut cols = style::seam_frames(&codes);
+            cols.extend(fitted);
+            (cols, fit)
+        } else {
+            let mut cols = style::seam_frames(&codes);
+            cols.extend(frames);
+            (cols, "exact")
+        };
+        // Embed the columns through the same delay pattern dialogue
+        // uses (aligner: semantic codes from timeline frame s-1,
+        // acoustic from s-3; text synchronous), plus 3 flush frames
+        // so the exemplar/delimiter acoustics land, then prime the
+        // dialogue aligner from the column tail. Embedding all 17
+        // streams of a column synchronously and (re)starting
+        // dialogue from audio-pad / pre-prefix aligner state is
+        // out-of-distribution vs training: initial styled sessions
+        // collapsed to digital silence (36/36 sampling clips,
+        // 2026-12-23), and a switch out of an audible styled session
+        // silenced it again, while the delay-shifted form is audible
+        // and coherent (cheerful i2 RMS 0.00022 -> 0.033).
+        // Delay history before column 0: audio pads at session
+        // start, live aligner tail on a switch.
+        let pad = match self {
+            Engine::Real { model, .. } => model.config().audio_pad(),
+            Engine::Tiny { inner } => inner.config().audio_pad(),
+            #[cfg(feature = "cuda")]
+            Engine::Cuda { fwd, .. } => fwd.config().audio_pad(),
+        };
+        let (hist_own, hist_user) = if initial {
+            (vec![[pad; 8]; 3], vec![[pad; 8]; 3])
+        } else {
+            match self {
+                Engine::Real { model, .. } => model.aligner_tail(3),
+                Engine::Tiny { inner } => inner.aligner_tail(3),
+                #[cfg(feature = "cuda")]
+                Engine::Cuda { fwd, .. } => fwd.aligner_tail(3),
+            }
+        };
+        let tail: Vec<style::PrefixFrame> =
+            cols[cols.len().saturating_sub(4)..].to_vec();
+        let p = cols.len();
+        // Column index for embedding step s at the given delay;
+        // negative indices read the 3 history frames.
+        let pick = |s: usize, delay: usize| -> i32 {
+            (s as i32 - delay as i32).min(p as i32 - 1)
+        };
+        let own_at = |i: i32| -> [u32; 8] {
+            if i < 0 {
+                hist_own[(3 + i) as usize]
+            } else {
+                cols[i as usize].own
+            }
+        };
+        let user_at = |i: i32| -> [u32; 8] {
+            if i < 0 {
+                hist_user[(3 + i) as usize]
+            } else {
+                cols[i as usize].user
+            }
+        };
+        let frames: Vec<style::PrefixFrame> = (0..p + 3)
+            .map(|s| {
+                let mut own = own_at(pick(s, 3));
+                own[0] = own_at(pick(s, 1))[0];
+                let mut user = user_at(pick(s, 3));
+                user[0] = user_at(pick(s, 1))[0];
+                style::PrefixFrame {
+                    text: if s < p { cols[s].text } else { style::TEXT_PAD },
+                    own,
+                    user,
+                }
+            })
+            .collect();
+        if initial {
             if self.position() != 0 {
                 return Err("initial style prefill must run at position 0".into());
             }
@@ -1565,22 +1595,12 @@ impl Engine {
                     .set_pinned_prefix(frames.len())
                     .map_err(|e| e.to_string())?,
             }
-            (frames, "exact")
-        } else if pinned_before > 0 {
-            style::fit_prefix_len(frames, &codes, pinned_before)
-        } else {
-            (frames, "exact")
-        };
-        if !initial {
-            for frame in style::seam_frames(&codes) {
-                self.step_forced_frame(&frame)?;
-            }
         }
         let prefix_frames = frames.len();
         for frame in &frames {
             self.step_forced_frame(frame)?;
         }
-        if initial {
+        {
             let own: Vec<[u32; 8]> = tail.iter().map(|f| f.own).collect();
             let user: Vec<[u32; 8]> = tail.iter().map(|f| f.user).collect();
             match self {

@@ -195,6 +195,35 @@ impl StreamAligner {
     /// forced-pad warmup. The first `acoustic_delay` emittable
     /// frames (prefix-tail semantics paired with freshly sampled
     /// acoustics) are suppressed, mirroring LMGen's discard.
+    /// Last `n` timeline frames as (own, user) code frames, oldest
+    /// first, pad-filled at the front if the timeline is shorter.
+    /// Used as delay-pattern history when forcing a switch prefix
+    /// into live dialogue.
+    pub fn tail(&self, n: usize) -> (Vec<[u32; 8]>, Vec<[u32; 8]>) {
+        let mut own = vec![[self.audio_pad; 8]; n];
+        let mut user = vec![[self.audio_pad; 8]; n];
+        let avail = self.timeline.len().min(n);
+        for i in 0..avail {
+            let row = &self.timeline[self.timeline.len() - avail + i];
+            for c in 0..self.generated.min(8) {
+                own[n - avail + i][c] = if row[c] == UNGENERATED {
+                    self.audio_pad
+                } else {
+                    row[c]
+                };
+            }
+            for c in 0..self.input.min(8) {
+                let v = row[self.generated + c];
+                user[n - avail + i][c] = if v == UNGENERATED {
+                    self.audio_pad
+                } else {
+                    v
+                };
+            }
+        }
+        (own, user)
+    }
+
     pub fn prime_after_prefix(&mut self, own: &[[u32; 8]], user: &[[u32; 8]]) {
         let n = own.len().min(user.len());
         self.timeline = (0..n)

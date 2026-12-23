@@ -751,6 +751,10 @@ impl<W: WeightSource> MoshiModel<W> {
     /// Prime dialogue state from the forced prefix tail (see
     /// `StreamAligner::prime_after_prefix`); next text embedding is
     /// the text pad, as after the final delimiter.
+    pub fn aligner_tail(&self, n: usize) -> (Vec<[u32; 8]>, Vec<[u32; 8]>) {
+        self.aligner.tail(n)
+    }
+
     pub fn prime_after_prefix(&mut self, own: &[[u32; 8]], user: &[[u32; 8]]) {
         self.aligner.prime_after_prefix(own, user);
         self.prev_text_token = self.cfg.text_pad();

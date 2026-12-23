@@ -251,6 +251,10 @@ impl TinyDuplexEngine {
         self.model.prime_after_prefix(own, user);
     }
 
+    pub fn aligner_tail(&self, n: usize) -> (Vec<[u32; 8]>, Vec<[u32; 8]>) {
+        self.model.aligner_tail(n)
+    }
+
     /// Stub user tokenization (NOT Mimi): per-codebook energy /
     /// zero-crossing of a frame segment, hashed into the vocab.
     /// Deterministic and input-sensitive, which is all the plumbing

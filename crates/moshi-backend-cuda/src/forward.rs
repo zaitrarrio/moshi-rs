@@ -2581,6 +2581,10 @@ impl StepState {
     /// Prime the delay timeline from the forced prefix tail so
     /// dialogue embeds prefix-tail silence/marker codes (training
     /// continuation), not audio pads. See core StreamAligner.
+    pub fn aligner_tail(&self, n: usize) -> (Vec<[u32; 8]>, Vec<[u32; 8]>) {
+        self.aligner.tail(n)
+    }
+
     pub fn prime_after_prefix(&mut self, own: &[[u32; 8]], user: &[[u32; 8]]) {
         self.aligner.prime_after_prefix(own, user);
         self.step = self.aligner.step_idx();
@@ -3035,6 +3039,10 @@ mod executor {
         /// (initial prefill only; a switch keeps live state).
         pub fn prime_after_prefix(&mut self, own: &[[u32; 8]], user: &[[u32; 8]]) {
             self.state.prime_after_prefix(own, user);
+        }
+
+        pub fn aligner_tail(&self, n: usize) -> (Vec<[u32; 8]>, Vec<[u32; 8]>) {
+            self.state.aligner_tail(n)
         }
 
         /// Mid-session switch repin: copy the last `pinned` live
