@@ -621,6 +621,8 @@ pub struct MoshiModel<W: WeightSource> {
     /// so a pinned style prefix occupies positions `0..P` and the
     /// first dialogue frame runs at position `P`.
     position: usize,
+    /// Delayed switch repin: (at_position, injected_start_pos).
+    pending_repin: Option<(usize, usize)>,
     prev_text_token: u32,
     rng: Rng,
     text_sampling: SamplingParams,
@@ -696,6 +698,7 @@ impl<W: WeightSource> MoshiModel<W> {
                 cfg.audio_pad(),
             ),
             position: 0,
+            pending_repin: None,
             prev_text_token: cfg.text_start(),
             rng: Rng::new(seed),
             text_sampling: SamplingParams {
@@ -755,6 +758,12 @@ impl<W: WeightSource> MoshiModel<W> {
         self.aligner.tail(n)
     }
 
+    /// Schedule the switch repin for just before the injected
+    /// prefix would evict from the live ring (see kv::repin_from).
+    pub fn schedule_repin(&mut self, at_position: usize, injected_start_pos: usize) {
+        self.pending_repin = Some((at_position, injected_start_pos));
+    }
+
     pub fn prime_after_prefix(&mut self, own: &[[u32; 8]], user: &[[u32; 8]]) {
         self.aligner.prime_after_prefix(own, user);
         self.prev_text_token = self.cfg.text_pad();
@@ -793,6 +802,7 @@ impl<W: WeightSource> MoshiModel<W> {
         self.temporal_kv.clear();
         self.aligner.reset();
         self.position = 0;
+        self.pending_repin = None;
         self.prev_text_token = self.cfg.text_start();
         self.rng = Rng::new(seed);
     }
@@ -814,6 +824,12 @@ impl<W: WeightSource> MoshiModel<W> {
                 "user token {t} >= audio_vocab {}",
                 cfg.audio_vocab
             )));
+        }
+        if let Some((at, start_pos)) = self.pending_repin {
+            if self.position >= at {
+                self.temporal_kv.repin_from(start_pos);
+                self.pending_repin = None;
+            }
         }
         let step = self.aligner.step_idx();
         let position = self.position;

@@ -1611,11 +1611,33 @@ impl Engine {
             }
         }
         if !initial && pinned_before > 0 {
-            match self {
-                Engine::Real { model, .. } => model.repin_prefix(),
-                Engine::Tiny { inner } => inner.repin_prefix(),
+            // Delayed repin: copy the injected prefix over the
+            // pinned slots only just before it would evict from
+            // the live ring. Immediate repin duplicates the prefix
+            // in attention (pinned + live copies), which
+            // degenerates an early switch and silences a post-wrap
+            // switch (2026-12-23 verify); a single live copy is
+            // coherent, and the delayed copy then persists it.
+            let ring = match self {
+                Engine::Real { model, .. } => model.kv_window(),
+                Engine::Tiny { inner } => inner.config().temporal.context + 1,
                 #[cfg(feature = "cuda")]
-                Engine::Cuda { fwd, .. } => fwd.repin_prefix().map_err(|e| e.to_string())?,
+                Engine::Cuda { fwd, .. } => fwd.config().temporal.context,
+            };
+            let live_cap = ring - pinned_before;
+            let injected_start = self.position() - prefix_frames;
+            let at_position = injected_start + live_cap;
+            match self {
+                Engine::Real { model, .. } => {
+                    model.schedule_repin(at_position, injected_start)
+                }
+                Engine::Tiny { inner } => {
+                    inner.schedule_repin(at_position, injected_start)
+                }
+                #[cfg(feature = "cuda")]
+                Engine::Cuda { fwd, .. } => {
+                    fwd.schedule_repin(at_position, injected_start)
+                }
             }
         }
         Ok(StyleReport {
@@ -2361,7 +2383,8 @@ fn run_session(
                 // prefix frame; drop policy resyncs after). Old
                 // style KV is overwritten in the pinned slots; the
                 // injected frames also remain in the live ring
-                // until they age out. Acked with style_switch_ack;
+                // until the delayed repin at eviction. Acked with
+                // style_switch_ack;
                 // errors are style_error and the session continues
                 // in the previous style.
                 let text = String::from_utf8_lossy(&frame.payload);

@@ -2730,6 +2730,8 @@ mod executor {
         /// Dialogue-step forced-pad override for the next
         /// `step_frame` (set by `step`, consumed there).
         forced_pad_override: Option<bool>,
+        /// Delayed switch repin: (at_position, injected_start_pos).
+        pending_repin: Option<(usize, usize)>,
         /// MOSHI_CUDA_ATTN=legacy: A/B the pre-split attention.
         legacy_attn: bool,
         /// MOSHI_MATVEC: v2 (default) or v1 matvec substitution.
@@ -2883,6 +2885,7 @@ mod executor {
                 position: 0,
                 pinned: 0,
                 forced_pad_override: None,
+                pending_repin: None,
                 legacy_attn: std::env::var("MOSHI_CUDA_ATTN")
                     .map(|v| v == "legacy")
                     .unwrap_or(false),
@@ -2963,6 +2966,7 @@ mod executor {
             self.position = 0;
             self.pinned = 0;
             self.forced_pad_override = None;
+            self.pending_repin = None;
             upload_u32(
                 &self.stream,
                 &mut self.buffers,
@@ -2982,6 +2986,12 @@ mod executor {
             user_tokens: &[u32],
             want_logits: bool,
         ) -> Result<(FrameOutput, Option<Vec<u32>>)> {
+            if let Some((at, start_pos)) = self.pending_repin {
+                if self.position >= at {
+                    self.repin_from(start_pos)?;
+                    self.pending_repin = None;
+                }
+            }
             let input = self.state.begin(user_tokens).map_err(CudaError::Invalid)?;
             // Forced-pad warmup counts dialogue steps, not temporal
             // positions: after a style prefix the position is
@@ -3045,6 +3055,14 @@ mod executor {
             self.state.aligner_tail(n)
         }
 
+        /// Schedule the switch repin for just before the injected
+        /// prefix would evict from the live ring. Immediate repin
+        /// duplicates the prefix in attention (pinned + live) and
+        /// degenerates/silences the session.
+        pub fn schedule_repin(&mut self, at_position: usize, injected_start_pos: usize) {
+            self.pending_repin = Some((at_position, injected_start_pos));
+        }
+
         /// Mid-session switch repin: copy the last `pinned` live
         /// frames' temporal K/V (every layer, plus Q8 scales) over
         /// the pinned slots via the `kv_repin` kernel, so the newly
@@ -3065,11 +3083,28 @@ mod executor {
                     2 * pinned
                 )));
             }
+            let src_start = (self.position - 2 * pinned)
+                % (self.config.temporal.context - pinned);
+            self.repin_from_src(src_start)
+        }
+
+        /// Repin from injected frames starting at temporal
+        /// position `start_pos` (delayed repin at eviction).
+        pub fn repin_from(&mut self, start_pos: usize) -> Result<()> {
+            let pinned = self.pinned;
+            if pinned == 0 {
+                return Err(CudaError::Invalid(
+                    "repin_from with no pinned prefix".into(),
+                ));
+            }
+            let live_cap = self.config.temporal.context - pinned;
+            let src_start = (start_pos - pinned) % live_cap;
+            self.repin_from_src(src_start)
+        }
+
+        fn repin_from_src(&mut self, src_start: usize) -> Result<()> {
+            let pinned = self.pinned;
             let cap = self.config.temporal.context;
-            let live_cap = cap - pinned;
-            // Live-region offset of the first injected frame
-            // (position - pinned).
-            let src_start = (self.position - 2 * pinned) % live_cap;
             let heads = self.config.temporal.num_heads;
             let head_dim = self.config.temporal.head_dim();
             let elem_bytes = match self.config.kv_storage {

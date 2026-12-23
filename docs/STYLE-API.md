@@ -75,13 +75,17 @@ alias. Semantics:
    pinned length (seam-padded or exemplar-truncated; `fit` in the
    ack says which). The pinned length is fixed at session start:
    changing it would remap live KV slots.
-3. **Repin:** the injected prefix's KV is copied over the pinned
-   slots (CPU `KvRingCache::repin_last`; CUDA `kv_repin` kernel),
-   so the *new* style is what survives ring wrap. The injected
-   frames also remain in the live ring until they age out
-   (duplicate attendance of identical KV, harmless to softmax).
-   Old-style pinned KV is overwritten; old dialogue remains in the
-   live window and recency + training teach the override.
+3. **Delayed repin:** the injected prefix's KV is copied over
+   the pinned slots (CPU `KvRingCache::repin_from`; CUDA
+   `kv_repin` kernel) only just before it would evict from the
+   live ring, so the *new* style is what survives ring wrap.
+   Immediate repin duplicates the prefix in attention (pinned +
+   live copies) — measured 2026-12-23 to degenerate an early
+   switch and silence a post-wrap switch; a single live copy is
+   coherent. Until the delayed repin, the old style remains in
+   the pinned slots and the new prefix attends from the live
+   ring; duplicate attendance then lasts only the pinned-length
+   eviction tail (~9 s).
 4. Ack: `{"type":"style_switch_ack", …same fields as hello style…,
    "dialogue_frames":N}`. Errors: `{"type":"style_error","error":…}`
    and the session continues in the previous style.

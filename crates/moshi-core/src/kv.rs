@@ -331,6 +331,27 @@ impl KvRingCache {
         self.pinned_positions = (pushed - n..pushed).collect();
     }
 
+    /// Copy live frames at positions `start_pos..start_pos+pinned`
+    /// over the pinned slots (delayed switch repin, called just
+    /// before those frames would evict from the live ring).
+    /// Immediate repin at injection time duplicates the prefix in
+    /// attention (pinned + live copies) and degenerates/silences
+    /// the session; delaying until eviction keeps a single copy
+    /// for almost the whole live window.
+    pub fn repin_from(&mut self, start_pos: usize) {
+        assert!(self.pinned > 0, "repin_from with no pinned prefix");
+        let n = self.pinned;
+        for layer in 0..self.num_layers {
+            for i in 0..n {
+                let src = self.slot_for(start_pos + i) * self.kv_dim;
+                let dst = i * self.kv_dim;
+                self.keys[layer].copy_within(src..src + self.kv_dim, dst);
+                self.values[layer].copy_within(src..src + self.kv_dim, dst);
+            }
+        }
+        self.pinned_positions = (start_pos..start_pos + n).collect();
+    }
+
     /// Whether this cache rounds through f16 (the original bool API).
     pub fn f16_storage(&self) -> bool {
         self.storage == KvStorage::F16

@@ -255,6 +255,10 @@ impl TinyDuplexEngine {
         self.model.aligner_tail(n)
     }
 
+    pub fn schedule_repin(&mut self, at_position: usize, injected_start_pos: usize) {
+        self.model.schedule_repin(at_position, injected_start_pos);
+    }
+
     /// Stub user tokenization (NOT Mimi): per-codebook energy /
     /// zero-crossing of a frame segment, hashed into the vocab.
     /// Deterministic and input-sensitive, which is all the plumbing
