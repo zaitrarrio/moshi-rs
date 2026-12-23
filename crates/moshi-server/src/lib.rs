@@ -308,6 +308,9 @@ pub struct Metrics {
     pub style_switches: AtomicU64,
     /// Style parse/prefill/switch errors reported to the client.
     pub style_errors: AtomicU64,
+    /// Server-initiated WS pings (1/s during a session; keeps
+    /// proxy downstream buffers flushing, see run_session).
+    pub pings_sent: AtomicU64,
     /// Buckets: <=10,25,40,60,80,120,200,500,>500 ms. Per output
     /// frame end-to-end latency: input frame arrival -> audio
     /// frame written (sequential path: same span, since compute
@@ -374,6 +377,7 @@ impl Metrics {
         s += &format!("moshi_style_sessions_total {}\n", g(&self.style_sessions));
         s += &format!("moshi_style_switches_total {}\n", g(&self.style_switches));
         s += &format!("moshi_style_errors_total {}\n", g(&self.style_errors));
+        s += &format!("moshi_pings_sent_total {}\n", g(&self.pings_sent));
         if let Ok(q) = self.frame_ms_samples.lock() {
             for window in [500usize, 2000] {
                 let start = q.len().saturating_sub(window);
@@ -2083,10 +2087,23 @@ fn run_session(
     let mut frames: u64 = 0;
     let end_reason;
     let mut fatal: Option<String> = None;
+    // Server ping 1/s: WS proxies (RunPod/Cloudflare) buffered
+    // downstream audio into ~1 s bursts and some client paths
+    // stalled mid-session while server frames_out stayed ~98.8%
+    // (2026-12-23). A periodic ping/pong keeps the downstream
+    // leg flushing and surfaces a dead peer as a write error.
+    // Browsers pong automatically; OP_PONG is ignored below.
+    let mut last_ping = Instant::now();
     'session: loop {
         if start.elapsed() >= cap {
             end_reason = "session_cap";
             break;
+        }
+        if last_ping.elapsed() >= Duration::from_secs(1) {
+            last_ping = Instant::now();
+            if write_ws(&writer, ws::OP_PING, b"moshi").is_ok() {
+                shared.metrics.pings_sent.fetch_add(1, Ordering::Relaxed);
+            }
         }
         let frame = match ws::read_frame(reader) {
             Ok(Some(f)) => f,
