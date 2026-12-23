@@ -59,6 +59,7 @@ pub struct StreamAligner {
     /// `generated..generated+input` user.
     timeline: Vec<Vec<u32>>,
     step_idx: usize,
+    suppress_emittable: usize,
 }
 
 impl StreamAligner {
@@ -75,6 +76,7 @@ impl StreamAligner {
             audio_pad,
             timeline: Vec::new(),
             step_idx: 0,
+            suppress_emittable: 0,
         }
     }
 
@@ -159,6 +161,10 @@ impl StreamAligner {
             self.timeline[frame][c] = generated_tokens.get(c).copied().unwrap_or(self.audio_pad);
         }
         self.step_idx += 1;
+        if self.suppress_emittable > 0 {
+            self.suppress_emittable -= 1;
+            return None;
+        }
         // Upstream checks after incrementing: emittable frame is
         // step_idx - delay - 1 == s - delay.
         if self.step_idx <= self.acoustic_delay_frames {
@@ -176,6 +182,31 @@ impl StreamAligner {
     pub fn reset(&mut self) {
         self.timeline.clear();
         self.step_idx = 0;
+        self.suppress_emittable = 0;
+    }
+
+    /// Prime the timeline with the tail of a forced style prefix
+    /// (own/user code frames, oldest first, at least
+    /// `acoustic_delay + 2` frames) so the first dialogue steps
+    /// embed delay-shifted prefix-tail codes (agent silence / user
+    /// marker) exactly as training/PyTorch-LMGen continuation does,
+    /// instead of audio-pad embeddings at a nonzero temporal
+    /// position. Step counting advances past the depformer
+    /// forced-pad warmup. The first `acoustic_delay` emittable
+    /// frames (prefix-tail semantics paired with freshly sampled
+    /// acoustics) are suppressed, mirroring LMGen's discard.
+    pub fn prime_after_prefix(&mut self, own: &[[u32; 8]], user: &[[u32; 8]]) {
+        let n = own.len().min(user.len());
+        self.timeline = (0..n)
+            .map(|i| {
+                let mut row = Vec::with_capacity(self.generated + self.input);
+                row.extend_from_slice(&own[i][..self.generated.min(8)]);
+                row.extend_from_slice(&user[i][..self.input.min(8)]);
+                row
+            })
+            .collect();
+        self.step_idx = n;
+        self.suppress_emittable = self.acoustic_delay_frames;
     }
 }
 
@@ -209,6 +240,34 @@ mod tests {
         assert_eq!(a.finish_step(&[13, 23]), Some(vec![11, 23]));
         // s=4: generated sampled s=3; user semantic 103, acoustic 201.
         assert_eq!(a.begin_step(&[104, 204]), vec![13, 23, 103, 201]);
+    }
+
+    #[test]
+    fn prime_after_prefix_continues_delay_pattern() {
+        // 8+8 codebooks like production; own tail = silence-ish
+        // constants per frame, user tail = marker constants.
+        let own: Vec<[u32; 8]> = (0..4).map(|i| [10 + i; 8]).collect();
+        let user: Vec<[u32; 8]> = (0..4).map(|i| [20 + i; 8]).collect();
+        let mut a = StreamAligner::new(8, 8, 2, PAD);
+        a.prime_after_prefix(&own, &user);
+        assert_eq!(a.step_idx(), 4);
+        // First dialogue step embeds semantic from tail frame 3,
+        // acoustic from tail frame 1 (s-1 / s-3), not audio pads.
+        let codes = a.begin_step(&[99; 8]);
+        assert_eq!(codes[0], 13);
+        assert_eq!(codes[1], 11);
+        assert_eq!(codes[8], 23);
+        assert_eq!(codes[9], 21);
+        // First `acoustic_delay` emittable frames suppressed.
+        assert_eq!(a.finish_step(&[50; 8]), None);
+        let _ = a.begin_step(&[99; 8]);
+        assert_eq!(a.finish_step(&[51; 8]), None);
+        let _ = a.begin_step(&[99; 8]);
+        // Third finish emits first dialogue frame: semantic sampled
+        // at dialogue step 0, acoustic sampled now.
+        let out = a.finish_step(&[52; 8]).expect("emittable");
+        assert_eq!(out[0], 50);
+        assert_eq!(out[1], 52);
     }
 
     #[test]

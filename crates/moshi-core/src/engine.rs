@@ -247,6 +247,10 @@ impl TinyDuplexEngine {
         self.model.repin_prefix();
     }
 
+    pub fn prime_after_prefix(&mut self, own: &[[u32; 8]], user: &[[u32; 8]]) {
+        self.model.prime_after_prefix(own, user);
+    }
+
     /// Stub user tokenization (NOT Mimi): per-codebook energy /
     /// zero-crossing of a frame segment, hashed into the vocab.
     /// Deterministic and input-sensitive, which is all the plumbing

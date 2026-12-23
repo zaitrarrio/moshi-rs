@@ -117,12 +117,20 @@ Identical to the trainer's `prefix_conditioning/codes.py` splice
   truncation).
 - Exemplar: head ≤64 frames (5.12 s) of the style×intensity take.
 - Marker: 440 Hz sine, amplitude 0.1 (−20 dBFS), user channel.
-- Max prefix 116 frames. Silence/marker codes tile from codec
-  frame 0 at each segment, matching the trainer.
-- Dialogue then starts fresh: delay aligner and dialogue step
-  counting are untouched by the prefix; only temporal positions
-  shift. First dialogue frame embeds text PAD; depformer
-  forced-pad warmup counts dialogue steps, not positions.
+- Max prefix 116 frames (+3 delay-flush frames at initial
+  prefill, so pinned length ≤119). Silence/marker codes tile from
+  codec frame 0 at each segment, matching the trainer.
+- Initial prefill embeds through the dialogue delay pattern
+  (text synchronous, semantic codes from column s−1, acoustic
+  from s−3, audio pad before column 0) and primes the delay
+  aligner from the prefix tail (agent silence / user marker), so
+  dialogue continues the training alignment. Embedding prefix
+  columns synchronously and restarting dialogue from audio pads
+  collapsed styled sessions to digital silence (fixed
+  2026-12-23; switch injections into live state were audible
+  throughout and are unchanged). First dialogue frame embeds
+  text PAD; the first 2 emittable frames are suppressed
+  (prefix-tail semantics), mirroring LMGen's discard.
 
 ## KV pinning
 

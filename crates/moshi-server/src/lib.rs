@@ -1485,6 +1485,60 @@ impl Engine {
         let descriptor_tokens = self.descriptor_tokens(sel)?;
         let (codes, exemplar_id) = self.prefix_codes(sel, assets, cache)?;
         let frames = style::build_prefix(&descriptor_tokens, &codes)?;
+        // Initial prefill must embed the prefix through the same
+        // delay pattern dialogue uses (aligner: semantic codes from
+        // timeline frame s-1, acoustic from s-3; text synchronous),
+        // plus 3 flush frames so the exemplar/delimiter acoustics
+        // land, and prime the dialogue aligner from the prefix tail.
+        // Embedding all 17 streams of a prefix column synchronously
+        // and then starting dialogue from audio-pad embeddings is
+        // out-of-distribution: styled sessions collapsed to digital
+        // silence (36/36 clips, 2026-12-23 sampling sweep) while a
+        // mid-session switch injection into live dialogue state was
+        // audible. Delay-shifted prefill + priming restored audible,
+        // coherent styled speech (RMS 0.033 vs 0.00022 silent).
+        // Switch injections keep live aligner state and are forced
+        // synchronously as before (proven audible); only the
+        // initial prefill is shifted/primed.
+        let tail: Vec<style::PrefixFrame> =
+            frames[frames.len().saturating_sub(4)..].to_vec();
+        let frames = if initial {
+            let pad = match self {
+                Engine::Real { model, .. } => model.config().audio_pad(),
+                Engine::Tiny { inner } => inner.config().audio_pad(),
+                #[cfg(feature = "cuda")]
+                Engine::Cuda { fwd, .. } => fwd.config().audio_pad(),
+            };
+            let p = frames.len();
+            let pick = |s: usize, delay: usize| -> Option<usize> {
+                (s >= delay).then(|| (s - delay).min(p - 1))
+            };
+            (0..p + 3)
+                .map(|s| {
+                    let mut own = [pad; 8];
+                    let mut user = [pad; 8];
+                    if let Some(i) = pick(s, 1) {
+                        own[0] = frames[i].own[0];
+                    }
+                    if let Some(i) = pick(s, 3) {
+                        own[1..].copy_from_slice(&frames[i].own[1..]);
+                    }
+                    if let Some(i) = pick(s, 1) {
+                        user[0] = frames[i].user[0];
+                    }
+                    if let Some(i) = pick(s, 3) {
+                        user[1..].copy_from_slice(&frames[i].user[1..]);
+                    }
+                    style::PrefixFrame {
+                        text: if s < p { frames[s].text } else { style::TEXT_PAD },
+                        own,
+                        user,
+                    }
+                })
+                .collect()
+        } else {
+            frames
+        };
         let pinned_before = self.pinned_prefix();
         let (frames, fit) = if initial {
             if self.position() != 0 {
@@ -1525,6 +1579,16 @@ impl Engine {
         let prefix_frames = frames.len();
         for frame in &frames {
             self.step_forced_frame(frame)?;
+        }
+        if initial {
+            let own: Vec<[u32; 8]> = tail.iter().map(|f| f.own).collect();
+            let user: Vec<[u32; 8]> = tail.iter().map(|f| f.user).collect();
+            match self {
+                Engine::Real { model, .. } => model.prime_after_prefix(&own, &user),
+                Engine::Tiny { inner } => inner.prime_after_prefix(&own, &user),
+                #[cfg(feature = "cuda")]
+                Engine::Cuda { fwd, .. } => fwd.prime_after_prefix(&own, &user),
+            }
         }
         if !initial && pinned_before > 0 {
             match self {

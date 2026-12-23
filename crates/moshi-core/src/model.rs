@@ -748,6 +748,14 @@ impl<W: WeightSource> MoshiModel<W> {
         self.temporal_kv.repin_last();
     }
 
+    /// Prime dialogue state from the forced prefix tail (see
+    /// `StreamAligner::prime_after_prefix`); next text embedding is
+    /// the text pad, as after the final delimiter.
+    pub fn prime_after_prefix(&mut self, own: &[[u32; 8]], user: &[[u32; 8]]) {
+        self.aligner.prime_after_prefix(own, user);
+        self.prev_text_token = self.cfg.text_pad();
+    }
+
     /// Bytes allocated by the temporal KV cache so far (lazy).
     pub fn kv_allocated_bytes(&self) -> usize {
         self.temporal_kv.allocated_bytes()
@@ -905,13 +913,13 @@ impl<W: WeightSource> MoshiModel<W> {
     /// the frame's K/V lands in the ring (pinned slots for the
     /// initial prefix, live slots for a switch injection). No text
     /// or audio sampling, no depformer (its KV is per-frame and
-    /// stateless across frames), no aligner advance: dialogue step
-    /// counting, delay lines and emittable-frame timing are exactly
-    /// as if the prefix were not there, only temporal positions
-    /// shift by the prefix length. The next dialogue step embeds
-    /// the text pad as its input text token (the prefix's last
-    /// frames are delimiters; training dialogue resumes from its
-    /// own alignment, whose first text token is pad until speech).
+    /// stateless across frames), no aligner advance. The caller
+    /// delay-shifts initial-prefill frames (semantic s-1, acoustic
+    /// s-3) and then primes the aligner from the prefix tail
+    /// (`prime_after_prefix`), so dialogue continues the training
+    /// delay pattern instead of restarting from audio pads at a
+    /// nonzero position (which collapsed styled sessions to
+    /// silence). The next dialogue step embeds the text pad.
     ///
     /// Note the CUDA forward's forced frames run the full frame
     /// (depformer + sampling, output discarded) because its launch

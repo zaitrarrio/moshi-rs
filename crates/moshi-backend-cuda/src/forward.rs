@@ -2578,6 +2578,15 @@ impl StepState {
         self.prev_text_token = self.text_pad;
     }
 
+    /// Prime the delay timeline from the forced prefix tail so
+    /// dialogue embeds prefix-tail silence/marker codes (training
+    /// continuation), not audio pads. See core StreamAligner.
+    pub fn prime_after_prefix(&mut self, own: &[[u32; 8]], user: &[[u32; 8]]) {
+        self.aligner.prime_after_prefix(own, user);
+        self.step = self.aligner.step_idx();
+        self.prev_text_token = self.text_pad;
+    }
+
     /// Begin one step with this frame's user Mimi codes.
     pub fn begin(&mut self, user_tokens: &[u32]) -> Result<FrameInput, String> {
         if user_tokens.len() != self.codebooks {
@@ -3020,6 +3029,12 @@ mod executor {
             let out = self.step_frame(input, false)?;
             self.state.begin_dialogue_after_prefix();
             Ok(out.position)
+        }
+
+        /// Prime dialogue delay state from the forced prefix tail
+        /// (initial prefill only; a switch keeps live state).
+        pub fn prime_after_prefix(&mut self, own: &[[u32; 8]], user: &[[u32; 8]]) {
+            self.state.prime_after_prefix(own, user);
         }
 
         /// Mid-session switch repin: copy the last `pinned` live
