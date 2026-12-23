@@ -95,20 +95,25 @@ pub fn read_frame(r: &mut impl Read) -> io::Result<Option<Frame>> {
 }
 
 pub fn write_frame(w: &mut impl Write, opcode: u8, payload: &[u8]) -> io::Result<()> {
-    let mut hdr = Vec::with_capacity(10);
-    hdr.push(0x80 | opcode);
+    // Header + payload in ONE write: a separate tiny header write
+    // interacts with Nagle/delayed-ACK and WS proxy buffering
+    // (RunPod/Cloudflare downstream delivered audio in ~1 s
+    // bursts and some clients stalled mid-session, 2026-12-23;
+    // server metrics showed frames_out ~98.8% throughout).
     let len = payload.len();
+    let mut buf = Vec::with_capacity(len + 10);
+    buf.push(0x80 | opcode);
     if len < 126 {
-        hdr.push(len as u8);
+        buf.push(len as u8);
     } else if len <= 0xffff {
-        hdr.push(126);
-        hdr.extend_from_slice(&(len as u16).to_be_bytes());
+        buf.push(126);
+        buf.extend_from_slice(&(len as u16).to_be_bytes());
     } else {
-        hdr.push(127);
-        hdr.extend_from_slice(&(len as u64).to_be_bytes());
+        buf.push(127);
+        buf.extend_from_slice(&(len as u64).to_be_bytes());
     }
-    w.write_all(&hdr)?;
-    w.write_all(payload)?;
+    buf.extend_from_slice(payload);
+    w.write_all(&buf)?;
     w.flush()
 }
 
@@ -256,6 +261,34 @@ mod tests {
         let f = read_frame(&mut cur).unwrap().unwrap();
         assert_eq!(f.payload, vec![1, 2, 3, 4]);
         assert!(read_frame(&mut cur).unwrap().is_none());
+    }
+
+    #[test]
+    fn write_frame_is_one_write() {
+        // Regression (2026-12-23 stall): header and payload must
+        // leave in a single write, not a tiny header segment
+        // followed by the payload.
+        struct CountWrites {
+            writes: usize,
+            buf: Vec<u8>,
+        }
+        impl Write for CountWrites {
+            fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+                self.writes += 1;
+                self.buf.extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut w = CountWrites {
+            writes: 0,
+            buf: Vec::new(),
+        };
+        write_frame(&mut w, OP_BINARY, &[7u8; 3840]).unwrap();
+        assert_eq!(w.writes, 1);
+        assert_eq!(w.buf.len(), 3844);
     }
 
     #[test]
