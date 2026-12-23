@@ -39,7 +39,7 @@ TLS: wss:// via ssl with default verification. ws:// for localhost.
 Exit code 0 = all machine checks pass; 2 = a check failed (report
 still written); 1 = could not run.
 """
-import argparse, base64, json, math, os, socket, ssl, struct, sys
+import argparse, base64, json, math, os, queue, select, socket, ssl, struct, sys
 import threading, time, wave
 from urllib.parse import urlparse, urlencode
 
@@ -90,6 +90,16 @@ def load_input_frames(path):
 
 
 class Session:
+    """One WS session. A single IO thread OWNS the socket: it both
+    sends (from a queue) and receives via select(). The previous
+    design sent from the main thread while a second thread blocked
+    in recv() on the same SSLSocket; concurrent SSL_read/SSL_write
+    on one OpenSSL object is not thread-safe and downstream audio
+    stalled mid-session in ~27-83% of sessions while the server
+    had written ~98.8% of frames (root-caused 2026-12-23: Node WS
+    and single-threaded Python clients received 247/250 every
+    time, threaded Python received as few as 6/250)."""
+
     def __init__(self, url, token, style, intensity):
         u = urlparse(url)
         self.secure = u.scheme in ("wss", "https")
@@ -98,6 +108,7 @@ class Session:
         path = u.path or "/api/chat"
         q = {"token": token, "style": style, "intensity": intensity, "language": "en"}
         raw = socket.create_connection((host, port), timeout=20)
+        raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self.sock = ssl.create_default_context().wrap_socket(raw, server_hostname=host) if self.secure else raw
         key = base64.b64encode(os.urandom(16)).decode()
         req = (f"GET {path}?{urlencode(q)} HTTP/1.1\r\nHost: {host}\r\n"
@@ -121,13 +132,16 @@ class Session:
         self.audio = bytearray()
         self.text = []
         self.done = threading.Event()
-        self.thread = threading.Thread(target=self._recv, daemon=True)
+        self._out = queue.Queue()
+        self.thread = threading.Thread(target=self._io, daemon=True)
 
-    def _recv(self):
+    def _io(self):
         data = self.rest
-        self.sock.settimeout(30)
+        self.sock.setblocking(False)
+        last_rx = time.monotonic()
         try:
             while not self.done.is_set():
+                # Parse every complete frame already buffered.
                 while len(data) >= 2:
                     op = data[0] & 0x0F
                     ln = data[1] & 0x7F
@@ -157,30 +171,66 @@ class Session:
                             self.errors.append(ev)
                         elif ev.get("text"):
                             self.text.append(ev["text"])
+                    elif op == 9:  # server ping -> pong, same thread
+                        self._send_raw(ws_frame(0xA, payload))
                     elif op == 8:
                         return
-                chunk = self.sock.recv(65536)
-                if not chunk:
+                # Flush queued outbound frames (audio/switch/close).
+                while True:
+                    try:
+                        item = self._out.get_nowait()
+                    except queue.Empty:
+                        break
+                    if item is None:  # close sentinel
+                        try:
+                            self._send_raw(ws_frame(0x8, b""))
+                        except Exception:
+                            pass
+                        return
+                    self._send_raw(item)
+                if time.monotonic() - last_rx > 30:
+                    self.errors.append({"type": "recv_error",
+                                        "error": "no bytes for 30s"})
                     return
-                data += chunk
-        except Exception as e:  # timeout / reset: report via counts
+                r, _, _ = select.select([self.sock], [], [], 0.02)
+                if r:
+                    try:
+                        chunk = self.sock.recv(262144)
+                    except (ssl.SSLWantReadError, BlockingIOError):
+                        chunk = b""
+                    if chunk:
+                        last_rx = time.monotonic()
+                        data += chunk
+        except Exception as e:  # reset etc: report via counts
             self.errors.append({"type": "recv_error", "error": str(e)})
+        finally:
+            try:
+                self.sock.close()
+            except Exception:
+                pass
+
+    def _send_raw(self, frame_bytes):
+        # IO thread only. Socket is non-blocking; audio frames are
+        # small and paced, so a brief select-wait suffices.
+        view = memoryview(frame_bytes)
+        while view:
+            try:
+                n = self.sock.send(view)
+                view = view[n:]
+            except (ssl.SSLWantWriteError, BlockingIOError):
+                select.select([], [self.sock], [], 1.0)
 
     def send_audio(self, frame):
-        self.sock.sendall(ws_frame(0x2, frame))
+        self._out.put(ws_frame(0x2, frame))
 
     def send_switch(self, style, intensity):
         msg = json.dumps({"type": "style_switch", "style": style,
                           "intensity": intensity, "language": "en"}).encode()
-        self.sock.sendall(ws_frame(0x1, msg))
+        self._out.put(ws_frame(0x1, msg))
 
     def close(self):
-        self.done.set()
-        try:
-            self.sock.sendall(ws_frame(0x8, b""))
-            self.sock.close()
-        except Exception:
-            pass
+        # IO thread sends the close frame then exits (join it).
+        self._out.put(None)
 
 
 def window_rms(audio, start_s, end_s):
