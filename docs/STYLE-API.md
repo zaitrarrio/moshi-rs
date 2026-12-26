@@ -1,7 +1,8 @@
 # Expressive style API (moshi-server)
 
 Style-conditioned sessions for the expressive Moshi LoRA programme:
-8 styles × intensity I0–I3, English only, PersonaPlex-style hybrid
+option-1 voices (emma / george / default control) × 8 styles ×
+intensity I0–I3, English only, PersonaPlex-style hybrid
 prefix conditioning with pinned prefix KV and mid-session switch.
 
 **Honest state:** with stock weights this is conditioning plumbing
@@ -17,17 +18,22 @@ cannot verify training provenance from weights alone).
 WebSocket `/api/chat` (also `/ws`), query parameters:
 
 ```
-wss://host/api/chat?token=…&style=cheerful&intensity=2&language=en
+wss://host/api/chat?token=…&voice=george&style=cheerful&intensity=2&language=en
 ```
 
 | Param | Values | Default |
 |---|---|---|
+| `voice` | `emma` `george` `default` (v0 replay/control) | `emma` when style given; voice alone = warm_neutral I1 |
 | `style` | `warm_neutral` `cheerful` `playful` `empathetic` `sad` `anxious_urgent` `frustrated_firm` `surprised_curious` | absent = legacy session |
 | `intensity` | `0`–`3` (or `i0`–`i3`) | `1` |
 | `language` | `en` only (reserved; other values are a 400) | `en` |
 
-No `style` = exactly the historical session: no prefix, plain KV
-ring. `intensity`/`language` without `style`, an unknown style, or
+No `style` and no `voice` = exactly the historical session: no
+prefix, plain KV ring. `voice` alone starts that voice at
+warm_neutral I1 (option-1 training is prefix_prob 1.0: there is no
+unconditional mode); `style` alone implies voice `emma`.
+`intensity`/`language` without `style`/`voice`, an unknown voice or
+style, or
 a non-English language is HTTP 400 before upgrade — never a silent
 fallback to unstyled.
 
@@ -37,13 +43,14 @@ event; clients should wait for the hello before sending mic audio
 
 ```json
 {"type":"session", …,
- "style":{"style":"cheerful","intensity":2,"language":"en",
+ "style":{"voice":"george","style":"cheerful","intensity":2,"language":"en",
           "prefix_frames":108,"pinned_frames":108,
           "descriptor_tokens":41,"exemplar_source":"wav",
-          "exemplar_id":"cheerful__en__i2","fit":"exact",
+          "exemplar_id":"george__cheerful__en__i2","fit":"exact",
           "position":108,
           "conditioning":"untrained-stock-weights: conditioning plumbing only, no expressive claim"},
- "styles":["warm_neutral", …]}
+ "styles":["warm_neutral", …],
+ "voices":["emma","george","default"],"default_voice":"emma"}
 ```
 
 `style` is `null` for legacy sessions. Every hello also carries
@@ -51,7 +58,7 @@ top-level `"expressive_weights":bool` and `"conditioning":"..."`
 (also for legacy sessions) so clients can gate style UI on the
 weights actually served: true only when
 `MOSHI_EXPRESSIVE_WEIGHTS=1` and a real (non-tiny) engine is
-serving. The RunPod test page enables its style/intensity pickers
+serving. The RunPod test page enables its voice/style/intensity pickers
 and switch button only after such a hello (remembered per origin
 so a styled reconnect can preselect; a stock hello clears it). An explicit style request
 that cannot be served (e.g. no `tokenizer.model` for descriptor
@@ -63,10 +70,13 @@ tokenization, prefix longer than a capped KV ring) sends a
 Text control message at any point in the session:
 
 ```json
-{"type":"style_switch","style":"empathetic","intensity":3,"language":"en"}
+{"type":"style_switch","voice":"george","style":"empathetic","intensity":3,"language":"en"}
 ```
 
-`intensity`/`language` optional (I1/en); `set_style` is an accepted
+`voice`/`intensity`/`language` optional; voice is fixed at session
+start — a switch naming a different voice is a `style_error`
+(reconnect to change voice), omitting it keeps the session voice.
+`set_style` is an accepted
 alias. Semantics:
 
 1. 2 seam frames (text PAD, agent silence, user 440 Hz marker) —
@@ -113,13 +123,17 @@ Identical to the trainer's `prefix_conditioning/codes.py` splice
 ```
 
 - Delimiter frame: text zero-token (0), agent silence, user marker.
-- Descriptor: `<system> Speak English in a {slightly|mildly|clearly|very}
+- Descriptor: `<system> Voice: {Emma|George|Default}. Speak English
+  in a {slightly|mildly|clearly|very}
   {style phrase} style. Delivery: {cues}. Language: English (en). </system>`
   — byte-identical to the trainer template, tokenized with the
   serving SentencePiece model (unigram Viterbi encoder in
   `moshi-core` detokenizer), cap 48 tokens (loud error, no
   truncation).
-- Exemplar: head ≤64 frames (5.12 s) of the style×intensity take.
+- Exemplar: head ≤64 frames (5.12 s) of the
+  voice×style×intensity take (`exemplars/<voice>__<style>__en__i<n>.wav`;
+  fallback exact → same voice+style I1 → labelled text-only, never
+  another voice's exemplar).
 - Marker: 440 Hz sine, amplitude 0.1 (−20 dBFS), user channel.
 - Max prefix 116 frames (+3 delay-flush frames at initial
   prefill, so pinned length ≤119). Silence/marker codes tile from

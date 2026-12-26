@@ -1351,9 +1351,10 @@ impl Engine {
             ));
         }
         // Exemplar lookup with trainer fallback chain (exact, then
-        // same style at I1).
+        // same voice+style at I1). Never another voice's exemplar:
+        // a missing per-voice take degrades to labelled text-only.
         let exact = sel.exemplar_id();
-        let fallback = format!("{}__{}__i1", sel.style, sel.language);
+        let fallback = sel.exemplar_fallback_id();
         let mut exemplar: Option<Vec<[u32; 8]>> = None;
         let mut exemplar_source = "missing-text-only";
         let mut exemplar_id: Option<String> = None;
@@ -2115,6 +2116,7 @@ fn run_session(
                 log(
                     "style_prefill",
                     &[
+                        ("voice", &sel.voice),
                         ("style", &sel.style),
                         ("intensity", &sel.intensity.to_string()),
                         ("prefix_frames", &report.prefix_frames.to_string()),
@@ -2169,6 +2171,8 @@ fn run_session(
         "mimi_gpu": shared.cfg.mimi_gpu,
         "style": style_hello,
         "styles": style::STYLES,
+        "voices": style::VOICES,
+        "default_voice": style::DEFAULT_VOICE,
         // Top-level (also for legacy sessions, where style is null)
         // so clients can gate style UI on the weights actually
         // served, not on operator hope. True only when the operator
@@ -2388,7 +2392,10 @@ fn run_session(
                 // errors are style_error and the session continues
                 // in the previous style.
                 let text = String::from_utf8_lossy(&frame.payload);
-                match style::parse_control(&text) {
+                match style::parse_control(
+                    &text,
+                    current_style.as_ref().map(|s| s.voice.as_str()),
+                ) {
                     Ok(Some(sel)) => {
                         let t0 = Instant::now();
                         match engine.apply_style(&sel, &style_assets, &shared.style_cache, false) {
@@ -2400,6 +2407,7 @@ fn run_session(
                                 log(
                                     "style_switch",
                                     &[
+                                        ("voice", &sel.voice),
                                         ("style", &sel.style),
                                         ("intensity", &sel.intensity.to_string()),
                                         ("prefix_frames", &report.prefix_frames.to_string()),

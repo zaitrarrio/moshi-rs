@@ -1,6 +1,8 @@
 //! Expressive style conditioning API (server side).
 //!
-//! Session parameters select one of 8 styles at intensity I0..I3,
+//! Session parameters select a voice (option-1: emma / george, plus
+//! default as the v0 replay/control voice) and one of 8 styles at
+//! intensity I0..I3,
 //! English only (`language` is reserved in the API and descriptor;
 //! only `en` is enabled). The server prefills a PersonaPlex-style
 //! hybrid prefix — delimiter, descriptor text segment (agent text
@@ -26,8 +28,8 @@
 //! <dir>/marker_codes.json            trainer code cache:
 //!   {"freq_hz":440,"amplitude":0.1,"sample_rate":24000,
 //!    "silence_codes":[[8 rows]...],"marker_codes":[[8 rows]...]}
-//! <dir>/exemplars/<style>__en__i<n>.wav   mono/stereo 24 kHz PCM16
-//! <dir>/exemplars/<style>__en__i<n>.json  {"codes":[[8 rows]...]}
+//! <dir>/exemplars/<voice>__<style>__en__i<n>.wav   mono/stereo 24 kHz PCM16
+//! <dir>/exemplars/<voice>__<style>__en__i<n>.json  {"codes":[[8 rows]...]}
 //! ```
 //! Without `marker_codes.json` the server Mimi-encodes generated
 //! silence / 440 Hz sine (amplitude 0.1, the trainer contract) live
@@ -37,6 +39,21 @@
 //! hello/ack — never silently.
 
 use std::path::{Path, PathBuf};
+
+/// Option-1 voices (dataset sidecar names, exact). `default` is the
+/// v0 replay/control voice; emma is the lead/default session voice.
+pub const VOICES: [&str; 3] = ["emma", "george", "default"];
+pub const DEFAULT_VOICE: &str = "emma";
+
+/// Descriptor display name per voice (train/serve string parity).
+fn voice_display(voice: &str) -> Option<&'static str> {
+    Some(match voice {
+        "emma" => "Emma",
+        "george" => "George",
+        "default" => "Default",
+        _ => return None,
+    })
+}
 
 /// The 8 trained styles (dataset sidecar names, exact).
 pub const STYLES: [&str; 8] = [
@@ -103,6 +120,8 @@ pub const MARKER_AMPLITUDE: f32 = 0.1;
 /// A validated style selection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionStyle {
+    /// Option-1 voice: emma | george | default (fixed per session).
+    pub voice: String,
     pub style: String,
     /// 0..=3 (I0..I3).
     pub intensity: u8,
@@ -112,6 +131,21 @@ pub struct SessionStyle {
 
 impl SessionStyle {
     pub fn new(style: &str, intensity: u8, language: &str) -> Result<Self, String> {
+        Self::with_voice(DEFAULT_VOICE, style, intensity, language)
+    }
+
+    pub fn with_voice(
+        voice: &str,
+        style: &str,
+        intensity: u8,
+        language: &str,
+    ) -> Result<Self, String> {
+        if voice_display(voice).is_none() {
+            return Err(format!(
+                "unknown voice {voice:?}; known: {}",
+                VOICES.join(" ")
+            ));
+        }
         if style_phrase(style).is_none() {
             return Err(format!(
                 "unknown style {style:?}; known: {}",
@@ -127,28 +161,43 @@ impl SessionStyle {
             ));
         }
         Ok(Self {
+            voice: voice.to_string(),
             style: style.to_string(),
             intensity,
             language: language.to_string(),
         })
     }
 
-    /// Exemplar asset id, dataset naming: `<style>__en__i<n>`.
+    /// Exemplar asset id, dataset naming: `<voice>__<style>__en__i<n>`.
+    /// Never resolved across voices (identity leak).
     pub fn exemplar_id(&self) -> String {
-        format!("{}__{}__i{}", self.style, self.language, self.intensity)
+        format!(
+            "{}__{}__{}__i{}",
+            self.voice, self.style, self.language, self.intensity
+        )
+    }
+
+    /// Same-voice I1 fallback exemplar id.
+    pub fn exemplar_fallback_id(&self) -> String {
+        format!("{}__{}__{}__i1", self.voice, self.style, self.language)
     }
 
     /// Descriptor text, byte-identical to the trainer template.
     pub fn descriptor(&self) -> String {
         let (phrase, cues) = style_phrase(&self.style).expect("validated style");
         format!(
-            "<system> Speak English in a {} {} style. Delivery: {}. Language: English ({}). </system>",
-            INTENSITY_ADVERBS[self.intensity as usize], phrase, cues, self.language
+            "<system> Voice: {}. Speak English in a {} {} style. Delivery: {}. Language: English ({}). </system>",
+            voice_display(&self.voice).expect("validated voice"),
+            INTENSITY_ADVERBS[self.intensity as usize],
+            phrase,
+            cues,
+            self.language
         )
     }
 
     pub fn to_json(&self) -> serde_json::Value {
         serde_json::json!({
+            "voice": self.voice,
             "style": self.style,
             "intensity": self.intensity,
             "language": self.language,
@@ -164,16 +213,22 @@ fn parse_intensity(v: &str) -> Result<u8, String> {
         .ok_or_else(|| format!("intensity {v:?}: want 0..3 (or i0..i3)"))
 }
 
-/// Parse `style`/`intensity`/`language` from a WS query string.
-/// No `style` param = legacy session (`Ok(None)`, no prefix, plain
-/// ring — historical behaviour byte-for-byte). `intensity` or
-/// `language` without `style` is an error, not a silent default.
+/// Parse `voice`/`style`/`intensity`/`language` from a WS query string.
+/// No `style` and no `voice` = legacy session (`Ok(None)`, no prefix,
+/// plain ring — historical behaviour byte-for-byte). `voice` alone =
+/// that voice at warm_neutral I1 (prefix_prob 1.0 training has no
+/// unconditional mode). `style` alone = default voice (emma).
+/// Unknown voice/style is an error, never a silent fallback.
+/// `intensity`/`language` without style or voice is an error.
 pub fn parse_query(query: &str) -> Result<Option<SessionStyle>, String> {
+    let mut voice = None;
     let mut style = None;
     let mut intensity = None;
     let mut language = None;
     for kv in query.split('&') {
-        if let Some(v) = kv.strip_prefix("style=") {
+        if let Some(v) = kv.strip_prefix("voice=") {
+            voice = Some(url_decode(v));
+        } else if let Some(v) = kv.strip_prefix("style=") {
             style = Some(url_decode(v));
         } else if let Some(v) = kv.strip_prefix("intensity=") {
             intensity = Some(parse_intensity(&url_decode(v))?);
@@ -181,16 +236,17 @@ pub fn parse_query(query: &str) -> Result<Option<SessionStyle>, String> {
             language = Some(url_decode(v));
         }
     }
-    match style {
-        None => {
+    match (voice, style) {
+        (None, None) => {
             if intensity.is_some() || language.is_some() {
-                Err("intensity/language require style".into())
+                Err("intensity/language require style or voice".into())
             } else {
                 Ok(None)
             }
         }
-        Some(style) => Ok(Some(SessionStyle::new(
-            &style,
+        (voice, style) => Ok(Some(SessionStyle::with_voice(
+            voice.as_deref().unwrap_or(DEFAULT_VOICE),
+            style.as_deref().unwrap_or("warm_neutral"),
             intensity.unwrap_or(1),
             language.as_deref().unwrap_or("en"),
         )?)),
@@ -204,7 +260,14 @@ pub fn parse_query(query: &str) -> Result<Option<SessionStyle>, String> {
 /// future control messages don't break the session; malformed JSON
 /// or a malformed switch is an error the caller reports as a
 /// `style_error` event without ending the session.
-pub fn parse_control(text: &str) -> Result<Option<SessionStyle>, String> {
+/// `session_voice`: voice fixed at session start (None = legacy
+/// session). A switch naming a different voice is an error (voice
+/// change = new session); a switch without `voice` keeps the
+/// session voice (legacy sessions get the default voice, unpinned).
+pub fn parse_control(
+    text: &str,
+    session_voice: Option<&str>,
+) -> Result<Option<SessionStyle>, String> {
     let v: serde_json::Value =
         serde_json::from_str(text).map_err(|e| format!("control message not JSON: {e}"))?;
     match v.get("type").and_then(|t| t.as_str()) {
@@ -223,7 +286,23 @@ pub fn parse_control(text: &str) -> Result<Option<SessionStyle>, String> {
                 Some(_) => return Err("intensity must be 0..3".into()),
             };
             let language = v.get("language").and_then(|l| l.as_str()).unwrap_or("en");
-            Ok(Some(SessionStyle::new(style, intensity, language)?))
+            let voice = match v.get("voice").and_then(|x| x.as_str()) {
+                Some(want) => {
+                    if let Some(cur) = session_voice {
+                        if want != cur {
+                            return Err(format!(
+                                "voice is fixed for the session ({cur}); \
+                                 reconnect to change voice (got {want:?})"
+                            ));
+                        }
+                    }
+                    want
+                }
+                None => session_voice.unwrap_or(DEFAULT_VOICE),
+            };
+            Ok(Some(SessionStyle::with_voice(
+                voice, style, intensity, language,
+            )?))
         }
         _ => Ok(None),
     }
@@ -604,7 +683,7 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .exemplar_id(),
-            "warm_neutral__en__i0"
+            "emma__warm_neutral__en__i0"
         );
         for bad in [
             "style=whisper_intimate", // optional 9th, not enabled
@@ -629,7 +708,7 @@ mod tests {
         let s = SessionStyle::new("cheerful", 2, "en").unwrap();
         assert_eq!(
             s.descriptor(),
-            "<system> Speak English in a clearly cheerful and upbeat style. \
+            "<system> Voice: Emma. Speak English in a clearly cheerful and upbeat style. \
              Delivery: bright pitch, smiling voice, lively pace. Language: English (en). </system>"
         );
         let s = SessionStyle::new("warm_neutral", 0, "en").unwrap();
@@ -639,15 +718,22 @@ mod tests {
     #[test]
     fn control_parse_switch_and_alias() {
         assert_eq!(
-            parse_control(r#"{"type":"style_switch","style":"playful","intensity":3}"#).unwrap(),
+            parse_control(
+                r#"{"type":"style_switch","style":"playful","intensity":3}"#,
+                Some("emma")
+            )
+            .unwrap(),
             Some(SessionStyle::new("playful", 3, "en").unwrap())
         );
         assert_eq!(
-            parse_control(r#"{"type":"set_style","style":"sad","intensity":"i0","language":"en"}"#)
-                .unwrap(),
+            parse_control(
+                r#"{"type":"set_style","style":"sad","intensity":"i0","language":"en"}"#,
+                Some("emma")
+            )
+            .unwrap(),
             Some(SessionStyle::new("sad", 0, "en").unwrap())
         );
-        assert_eq!(parse_control(r#"{"type":"ping"}"#).unwrap(), None);
+        assert_eq!(parse_control(r#"{"type":"ping"}"#, None).unwrap(), None);
         for bad in [
             "not json",
             r#"{"type":"style_switch"}"#,
@@ -655,8 +741,48 @@ mod tests {
             r#"{"type":"style_switch","style":"sad","intensity":9}"#,
             r#"{"type":"style_switch","style":"sad","language":"fr"}"#,
         ] {
-            assert!(parse_control(bad).is_err(), "{bad}");
+            assert!(parse_control(bad, Some("emma")).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn voice_query_and_switch_rules() {
+        // Voice alone = warm_neutral I1 in that voice.
+        let s = parse_query("voice=george").unwrap().unwrap();
+        assert_eq!(s.voice, "george");
+        assert_eq!(s.style, "warm_neutral");
+        assert_eq!(s.exemplar_id(), "george__warm_neutral__en__i1");
+        assert!(s
+            .descriptor()
+            .starts_with("<system> Voice: George. Speak English"));
+        // Style alone = default voice emma; explicit pair parses.
+        assert_eq!(parse_query("style=sad").unwrap().unwrap().voice, "emma");
+        let s = parse_query("voice=default&style=playful&intensity=3")
+            .unwrap()
+            .unwrap();
+        assert_eq!(s.exemplar_id(), "default__playful__en__i3");
+        assert_eq!(s.exemplar_fallback_id(), "default__playful__en__i1");
+        for bad in ["voice=nope", "voice=", "voice=emma&style=nope"] {
+            assert!(parse_query(bad).is_err(), "{bad}");
+        }
+        // Switch keeps session voice; naming another voice errors.
+        let s = parse_control(
+            r#"{"type":"style_switch","style":"sad","intensity":2}"#,
+            Some("george"),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(s.voice, "george");
+        assert!(parse_control(
+            r#"{"type":"style_switch","style":"sad","voice":"emma"}"#,
+            Some("george")
+        )
+        .is_err());
+        assert!(parse_control(
+            r#"{"type":"style_switch","style":"sad","voice":"nope"}"#,
+            None
+        )
+        .is_err());
     }
 
     #[test]

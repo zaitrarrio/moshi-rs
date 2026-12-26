@@ -6,7 +6,12 @@ select{font-size:16px;padding:8px;border-radius:8px}
 #log{white-space:pre-wrap;background:#1c1c1c;padding:12px;border-radius:10px;min-height:120px}
 #mono{font-size:20px;line-height:1.5;min-height:90px}</style></head><body>
 <h2>Moshi live test</h2><p>Headphones recommended. English only. Tap connect, allow mic, just talk — interrupt anytime.</p>
-<p><label>Style <select id="style" disabled title="Disabled on stock weights">
+<p><label>Voice <select id="voice" disabled title="Disabled on stock weights">
+<option value="emma">emma (lead)</option>
+<option value="george">george</option>
+<option value="default">default (control)</option>
+</select></label>
+<label>Style <select id="style" disabled title="Disabled on stock weights">
 <option value="">none (legacy, no prefix)</option>
 <option value="warm_neutral">warm_neutral</option>
 <option value="cheerful">cheerful</option>
@@ -25,7 +30,7 @@ select{font-size:16px;padding:8px;border-radius:8px}
 </select></label>
 <label>Language <select id="language" disabled><option value="en">en</option></select></label>
 <button id="switch" disabled title="Enabled only when the server hello reports expressive-trained weights">Switch style</button></p>
-<p id="style-note">Style pickers stay disabled until a server hello reports expressive-trained weights (stock-weight prefixes wreck audio). Switching stalls audio briefly while the new prefix is injected.</p>
+<p id="style-note">Voice is fixed at connect (change = reconnect; mid-session switch keeps the voice). Style pickers stay disabled until a server hello reports expressive-trained weights (stock-weight prefixes wreck audio). Switching stalls audio briefly while the new prefix is injected.</p>
 <button id="btn">Connect</button> <span id="st">idle</span>
 <p><a href="status.txt">status.txt</a> · <a href="server.log">server.log</a></p>
 <h3>Inner monologue</h3><div id="mono"></div><h3>Log</h3><div id="log"></div>
@@ -45,22 +50,24 @@ let ws,ctx,stream,playT=0,framesIn=0,framesOut=0,helloSeen=false,sources=new Map
 let expressiveKnown=sessionStorage.getItem('moshiExpressive')==='1';
 function setStyleGate(on,why){
  expressiveKnown=on;
- for(const id of ['style','intensity'])document.getElementById(id).disabled=!on;
+ for(const id of ['voice','style','intensity'])document.getElementById(id).disabled=!on;
  document.getElementById('switch').disabled=!(on&&ws&&ws.readyState===1);
  document.getElementById('style-note').textContent=why;
  if(on)sessionStorage.setItem('moshiExpressive','1');else sessionStorage.removeItem('moshiExpressive')}
+for(const id of ['voice','style','intensity']){const v=sessionStorage.getItem('moshiSel_'+id);if(v!==null)document.getElementById(id).value=v;
+ document.getElementById(id).addEventListener('change',()=>sessionStorage.setItem('moshiSel_'+id,sel(id)))}
 const log=m=>{document.getElementById('log').textContent+=m+"\n"};
 const st=m=>document.getElementById('st').textContent=m;
 const sel=id=>document.getElementById(id).value;
 function wsUrl(){
  const q=new URLSearchParams({token:TOKEN});
- if(expressiveKnown&&sel('style')){q.set('style',sel('style'));q.set('intensity',sel('intensity'));q.set('language',sel('language'))}
+ if(expressiveKnown&&sel('style')){q.set('voice',sel('voice'));q.set('style',sel('style'));q.set('intensity',sel('intensity'));q.set('language',sel('language'))}
  return `wss://${host}/api/chat?${q}`}
 // Mid-session switch: same pickers, control message instead of reconnect.
 document.getElementById('switch').onclick=()=>{
  if(!ws||ws.readyState!==1)return;
  if(!sel('style')){log('pick a style first (none = legacy session, switch would be unpinned)');return}
- const msg={type:'style_switch',style:sel('style'),intensity:Number(sel('intensity')),language:sel('language')};
+ const msg={type:'style_switch',voice:sel('voice'),style:sel('style'),intensity:Number(sel('intensity')),language:sel('language')};
  log('switch -> '+JSON.stringify(msg));st('switching style… (audio stalls during prefix injection)');
  ws.send(JSON.stringify(msg))};
 document.getElementById('btn').onclick=async()=>{
@@ -104,7 +111,7 @@ document.getElementById('btn').onclick=async()=>{
     else{setStyleGate(false,'Stock weights per hello ('+(ev.conditioning||'no expressive label')+') — style pickers disabled; a stock-weight prefix wrecks audio.');log('style pickers disabled: not expressive weights')}
     log('engine: '+(ev.engine||JSON.stringify(ev)));
     if(ev.style)log('style: '+JSON.stringify(ev.style))}
-   if(ev.type==='style_switch_ack')st(`style switched: ${ev.style} I${ev.intensity} (pinned ${ev.pinned_frames}) — talk!`);
+   if(ev.type==='style_switch_ack')st(`style switched: ${ev.voice||''} ${ev.style} I${ev.intensity} (pinned ${ev.pinned_frames}, exemplar ${ev.exemplar_id||ev.exemplar_source||'?'}) — talk!`);
    if(ev.type==='style_error')st('style error: '+ev.error);
    return}
   framesIn++;const p=new Int16Array(e.data);const b=ctx.createBuffer(1,p.length,24000);
