@@ -100,13 +100,16 @@ class Session:
     and single-threaded Python clients received 247/250 every
     time, threaded Python received as few as 6/250)."""
 
-    def __init__(self, url, token, style, intensity):
+    def __init__(self, url, token, style, intensity, voice=None):
         u = urlparse(url)
         self.secure = u.scheme in ("wss", "https")
         host = u.hostname
         port = u.port or (443 if self.secure else 80)
         path = u.path or "/api/chat"
         q = {"token": token, "style": style, "intensity": intensity, "language": "en"}
+        if voice:
+            q["voice"] = voice
+        self.voice = voice
         raw = socket.create_connection((host, port), timeout=20)
         raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self.sock = ssl.create_default_context().wrap_socket(raw, server_hostname=host) if self.secure else raw
@@ -224,8 +227,13 @@ class Session:
         self._out.put(ws_frame(0x2, frame))
 
     def send_switch(self, style, intensity):
-        msg = json.dumps({"type": "style_switch", "style": style,
-                          "intensity": intensity, "language": "en"}).encode()
+        # Voice fixed per session: echo it so the server can reject
+        # a mismatched switch instead of silently re-voicing.
+        body = {"type": "style_switch", "style": style,
+                "intensity": intensity, "language": "en"}
+        if getattr(self, "voice", None):
+            body["voice"] = self.voice
+        msg = json.dumps(body).encode()
         self._out.put(ws_frame(0x1, msg))
 
     def close(self):
@@ -243,6 +251,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--url", help="wss://<pod>-8998.proxy.runpod.net/api/chat")
     ap.add_argument("--token")
+    ap.add_argument("--voice", choices=("emma", "george", "default"),
+                    help="option-1 voice (fixed per session)")
     ap.add_argument("--style", default="cheerful")
     ap.add_argument("--intensity", type=int, default=2)
     ap.add_argument("--switch-style", default="empathetic")
@@ -271,7 +281,7 @@ def main():
     frames_in = load_input_frames(a.input_wav)
     total = int(a.seconds / 0.08)
     switch_frame = int(a.switch_at / 0.08)
-    sess = Session(a.url, a.token, a.style, a.intensity)
+    sess = Session(a.url, a.token, a.style, a.intensity, voice=a.voice)
     sess.thread.start()
     # Style prefill runs before hello; wait for it before pacing.
     t_wait = time.monotonic()
@@ -311,6 +321,7 @@ def main():
     checks = {
         "hello_expressive_weights": hello.get("expressive_weights") is True,
         "hello_pinned_frames_gt_0": pinned > 0,
+        "hello_voice_matches": (a.voice is None or style.get("voice") == a.voice),
         "frames_past_ring_wrap": len(recv) > RING_FRAMES,
         "recv_at_least_98pct_sent": len(recv) >= 0.98 * total,
         "switch_ack_received": sess.ack is not None,
